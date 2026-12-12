@@ -1,130 +1,71 @@
-#include "internal/expression_transform.hpp"
-#include "internal/expression_analysis.hpp"
-#include "internal/polynomial_solver_support.hpp"
-#include <algorithm>
-#include <cmath>
-#include <limits>
-#include <stdexcept>
+#include <lmcas/solve.hpp>
 
-#include "root_of_utils.hpp"
+#include "algebraic_internal.hpp"
+#include "polynomial_internal.hpp"
 
-namespace LMCAS {
-using namespace polynomial_solver_detail;
+namespace lmcas::algebra::polynomial_detail {
+namespace {
+using solve::RootDomain;
 
-static std::vector<std::shared_ptr<SymbolicExpr>> solve_closed_form_poly(
-    const Polynomial<SymbolicPolyCoeff>& poly,
-    const std::string& var, ComputationContext& context)
-{
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    int deg = poly.degree();
-    if (deg <= 0) return {};
-
-    auto get_coeff = [&](int d) -> std::shared_ptr<SymbolicExpr> {
-        if (d < 0 || d > deg) return SymbolicExpr::number(0);
-        return poly.coeffs[d].val ? poly.coeffs[d].val : SymbolicExpr::number(0);
-    };
-
-    if (deg == 1) {
-        auto a = get_coeff(1);
-        auto b = get_coeff(0);
-        auto neg_b = SymbolicExpr::multiply(b, SymbolicExpr::number(-1));
-        return { detail::make_expression_ptr(detail::normalize_node(detail::node(SymbolicExpr::divide(neg_b, a)), transform_budget)) };
-    } else if (deg == 2) {
-        return solve_quadratic_internal(get_coeff(2), get_coeff(1), get_coeff(0), context);
-    } else if (deg == 3) {
-        return solve_cubic_impl(get_coeff(3), get_coeff(2), get_coeff(1), get_coeff(0), var, context);
-    } else if (deg == 4) {
-        return solve_quartic_impl(get_coeff(4), get_coeff(3), get_coeff(2), get_coeff(1), get_coeff(0), var, context);
+std::vector<Expression> component_roots(Coefficients coefficients, RootDomain domain, PolynomialWork &work) {
+    auto &context = work.context();
+    if (coefficients.size() == 2) {
+        work.storage(1);
+        return {take(negate(coefficients.front(), context))};
     }
-
-    return {};
-}
-
-static Polynomial<SymbolicPolyCoeff> rational_to_symbolic_poly(
-    const Polynomial<Rational>& rat_poly)
-{
-    std::vector<SymbolicPolyCoeff> sym_coeffs;
-    sym_coeffs.reserve(rat_poly.coeffs.size());
-    for (const auto& c : rat_poly.coeffs) {
-        sym_coeffs.push_back(SymbolicPolyCoeff(SymbolicExpr::number(c)));
-    }
-    return Polynomial<SymbolicPolyCoeff>(sym_coeffs, rat_poly.variable_name);
-}
-
-static void append_factor_solutions(const Polynomial<Rational>& factor, int multiplicity,
-    const std::string& var, std::vector<std::shared_ptr<SymbolicExpr>>& results,
-    ComputationContext& context) {
-    if (factor.degree() <= 0) { return; }
-    auto symbolic = rational_to_symbolic_poly(factor);
-    auto solutions = factor.degree() <= 4 ?
-        solve_closed_form_poly(symbolic, var, context) :
-        detail::make_rootof_solutions_impl(symbolic, var, context);
-    for (int copy = 0; copy < multiplicity; ++copy) {
-        results.insert(results.end(), solutions.begin(), solutions.end());
-    }
-}
-
-std::vector<std::shared_ptr<SymbolicExpr>> polynomial_solver_detail::solve_by_factoring_impl(
-    const Polynomial<SymbolicPolyCoeff>& poly,
-    const std::string& var, ComputationContext& context) {
-
-    if (poly.is_zero() || poly.degree() < 1) { return {}; }
-
-    if (poly.degree() <= 2) {
-        return solve_closed_form_poly(poly, var, context);
-    }
-
-    std::vector<std::shared_ptr<SymbolicExpr>> results;
-
-    Polynomial<Rational> rat_poly;
-    if (!convert_to_rational_poly(poly, rat_poly, context)) {
-        if (poly.degree() <= 4) {
-            return solve_closed_form_poly(poly, var, context);
+    if (coefficients.size() == 3) {
+        const auto two = take(integer(2, context));
+        const auto four = take(integer(4, context));
+        auto discriminant = take(subtract(take(multiply(coefficients[1], coefficients[1], context)),
+            take(multiply(four, coefficients[0], context)), context));
+        const bool nonreal = discriminant.number_properties()->signbit;
+        if (nonreal && domain == RootDomain::Real) return {};
+        if (nonreal) discriminant = take(negate(discriminant, context));
+        const auto parts = take(numbers::rational_parts(discriminant, context));
+        const auto numerator = take(numbers::integer_sqrt(parts.numerator, context));
+        const auto denominator = take(numbers::integer_sqrt(parts.denominator, context));
+        if (take(numeric_equal(take(multiply(numerator, numerator, context)), parts.numerator, context)) &&
+            take(numeric_equal(take(multiply(denominator, denominator, context)), parts.denominator, context))) {
+            const auto center = take(divide(take(negate(coefficients[1], context)), two, context));
+            const auto offset = take(divide(numerator, take(multiply(two, denominator, context)), context));
+            work.storage(2);
+            if (nonreal) return {take(complex(center, take(negate(offset, context)), context)),
+                                 take(complex(center, offset, context))};
+            return {take(subtract(center, offset, context)), take(add(center, offset, context))};
         }
-        return detail::make_rootof_solutions_impl(poly, var, context);
     }
+    detail::Execution execution(context);
+    return take(detail::AlgebraicRoot::create_batch(std::move(coefficients), domain == RootDomain::Real, execution));
+}
+} // namespace
 
-    // Keep rational boundaries exact before cubic/quartic floating formulas.
-    auto rational_roots = bounded_rational_root_search(rat_poly) ?
-        find_rational_roots(rat_poly) : std::vector<Rational>{};
+std::vector<solve::PolynomialRoot> PolynomialWork::roots(Coefficients values, RootDomain domain) {
+    std::vector<solve::PolynomialRoot> result;
+    square_free_factors(std::move(values), [&](Coefficients factor, std::size_t multiplicity) {
+        auto points = component_roots(std::move(factor), domain, *this);
+        storage(sum(result.size(), points.size()));
+        for (auto &point : points) result.push_back({std::move(point), multiplicity});
+    });
+    return result;
+}
+} // namespace lmcas::algebra::polynomial_detail
 
-    for (const auto& r : rational_roots) {
-        results.push_back(SymbolicExpr::number(r));
-    }
+namespace lmcas::solve {
 
-    Polynomial<Rational> quotient = rat_poly;
-    for (const auto& r : rational_roots) {
-        Polynomial<Rational> linear_factor({-r, Rational(1)}, var);
-        auto [q, rem] = quotient.div_mod(linear_factor);
-        if (!rem.is_zero()) { throw std::logic_error("solve_by_factoring: inexact root division"); }
-        quotient = q;
-    }
-
-    if (quotient.degree() <= 0) {
-        return results;
-    }
-
-    if (quotient.degree() <= 4) {
-        auto sym_quotient = rational_to_symbolic_poly(quotient);
-        auto factor_roots = solve_closed_form_poly(sym_quotient, var, context);
-        results.insert(results.end(), factor_roots.begin(), factor_roots.end());
-        return results;
-    }
-
-    auto sqfree_factors = square_free_factorization(quotient);
-
-    for (const auto& [factor, multiplicity] : sqfree_factors) {
-        append_factor_solutions(factor, multiplicity, var, results, context);
-    }
-
-    return results;
+Outcome<std::optional<PolynomialSolutions>> polynomial(Expression expression, Expression variable,
+                                                        RootDomain domain, Context &context) {
+    return algebra::polynomial_detail::recognized<PolynomialSolutions>([&]() -> PolynomialSolutions {
+        algebra::polynomial_detail::PolynomialWork work(variable, algebra::CoefficientDomain::Rational, context);
+        if (domain != RootDomain::Real && domain != RootDomain::Complex)
+            throw Failure{ErrorCode::InvalidArgument, "invalid polynomial root domain"};
+        detail::AssumptionScope scope(context, variable, BindingDomain::Complex);
+        auto coefficients = work.input(expression);
+        if (coefficients.empty()) return AllPolynomialSolutions{domain, work.conditions()};
+        auto roots = work.roots(std::move(coefficients), domain);
+        if (roots.empty()) return NoPolynomialSolutions{work.conditions()};
+        for (const auto &root : roots) work.measure_output(root.value);
+        return FinitePolynomialSolutions{std::move(roots), work.conditions()};
+    });
 }
 
-std::vector<std::shared_ptr<SymbolicExpr>> solve_by_factoring(
-    const Polynomial<SymbolicPolyCoeff>& poly, const std::string& variable) {
-    ComputationContext context;
-    return solve_by_factoring_impl(poly, variable, context);
-}
-
-}
+} // namespace lmcas::solve
