@@ -1,0 +1,6 @@
+SCOPE 0
+DOMAIN x Real
+SIGN x Positive
+SCOPE 1
+SIGN x Negative
+END
