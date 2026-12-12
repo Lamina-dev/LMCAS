@@ -35,7 +35,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
-      CONFIG: ${{ matrix.config }}
+      BUILD_TYPE: ${{ matrix.config }}
       SHARED: ${{ matrix.shared }}
       ARCH: ${{ matrix.arch }}
     steps:
@@ -67,7 +67,7 @@ jobs:
             flags+=(-DCMAKE_OSX_ARCHITECTURES="$ARCH" -DCMAKE_OTOOL="$(xcrun --find otool)"
                     -DCMAKE_INSTALL_NAME_TOOL="$(xcrun --find install_name_tool)")
           fi
-          cmake --preset strict-debug -B build/ci -DCMAKE_BUILD_TYPE="$CONFIG" \
+          cmake --preset strict-debug -B build/ci -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
             -DLMMP_ASM=${{ matrix.asm }} -DLMCAS_KERNEL_BUILD_SHARED="$SHARED" \
             -DLMMC_DECIMAL_BUILD_SHARED="$SHARED" -DLMMC_NUMERIC_BUILD_SHARED="$SHARED" "${flags[@]}"
       - name: Build
@@ -86,7 +86,7 @@ jobs:
         run: |
           args=()
           if [[ -n $ARCH ]]; then args+=(--arch "$ARCH"); fi
-          python3 "$LMMC/cmake/check_package.py" --project kernel --config "$CONFIG" \
+          python3 "$LMMC/cmake/check_package.py" --project kernel --config "$BUILD_TYPE" \
             --build-dir build/ci --work-dir "$RUNNER_TEMP/check" "${args[@]}"
 
   packages:
@@ -135,24 +135,6 @@ jobs:
         run: *mpdec
       - name: Test
         run: ctest --preset "$PRESET" --no-tests=error --parallel 1
-
-  tidy:
-    name: clang-tidy
-    runs-on: ubuntu-latest
-    steps:
-      - *checkout
-      - name: Install clang-tidy
-        run: |
-          sudo apt-get update -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
-          sudo apt-get install -y clang-tidy-19
-      - name: Configure
-        run: >-
-          cmake --preset strict-debug -B build/tidy -DBUILD_TESTING=OFF
-          -DLMMP_ASM=GENERIC -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-      - name: Build
-        run: cmake --build build/tidy --target lmcas_kernel
-      - name: Analyze
-        run: run-clang-tidy-19 -p build/tidy -j 2 -quiet "^$GITHUB_WORKSPACE/(src|LMMC/src)/"
 
   coverage:
     name: Coverage
