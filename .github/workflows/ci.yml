@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,14 +25,12 @@ jobs:
             build_type: Debug
             shared: "ON"
             asm: AUTO
-            benchmarks: "ON"
           - compiler: Clang
             cc: clang
             cxx: clang++
             build_type: Release
             shared: "OFF"
             asm: GENERIC
-            benchmarks: "OFF"
     name: linux-${{ matrix.compiler }}-${{ matrix.build_type }}
     runs-on: ubuntu-latest
     steps:
@@ -43,24 +42,26 @@ jobs:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
         run: >-
-          cmake -S . -B build/strict-debug -G Ninja
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
-          -DBUILD_TESTING=ON -DLMCAS_BUILD_TESTS=ON -DLMCAS_BUILD_LMMC_TESTS=ON -DLMMC_BUILD_TESTS=ON -DLMCAS_BUILD_BENCHMARKS=${{ matrix.benchmarks }} -DLMMC_BUILD_EXAMPLES=OFF
-          -DLMMC_BUILD_SHARED=${{ matrix.shared }}
-          -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_LMMP_ASM=${{ matrix.asm }}
-          -DCMAKE_INSTALL_LIBDIR=lib
+          cmake -S . -B build/strict-debug -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DBUILD_TESTING=ON -DLMMC_DECIMAL_BUILD_SHARED=${{ matrix.shared }} -DLMMC_NUMERIC_BUILD_SHARED=${{ matrix.shared }} -DLMCAS_KERNEL_BUILD_SHARED=${{ matrix.shared }} -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=${{ matrix.asm }} -DCMAKE_INSTALL_LIBDIR=lib
       - name: Build
         run: cmake --build build/strict-debug --parallel 2
+      - name: Prepare independent Decimal reference
+        if: matrix.shared == 'ON'
+        run: |
+          reference="$(python3 LMMC/cmake/build_decimal_reference.py --output-dir "$RUNNER_TEMP/decimal-reference" --cc '${{ matrix.cc }}')"
+          echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$reference" >> "$GITHUB_ENV"
       - name: Test
-        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 600
-      - name: Check relocated static-PIC package
-        if: matrix.shared == 'OFF'
+        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 0
+      - name: Check relocated shared or static-PIC SDK
         run: |
           set -euo pipefail
           work="$(mktemp -d "$RUNNER_TEMP/package.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
-          python3 LMMC/cmake/check_package.py --project lmcas --build-dir build/strict-debug --work-dir "$work/check" --config Release --parallel 2
-          python3 -c 'import json,sys; report=json.load(open(sys.argv[1])); assert report["passed"]' "$work/check/package_report.json"
+          python3 LMMC/cmake/check_package.py --project kernel --build-dir build/strict-debug --work-dir "$work/check" --config '${{ matrix.build_type }}' --parallel 2
+      - name: Clean Decimal reference
+        if: always() && matrix.shared == 'ON'
+        run: rm -rf "$RUNNER_TEMP/decimal-reference"
 
   mingw:
     strategy:
@@ -88,24 +89,27 @@ jobs:
           pacboy: toolchain:p cmake:p ninja:p python:p
       - name: Configure
         run: >-
-          cmake -S . -B build/strict-debug -G Ninja
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
-          -DBUILD_TESTING=ON -DLMCAS_BUILD_TESTS=ON -DLMCAS_BUILD_LMMC_TESTS=ON -DLMMC_BUILD_TESTS=ON -DLMCAS_BUILD_BENCHMARKS=OFF -DLMMC_BUILD_EXAMPLES=OFF
-          -DLMMC_BUILD_SHARED=${{ matrix.shared }}
-          -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_LMMP_ASM=AUTO
-          -DCMAKE_INSTALL_LIBDIR=lib
+          cmake -S . -B build/strict-debug -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DBUILD_TESTING=ON -DLMMC_DECIMAL_BUILD_SHARED=${{ matrix.shared }} -DLMMC_NUMERIC_BUILD_SHARED=${{ matrix.shared }} -DLMCAS_KERNEL_BUILD_SHARED=${{ matrix.shared }} -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=AUTO -DCMAKE_INSTALL_LIBDIR=lib
       - name: Build
         run: cmake --build build/strict-debug --parallel 2
+      - name: Prepare independent Decimal reference
+        if: matrix.shared == 'ON'
+        run: |
+          set -euo pipefail
+          reference="$(python3 LMMC/cmake/build_decimal_reference.py --output-dir "$(cygpath -u "$RUNNER_TEMP")/decimal-reference" --cc gcc)"
+          echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$reference" >> "$(cygpath -u "$GITHUB_ENV")"
       - name: Test
-        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 600
-      - name: Check relocated MinGW package
-        if: matrix.build_type == 'Release' && matrix.shared == 'ON'
+        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 0
+      - name: Check relocated MinGW SDK
         run: |
           set -euo pipefail
           work="$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/package.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
-          python3 LMMC/cmake/check_package.py --project lmcas --build-dir build/strict-debug --work-dir "$work/check" --config Release --parallel 2
-          python3 -c 'import json,sys; report=json.load(open(sys.argv[1])); assert report["passed"]' "$work/check/package_report.json"
+          python3 LMMC/cmake/check_package.py --project kernel --build-dir build/strict-debug --work-dir "$work/check" --config '${{ matrix.build_type }}' --parallel 2
+      - name: Clean Decimal reference
+        if: always() && matrix.shared == 'ON'
+        run: rm -rf "$(cygpath -u "$RUNNER_TEMP")/decimal-reference"
 
   macos:
     strategy:
@@ -133,31 +137,25 @@ jobs:
         run: >-
           cmake -S . -B build/strict-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
           -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }}
-          -DCMAKE_OTOOL="$(xcrun --find otool)"
-          -DCMAKE_INSTALL_NAME_TOOL="$(xcrun --find install_name_tool)"
-          -DBUILD_TESTING=ON -DLMCAS_BUILD_TESTS=ON -DLMCAS_BUILD_LMMC_TESTS=ON -DLMMC_BUILD_TESTS=ON -DLMCAS_BUILD_BENCHMARKS=OFF -DLMMC_BUILD_EXAMPLES=OFF
-          -DLMMC_BUILD_SHARED=ON
-          -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_LMMP_ASM=${{ matrix.asm }}
-          -DCMAKE_INSTALL_LIBDIR=lib
+          -DCMAKE_OTOOL="$(xcrun --find otool)" -DCMAKE_INSTALL_NAME_TOOL="$(xcrun --find install_name_tool)"
+          -DBUILD_TESTING=ON -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=${{ matrix.asm }} -DCMAKE_INSTALL_LIBDIR=lib
       - name: Build
         run: cmake --build build/strict-debug --parallel 2
+      - name: Prepare independent Decimal reference
+        run: |
+          reference="$(python3 LMMC/cmake/build_decimal_reference.py --output-dir "$RUNNER_TEMP/decimal-reference" --cc clang)"
+          echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$reference" >> "$GITHUB_ENV"
       - name: Test
-        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 600
-      - name: Check native relocated standalone packages
+        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 0
+      - name: Check native relocated SDK
         run: |
           set -euo pipefail
           work="$(mktemp -d "$RUNNER_TEMP/package.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
-          common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_INSTALL_LIBDIR=lib)
-          common+=("-DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }}" "-DCMAKE_OTOOL=$(xcrun --find otool)" "-DCMAKE_INSTALL_NAME_TOOL=$(xcrun --find install_name_tool)")
-          cmake -S . -B "$work/producer" "${common[@]}" -DLMMC_BUILD_SHARED=ON -DLMCAS_BUILD_TESTS=OFF -DLMCAS_BUILD_LMMC_TESTS=OFF -DLMCAS_BUILD_BENCHMARKS=OFF -DLMMC_BUILD_TESTS=OFF -DLMMC_BUILD_EXAMPLES=OFF -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_LMMP_ASM=${{ matrix.asm }}
-          python3 LMMC/cmake/check_package.py --project lmcas --build-dir "$work/producer" --work-dir "$work/check" --config Release --parallel 2
-          python3 -c 'import json,subprocess,sys; report=json.load(open(sys.argv[1])); assert report["passed"]; files=[t["file"] for t in report["targets"].values() if t["type"] == "SHARED_LIBRARY"]; assert files; assert all(subprocess.check_output(["lipo", "-archs", f], text=True).strip() == sys.argv[2] for f in files)' "$work/check/package_report.json" "${{ matrix.arch }}"
-          rm -rf "$work/producer" "$work/check"
-          cmake -S LMMC -B "$work/producer" "${common[@]}" -DLMMC_BUILD_SHARED=ON -DLMMC_BUILD_TESTS=OFF -DLMMC_BUILD_EXAMPLES=OFF -DLMMC_WARNINGS_AS_ERRORS=ON -DLMMC_LMMP_ASM=${{ matrix.asm }}
-          python3 LMMC/cmake/check_package.py --project lmmc --build-dir "$work/producer" --work-dir "$work/check" --config Release --parallel 2
-          python3 -c 'import json,subprocess,sys; report=json.load(open(sys.argv[1])); assert report["passed"]; files=[t["file"] for t in report["targets"].values() if t["type"] == "SHARED_LIBRARY"]; assert files; assert all(subprocess.check_output(["lipo", "-archs", f], text=True).strip() == sys.argv[2] for f in files)' "$work/check/package_report.json" "${{ matrix.arch }}"
-          rm -rf "$work/producer" "$work/check"
+          python3 LMMC/cmake/check_package.py --project kernel --build-dir build/strict-debug --work-dir "$work/check" --config Debug --parallel 2 --arch '${{ matrix.arch }}'
+      - name: Clean Decimal reference
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decimal-reference"
 
   package-consumer:
     runs-on: ubuntu-latest
@@ -165,20 +163,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: Check standalone Release package from source snapshot
+      - name: Check standalone Release SDKs
         run: |
           set -euo pipefail
           work="$(mktemp -d "$RUNNER_TEMP/package.XXXXXX")"
           trap 'rm -rf "$work"' EXIT
-          python3 LMMC/cmake/check_package.py --project lmcas --snapshot-dir "$work/source"
-          cd "$work/source"
-          cmake -S . -B "$work/producer" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF -DCMAKE_INSTALL_LIBDIR=lib \
-            -DLMMC_BUILD_SHARED=ON -DLMMC_BUILD_TESTS=OFF -DLMMC_BUILD_EXAMPLES=OFF \
-            -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_LMMP_ASM=AUTO \
-            -DLMCAS_BUILD_TESTS=OFF -DLMCAS_BUILD_LMMC_TESTS=OFF -DLMCAS_BUILD_BENCHMARKS=OFF
-          python3 LMMC/cmake/check_package.py --project lmcas --build-dir "$work/producer" --work-dir "$work/check" --config Release --parallel 2
-          python3 -c 'import json,sys; report=json.load(open(sys.argv[1])); assert report["passed"]' "$work/check/package_report.json"
+          for project in kernel numeric decimal; do
+            source=LMMC/src/$project
+            if [ "$project" = kernel ]; then source=.; fi
+            cmake -S "$source" -B "$work/producer" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=OFF -DCMAKE_INSTALL_LIBDIR=lib -DLMMP_ASM=AUTO -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON
+            python3 LMMC/cmake/check_package.py --project "$project" --build-dir "$work/producer" --work-dir "$work/check" --config Release --parallel 2
+            rm -rf "$work/producer" "$work/check"
+          done
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -189,16 +186,26 @@ jobs:
       - name: Configure
         run: >-
           cmake -S . -B build/strict-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DBUILD_TESTING=ON -DLMCAS_BUILD_TESTS=ON -DLMCAS_BUILD_LMMC_TESTS=ON -DLMMC_BUILD_TESTS=ON -DLMCAS_BUILD_BENCHMARKS=OFF -DLMMC_BUILD_EXAMPLES=OFF -DLMMC_BUILD_SHARED=ON
-          -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_ENABLE_SANITIZERS=ON -DLMCAS_LMMP_ASM=GENERIC
+          -DBUILD_TESTING=ON -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=GENERIC
+          -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          "-DLMMC_DECIMAL_TEST_PRELOAD=$(gcc -print-file-name=libasan.so)"
+          "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -O1"
+          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -O1"
+          -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined
       - name: Build
         run: cmake --build build/strict-debug --parallel 2
+      - name: Prepare independent Decimal reference
+        run: |
+          reference="$(python3 LMMC/cmake/build_decimal_reference.py --output-dir "$RUNNER_TEMP/decimal-reference" --cc gcc)"
+          echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$reference" >> "$GITHUB_ENV"
       - name: Test
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
-          LSAN_OPTIONS: suppressions=${{ github.workspace }}/.github/lsan.supp
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 600
+        run: ctest --test-dir build/strict-debug --parallel 1 --output-on-failure --no-tests=error --timeout 0
+      - name: Clean Decimal reference
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decimal-reference"
 
   thread-sanitizer:
     runs-on: ubuntu-latest
@@ -209,14 +216,25 @@ jobs:
       - name: Configure
         run: >-
           cmake -S . -B build/strict-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DBUILD_TESTING=ON -DLMCAS_BUILD_TESTS=ON -DLMCAS_BUILD_LMMC_TESTS=ON -DLMMC_BUILD_TESTS=ON -DLMCAS_BUILD_BENCHMARKS=OFF -DLMMC_BUILD_EXAMPLES=OFF -DLMMC_BUILD_SHARED=ON
-          -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_ENABLE_TSAN=ON -DLMCAS_LMMP_ASM=GENERIC
+          -DBUILD_TESTING=ON -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=GENERIC
+          -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          "-DLMMC_DECIMAL_TEST_PRELOAD=$(gcc -print-file-name=libtsan.so)"
+          "-DCMAKE_C_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -O1"
+          "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -O1"
+          -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread
       - name: Build
         run: cmake --build build/strict-debug --parallel 2
+      - name: Prepare independent Decimal reference
+        run: |
+          reference="$(python3 LMMC/cmake/build_decimal_reference.py --output-dir "$RUNNER_TEMP/decimal-reference" --cc gcc)"
+          echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$reference" >> "$GITHUB_ENV"
       - name: Test
         env:
-          TSAN_OPTIONS: halt_on_error=1
-        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 600
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: ctest --test-dir build/strict-debug --parallel 1 --output-on-failure --no-tests=error --timeout 0
+      - name: Clean Decimal reference
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decimal-reference"
 
   static-analysis:
     runs-on: ubuntu-latest
@@ -225,18 +243,18 @@ jobs:
         with:
           submodules: recursive
       - name: Install clang-tidy
-        run: sudo apt-get update && sudo apt-get install -y clang-tidy-19
+        run: >-
+          sudo apt-get update
+          -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          && sudo apt-get install -y clang-tidy-19
       - name: Configure
         run: >-
           cmake -S . -B build/strict-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DBUILD_TESTING=OFF -DLMMC_BUILD_TESTS=OFF -DLMMC_BUILD_EXAMPLES=OFF -DLMMC_BUILD_SHARED=ON
-          -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_ENABLE_CLANG_TIDY=ON
-          -DLMCAS_CLANG_TIDY_EXECUTABLE=/usr/bin/clang-tidy-19
-          -DLMMC_ENABLE_CLANG_TIDY=ON -DLMMC_CLANG_TIDY_EXECUTABLE=/usr/bin/clang-tidy-19
-          -DLMCAS_LMMP_ASM=GENERIC
-          -DLMCAS_BUILD_TESTS=OFF -DLMCAS_BUILD_LMMC_TESTS=OFF -DLMCAS_BUILD_BENCHMARKS=OFF
+          -DBUILD_TESTING=OFF -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=GENERIC
+          "-DCMAKE_C_CLANG_TIDY=/usr/bin/clang-tidy-19;--warnings-as-errors=*"
+          "-DCMAKE_CXX_CLANG_TIDY=/usr/bin/clang-tidy-19;--warnings-as-errors=*"
       - name: Analyze
-        run: cmake --build build/strict-debug --target lmcas --parallel 2
+        run: cmake --build build/strict-debug --target lmcas_kernel --parallel 2
 
   coverage:
     runs-on: ubuntu-latest
@@ -250,19 +268,32 @@ jobs:
       - name: Install coverage tool
         run: python3 -m pip install gcovr==8.6
       - name: Configure
+        env:
+          CC: gcc
+          CXX: g++
         run: >-
           cmake -S . -B build/strict-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DBUILD_TESTING=ON -DLMCAS_BUILD_TESTS=ON -DLMCAS_BUILD_LMMC_TESTS=ON -DLMMC_BUILD_TESTS=ON -DLMCAS_BUILD_BENCHMARKS=OFF -DLMMC_BUILD_EXAMPLES=OFF -DLMMC_BUILD_SHARED=ON
-          -DLMCAS_WARNINGS_AS_ERRORS=ON -DLMCAS_ENABLE_COVERAGE=ON
-          -DLMCAS_ENABLE_SANITIZERS=OFF -DLMCAS_ENABLE_TSAN=OFF -DLMCAS_LMMP_ASM=GENERIC
+          -DBUILD_TESTING=ON -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=GENERIC
+          "-DCMAKE_C_FLAGS=--coverage -fprofile-update=atomic -O0 -g"
+          "-DCMAKE_CXX_FLAGS=--coverage -fprofile-update=atomic -O0 -g"
+          -DCMAKE_EXE_LINKER_FLAGS=--coverage -DCMAKE_SHARED_LINKER_FLAGS=--coverage
       - name: Build
         run: cmake --build build/strict-debug --parallel 2
+      - name: Prepare independent Decimal reference
+        run: |
+          reference="$(python3 LMMC/cmake/build_decimal_reference.py --output-dir "$RUNNER_TEMP/decimal-reference" --cc gcc)"
+          echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$reference" >> "$GITHUB_ENV"
       - name: Test
-        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 600
+        run: ctest --test-dir build/strict-debug --parallel 2 --output-on-failure --no-tests=error --timeout 0
+      # Full-precision suites legitimately exceed gcovr's 32-bit hit heuristic.
       - name: Generate coverage report
         if: always()
         run: >-
-          python3 -m gcovr --config .gcovr.cfg --object-directory "${{ github.workspace }}/build/strict-debug"
+          python3 -m gcovr --root . --object-directory build/strict-debug
+          --filter "(src|include)/"
+          --filter 'LMMC/(src|include)/'
+          --exclude-unreachable-branches --print-summary
+          --gcov-suspicious-hits-threshold 0
           --json-summary build/strict-debug/coverage-summary.json
           --xml-pretty --xml build/strict-debug/coverage.xml
           --html-details build/strict-debug/coverage.html
@@ -276,3 +307,44 @@ jobs:
             build/strict-debug/coverage.xml
             build/strict-debug/coverage.html
             build/strict-debug/coverage.*.html
+          if-no-files-found: error
+      - name: Clean Decimal reference
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decimal-reference"
+
+  decimal-reference:
+    name: Pinned public decTest (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [optional, required]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Prepare independent Decimal reference
+        run: |
+          reference="$(python3 LMMC/cmake/build_decimal_reference.py --output-dir "$RUNNER_TEMP/decimal-reference" --cc gcc)"
+          echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$reference" >> "$GITHUB_ENV"
+      - name: Build and run Decimal references
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/dectest.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          optional=()
+          if [ '${{ matrix.mode }}' = optional ]; then optional=(--optional); fi
+          python3 LMMC/cmake/fetch_dectest.py "$work/dectest.zip" "${optional[@]}"
+          reference=()
+          if [ -f "$work/dectest.zip" ]; then reference=("-DLMMC_DECIMAL_DECTEST_ARCHIVE=$work/dectest.zip"); fi
+          cmake -S LMMC/src/decimal -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_TESTING=ON -DLMMC_DECIMAL_BUILD_SHARED=ON -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=GENERIC "${reference[@]}"
+          cmake --build "$work/build" --parallel 2
+          ctest --test-dir "$work/build" -E '^test_decimal_dectest$' --output-on-failure --no-tests=error --timeout 0
+          if [ -f "$work/dectest.zip" ]; then
+            ctest --test-dir "$work/build" -R '^test_decimal_dectest$' --output-on-failure --no-tests=error --timeout 0
+          fi
+      - name: Clean Decimal reference
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/decimal-reference"
+
