@@ -1,331 +1,113 @@
-#include "internal/expression_transform.hpp"
-#include "internal/transform_support.hpp"
-#include "internal/normalization_utils.hpp"
-#include "assumption_context.hpp"
-#include "inference_engine.hpp"
-#include "residual_verification.hpp"
-#include <cmath>
-#include <exception>
+#include "transform_internal.hpp"
 
-namespace LMCAS {
-using namespace transform_detail;
-
-
-static std::shared_ptr<SymbolicExpr> te_fourier_unevaluated(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& t,
-    const std::string& omega) {
-    return detail::make_expression_ptr(detail::make_node<TransformNode>(
-        TransformNode::TransformType::Fourier, detail::node(f)->clone(), t,
-        SymbolicFactory::create_variable(omega)));
-}
-
-static bool te_is_abs_variable(const std::shared_ptr<const SymbolicNode>& node,
-                               const std::string& variable) {
-    auto function = std::dynamic_pointer_cast<const FunctionNode>(node);
-    if (!function || function->type() != FunctionNode::FuncType::Abs ||
-        function->arguments().size() != 1) return false;
-    auto argument = std::dynamic_pointer_cast<const VariableNode>(function->arguments()[0]);
-    return argument && !argument->is_constant() && argument->name() == variable;
-}
-static std::shared_ptr<SymbolicExpr> te_abs_decay(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& t, ComputationContext& context) {
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto function = std::dynamic_pointer_cast<const FunctionNode>(detail::node(f));
-    if (!function || function->type() != FunctionNode::FuncType::Exp ||
-        function->arguments().size() != 1) return nullptr;
-    auto argument = detail::make_expression_ptr(function->arguments()[0]);
-    auto parts = te_split_coeff(argument, t);
-    if (!te_is_abs_variable(detail::node(parts.second), t)) return nullptr;
-    return detail::make_expression_ptr(detail::normalize_node(SymbolicFactory::create_multiply({
-        SymbolicFactory::create_number(BigInt(-1)), detail::node(parts.first)}), transform_budget));
-}
-
-static std::shared_ptr<SymbolicExpr> te_decay_condition(
-    const std::shared_ptr<SymbolicExpr>& rate) {
-    auto product = std::dynamic_pointer_cast<const MultiplyNode>(detail::node(rate));
-    if (!product) return te_gt_condition(rate, SymbolicExpr::number(0));
-    std::vector<std::shared_ptr<const SymbolicNode>> factors;
-    for (const auto& factor : product->operands()) {
-        auto number = std::dynamic_pointer_cast<const NumberNode>(factor);
-        if (!number || !number->is_positive()) factors.push_back(factor);
-    }
-    auto lhs = detail::make_expression_ptr(SymbolicFactory::create_multiply(std::move(factors)));
-    return te_gt_condition(lhs, SymbolicExpr::number(0));
-}
-
-static bool te_accept_decay(const std::shared_ptr<SymbolicExpr>& rate,
-                            const AssumptionContext& assumptions,
-                            std::vector<std::shared_ptr<SymbolicExpr>>& conditions,
-                            ComputationContext& context) {
-    InferenceEngine inference(assumptions);
-    auto real = inference.query_real_checked(*rate, context);
-    if (!real) {
-        if (real.error().code == CasErrc::DomainError) return false;
-        throw real.error();
-    }
-    if (real.value() != Tribool::True) {
-        return false;
-    }
-    auto positive = inference.query_positive_checked(*rate, context);
-    if (!positive) {
-        throw positive.error();
-    }
-    if (positive.value() == Tribool::True) {
-        return true;
-    }
-    auto nonpositive = inference.query_nonpositive_checked(*rate, context);
-    if (!nonpositive) {
-        throw nonpositive.error();
-    }
-    if (positive.value() == Tribool::False || nonpositive.value() == Tribool::True) {
-        return false;
-    }
-    conditions.push_back(te_decay_condition(rate));
-    return true;
-}
-
-static std::shared_ptr<SymbolicExpr> te_abs_fourier(
-    const std::shared_ptr<SymbolicExpr>& rate, const std::string& omega, ComputationContext& context) {
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto two = SymbolicFactory::create_number(BigInt(2));
-    auto denominator = SymbolicFactory::create_add({
-        SymbolicFactory::create_power(detail::node(rate), two),
-        SymbolicFactory::create_power(SymbolicFactory::create_variable(omega), two)});
-    auto reciprocal = SymbolicFactory::create_power(
-        denominator, SymbolicFactory::create_number(BigInt(-1)));
-    return detail::make_expression_ptr(detail::normalize_node(SymbolicFactory::create_multiply({
-        two, detail::node(rate), reciprocal}), transform_budget));
-}
-
-static std::shared_ptr<SymbolicExpr> te_gaussian_fourier(
-    const Rational& rate, const std::string& omega) {
-    auto pi = detail::make_expression_ptr(detail::make_node<VariableNode>("pi", true));
-    auto coefficient = SymbolicExpr::sqrt(
-        SymbolicExpr::divide(pi, SymbolicExpr::number(rate)));
-    auto exponent = SymbolicExpr::multiply(SymbolicExpr::number(-Rational(1) / (Rational(4) * rate)),
-        SymbolicExpr::power(SymbolicExpr::variable(omega), SymbolicExpr::number(2)));
-    return SymbolicExpr::multiply(coefficient, SymbolicExpr::exp(exponent));
-}
-
-
-static std::shared_ptr<SymbolicExpr> fourier_transform_core(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& t,
-    const std::string& omega, ComputationContext& context,
-    const AssumptionContext& assumptions,
-    std::vector<std::shared_ptr<SymbolicExpr>>& conditions);
-
-static std::shared_ptr<SymbolicExpr> te_fourier_sum(
-    const AddNode& addition, const std::string& t, const std::string& omega,
-    ComputationContext& context, const AssumptionContext& assumptions,
-    std::vector<std::shared_ptr<SymbolicExpr>>& conditions) {
-    std::shared_ptr<SymbolicExpr> result;
-    for (const auto& operand : addition.operands()) {
-        auto transformed = fourier_transform_core(detail::make_expression_ptr(operand),
-            t, omega, context, assumptions, conditions);
-        if (!transformed) return nullptr;
-        result = result ? SymbolicExpr::add(result, transformed) : transformed;
-    }
+namespace lmcas::analysis::transform_detail {
+namespace {
+Transform gaussian_image(const Expression &rate, const Expression &variable, Work &work, bool inverse) {
+    Transform result{work.one, {}, {}};
+    work.positive_rate(result, rate);
+    const auto four_rate = work.binary(Kind::Multiply, work.number(4), rate);
+    const auto square = work.binary(Kind::Power, variable, work.number(2));
+    const auto exponential = work.function(Function::Exp,
+        work.negative(work.binary(Kind::Divide, square, four_rate)));
+    const auto scale = inverse ? work.binary(Kind::Divide, work.one,
+        work.function(Function::Sqrt, work.binary(Kind::Multiply, four_rate, work.pi()))) :
+        work.function(Function::Sqrt, work.binary(Kind::Divide, work.pi(), rate));
+    result.value = work.binary(Kind::Multiply, scale, exponential);
+    work.premise(result.region, variable, Property::Real, true);
     return result;
 }
-
-static std::shared_ptr<SymbolicExpr> fourier_transform_core(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& t,
-    const std::string& omega, ComputationContext& context,
-    const AssumptionContext& assumptions,
-    std::vector<std::shared_ptr<SymbolicExpr>>& conditions) {
-    auto step = context.consume_steps(1, "fourier_transform.recursive");
-    if (!step) {
-        return nullptr;
+void constant_integral(const Expression &value, Work &work) {
+    const auto finite = take(semantics::query(value, Property::Finite, work.context()));
+    if (finite.verdict() == Verdict::Disproven)
+        throw Failure{ErrorCode::Domain, "Fourier integrand is not finite"};
+    if (take(semantics::query(value, Property::Nonzero, work.context())).verdict() == Verdict::Proven)
+        throw Divergent{};
+    throw Unsupported{};
+}
+std::optional<Expression> cauchy_rate(const Expression &value, const Expression &variable, Work &work) {
+    Expression denominator = value;
+    if (value.kind() == Kind::Divide && work.is(take(value.child(0)), 1)) {
+        denominator = take(value.child(1));
+    } else if (value.kind() == Kind::Power && work.is(take(value.child(1)), -1)) {
+        denominator = take(value.child(0));
+    } else {
+        return std::nullopt;
     }
-    if (!f || !detail::node(f)) {
-        return nullptr;
-    }
-    if (!te_depends_on(f, t)) {
-        return te_fourier_unevaluated(f, t, omega);
-    }
-    auto addition = std::dynamic_pointer_cast<const AddNode>(detail::node(f));
-    if (addition) {
-        return te_fourier_sum(*addition, t, omega, context, assumptions, conditions);
-    }
-    auto [coefficient, body] = te_split_coeff(f, t);
-    if (!coefficient->is_one()) {
-        auto transformed = fourier_transform_core(body, t, omega, context, assumptions, conditions);
-        if (transformed) {
-            return SymbolicExpr::multiply(coefficient, transformed);
+    if (denominator.kind() != Kind::Add) return std::nullopt;
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto term = take(denominator.child(i));
+        const auto degree = work.degree(term, variable);
+        const auto constant = take(denominator.child(1 - i));
+        if (degree && work.is(*degree, 2) && !work.depends(constant, variable)) {
+            if (take(semantics::query(constant, Property::Real, work.context())).verdict() != Verdict::Proven)
+                return std::nullopt;
+            // A negative constant has real-axis poles, not an ordinary L1 transform.
+            const auto positive = take(semantics::query(constant, Property::Positive, work.context()));
+            if (positive.verdict() == Verdict::Disproven)
+                throw Divergent{};
+            if (positive.verdict() != Verdict::Proven) return std::nullopt;
+            return work.function(Function::Sqrt, constant);
         }
     }
-    if (const auto gaussian_rate = te_match_pure_gaussian(f, t)) {
-        return te_gaussian_fourier(*gaussian_rate, omega);
-    }
-    auto decay = te_abs_decay(f, t, context);
-    if (decay) {
-        if (te_accept_decay(decay, assumptions, conditions, context)) {
-            return te_abs_fourier(decay, omega, context);
-        }
-        return te_fourier_unevaluated(f, t, omega);
-    }
-    return te_fourier_unevaluated(f, t, omega);
+    return std::nullopt;
+}
 }
 
-TransformEngineResult fourier_transform_checked(
-    const std::shared_ptr<SymbolicExpr>& f,
-    const std::string& t,
-    const std::string& omega,
-    ComputationContext& context) {
-    const std::string operation = "fourier_transform";
-    auto valid = te_validate_expr_vars(f, t, omega, context, operation);
-    if (!valid) return TransformEngineResult::failure(valid.error());
-    auto step = context.consume_steps(8, operation);
-    if (!step) return TransformEngineResult::failure(step.error());
-    try {
-        AssumptionContext empty_assumptions;
-        const auto& assumptions = context.assumptions() ? *context.assumptions() : empty_assumptions;
-        std::vector<std::shared_ptr<SymbolicExpr>> conditions;
-        auto expression = fourier_transform_core(f, t, omega, context, assumptions, conditions);
-        auto final_access = context.consume_steps(0, operation);
-        if (!final_access) {
-            return TransformEngineResult::failure(final_access.error());
-        }
-        auto result = te_wrap_transform_result(std::move(expression), operation);
-        if (result) result.value().value.conditions = std::move(conditions);
-        return result;
-    } catch (const CasError& error) {
-        return TransformEngineResult::failure(error);
-    } catch (const std::bad_alloc&) {
-        return TransformEngineResult::failure(CasErrc::ResourceLimit,
-                                              "transform allocation failed",
-                                              operation);
-    } catch (const std::exception& e) {
-        return TransformEngineResult::failure(CasErrc::InternalInvariant,
-                                              e.what(), operation);
-    }
-}
-
-TransformEngineResult fourier_transform_checked(
-    const std::shared_ptr<SymbolicExpr>& f,
-    const std::string& t,
-    const std::string& omega) {
-    ComputationContext context;
-    return fourier_transform_checked(f, t, omega, context);
-}
-
-static std::shared_ptr<SymbolicExpr> inverse_fourier_transform_core(
-    const std::shared_ptr<SymbolicExpr>& F, const std::string& omega,
-    const std::string& t, ComputationContext& context) {
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto step = context.consume_steps(1, "inverse_fourier_transform.recursive");
-    if (!step) return nullptr;
-    if (!F || !LMCAS::detail::node(F)) return nullptr;
-    auto tv = SymbolicExpr::variable(t);
-    if (!te_depends_on(F, omega)) {
-        return LMCAS::detail::make_expression_ptr(LMCAS::detail::make_node<TransformNode>(
-            TransformNode::TransformType::InverseFourier, LMCAS::detail::node(F)->clone(), omega,
-            SymbolicFactory::create_variable(t)));
-    }
-    auto add_node = std::dynamic_pointer_cast<const AddNode>(LMCAS::detail::node(F));
-    if (add_node) {
-        std::shared_ptr<SymbolicExpr> result;
-        for (auto& op : add_node->operands()) {
-            auto ift = inverse_fourier_transform_core(
-                LMCAS::detail::make_expression_ptr(op), omega, t, context);
-            if (!ift) {
-                return LMCAS::detail::make_expression_ptr(LMCAS::detail::make_node<TransformNode>(
-                    TransformNode::TransformType::InverseFourier, LMCAS::detail::node(F)->clone(), omega,
-                    SymbolicFactory::create_variable(t)));
-            }
-            result = result ? SymbolicExpr::add(result, ift) : ift;
-        }
+Transform fourier_core(const Expression &value, const Expression &variable,
+    const Expression &spectral, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    take(work.execution.step());
+    if (auto result = linearity(value, variable, spectral, work, fourier_core)) return std::move(*result);
+    if (!work.depends(value, variable)) constant_integral(value, work);
+    if (const auto rate = work.gaussian(value, variable)) return gaussian_image(*rate, spectral, work, false);
+    if (const auto rate = work.decay(value, variable)) {
+        Transform result{work.one, {}, {}};
+        work.positive_rate(result, *rate);
+        result.value = work.binary(Kind::Divide, work.binary(Kind::Multiply, work.number(2), *rate),
+            work.binary(Kind::Add, work.binary(Kind::Power, *rate, work.number(2)),
+                work.binary(Kind::Power, spectral, work.number(2))));
+        work.premise(result.region, spectral, Property::Real, true);
         return result;
     }
-
-    auto canonical = te_abs_fourier(SymbolicExpr::number(1), omega, context);
-    if (detail::normalize_node(detail::node(F), transform_budget)->equals(*detail::node(canonical))) {
-        auto abs_t = detail::make_expression_ptr(detail::make_node<FunctionNode>(
-            FunctionNode::FuncType::Abs,
-            std::vector<std::shared_ptr<const SymbolicNode>>{detail::node(tv)}));
-        return SymbolicExpr::exp(SymbolicExpr::multiply(
-            SymbolicExpr::number(-1), abs_t));
+    if (value.function() == Function::Exp) {
+        if (const auto rate = work.linear(take(value.child(0)), variable)) {
+            if (take(semantics::query(*rate, Property::Real, work.context())).verdict() == Verdict::Proven)
+                throw Divergent{};
+        }
     }
-
-    if (const auto rate = te_match_pure_gaussian(F, omega)) {
-        auto pi = detail::make_expression_ptr(detail::make_node<VariableNode>("pi", true));
-        auto coefficient = SymbolicExpr::divide(SymbolicExpr::number(1),
-            SymbolicExpr::sqrt(SymbolicExpr::multiply(
-                SymbolicExpr::number(Rational(4) * *rate), pi)));
-        auto exponent = SymbolicExpr::multiply(
-            SymbolicExpr::number(-Rational(1) / (Rational(4) * *rate)),
-            SymbolicExpr::power(tv, SymbolicExpr::number(2)));
-        return SymbolicExpr::multiply(
-            coefficient, SymbolicExpr::exp(exponent));
-    }
-    return LMCAS::detail::make_expression_ptr(LMCAS::detail::make_node<TransformNode>(
-        TransformNode::TransformType::InverseFourier, LMCAS::detail::node(F)->clone(), omega,
-        SymbolicFactory::create_variable(t)));
+    throw Unsupported{};
 }
-
-TransformEngineResult inverse_fourier_transform_checked(
-    const std::shared_ptr<SymbolicExpr>& F,
-    const std::string& omega,
-    const std::string& t,
-    ComputationContext& context) {
-    const std::string operation = "inverse_fourier_transform";
-    auto valid = te_validate_expr_vars(F, omega, t, context, operation);
-    if (!valid) return TransformEngineResult::failure(valid.error());
-    auto step = context.consume_steps(8, operation);
-    if (!step) return TransformEngineResult::failure(step.error());
-    try {
-        auto expression = inverse_fourier_transform_core(
-            F, omega, t, context);
-        auto final_access = context.consume_steps(0, operation);
-        if (!final_access) {
-            return TransformEngineResult::failure(final_access.error());
-        }
-        auto result = te_wrap_transform_result(expression, operation);
-        if (!result) return result;
-        AssumptionContext empty_assumptions;
-        const auto& assumptions = context.assumptions() ? *context.assumptions() : empty_assumptions;
-        std::vector<std::shared_ptr<SymbolicExpr>> conditions;
-        auto round_trip = fourier_transform_core(
-            expression, t, omega, context, assumptions, conditions);
-        if (!round_trip || !conditions.empty() ||
-            te_contains_transform(LMCAS::detail::node(round_trip))) {
-            return TransformEngineResult::failure(
-                CasErrc::Inconclusive,
-                "inverse Fourier round trip is not proved", operation);
-        }
-        auto verified = check_equivalent(round_trip, F, context);
-        if (!verified) return TransformEngineResult::failure(verified.error());
-        if (!std::holds_alternative<ProvedZeroResidual>(verified.value())) {
-            return TransformEngineResult::failure(
-                CasErrc::Inconclusive,
-                "inverse Fourier round trip is not proved", operation);
-        }
-        result.value().certificate =
-            ExactRoundTripProof{SymbolicExpr::number(0)};
+Transform inverse_fourier_core(const Expression &value, const Expression &spectral,
+    const Expression &variable, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    take(work.execution.step());
+    if (auto result = linearity(value, spectral, variable, work, inverse_fourier_core)) return std::move(*result);
+    if (!work.depends(value, spectral)) constant_integral(value, work);
+    if (const auto rate = work.gaussian(value, spectral)) return gaussian_image(*rate, variable, work, true);
+    if (const auto rate = cauchy_rate(value, spectral, work)) {
+        Transform result{work.one, {}, {}};
+        work.positive_rate(result, *rate);
+        result.value = work.binary(Kind::Divide, work.function(Function::Exp,
+            work.negative(work.binary(Kind::Multiply, *rate, work.function(Function::Abs, variable)))),
+            work.binary(Kind::Multiply, work.number(2), *rate));
+        work.premise(result.region, variable, Property::Real, true);
         return result;
-    } catch (const CasError& error) {
-        return TransformEngineResult::failure(error);
-    } catch (const std::bad_alloc&) {
-        return TransformEngineResult::failure(CasErrc::ResourceLimit,
-                                              "transform allocation failed",
-                                              operation);
-    } catch (const std::exception& e) {
-        return TransformEngineResult::failure(CasErrc::InternalInvariant,
-                                              e.what(), operation);
     }
+    throw Unsupported{};
 }
+} // namespace lmcas::analysis::transform_detail
 
-TransformEngineResult inverse_fourier_transform_checked(
-    const std::shared_ptr<SymbolicExpr>& F,
-    const std::string& omega,
-    const std::string& t) {
-    ComputationContext context;
-    return inverse_fourier_transform_checked(F, omega, t, context);
+namespace lmcas::analysis {
+Outcome<std::optional<Transform>> fourier(Expression value, Expression variable,
+    Expression spectral, Context &context) {
+    return transform_detail::run(std::move(value), std::move(variable), std::move(spectral),
+        context, transform_detail::fourier_core);
 }
-
+Outcome<std::optional<Transform>> inverse_fourier(Expression value, Expression spectral,
+    Expression variable, Context &context) {
+    return transform_detail::run(std::move(value), std::move(spectral), std::move(variable),
+        context, transform_detail::inverse_fourier_core);
 }
+} // namespace lmcas::analysis
