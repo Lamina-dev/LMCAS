@@ -1,150 +1,106 @@
-#include <stdexcept>
-#include "internal/expression_transform.hpp"
-#include "limit_result.hpp"
-#include "internal/calculus_utils_support.hpp"
-#include "internal/symbolic_ast.hpp"
-#include "internal/assumption_facts.hpp"
-#include "internal/facts_query.hpp"
-#include "internal/pointwise_comparison.hpp"
-#include "assumption_context.hpp"
+#include <lmcas/calculus.hpp>
+#include <lmcas/algebra.hpp>
+#include <lmcas/rules.hpp>
 
-namespace LMCAS {
-using namespace calculus_utils_detail;
+#include "expression_internal.hpp"
 
+namespace lmcas::calculus {
 namespace {
-Result<detail::SymbolicNodePtr> select_continuity_branch(
-    const PiecewiseNode& piecewise, const FactsQuery& facts,
-    const AssumptionContext& assumptions, ComputationContext& context) {
-    for (const auto& branch : piecewise.branches()) {
-        auto access = context.consume_steps(1, "continuity_at");
-        if (!access) { return Result<detail::SymbolicNodePtr>::failure(access.error()); }
-        auto defined = detail::query_definedness(branch.condition, facts, Domain::Real, context);
-        if (!defined) { return Result<detail::SymbolicNodePtr>::failure(defined.error()); }
-        const auto truth = defined.value() == Tribool::True
-            ? assumptions.evaluate_condition(detail::expression_from_node(branch.condition))
-            : Tribool::Unknown;
-        if (truth == Tribool::Unknown) {
-            return Result<detail::SymbolicNodePtr>::failure(CasErrc::Inconclusive,
-                "point-value branch is undecided", "continuity_at");
+using semantics::Property;
+using semantics::Verdict;
+
+template<class T> T take(Outcome<T> result) {
+    if (!result) throw result.error();
+    return std::move(result).value();
+}
+void take(Outcome<void> result) { if (!result) throw result.error(); }
+
+const Expression *known(const LimitResult &result) {
+    const auto *value = std::get_if<semantics::Result>(&result);
+    return value && value->kind() == semantics::ResultKind::Value && value->conditions().empty() ?
+        &value->expression() : nullptr;
+}
+
+bool divergent(const LimitResult &result) {
+    if (std::holds_alternative<LimitDoesNotExist>(result)) return true;
+    const auto *value = known(result);
+    return value && value->number_properties() && !value->number_properties()->finite;
+}
+
+Verdict different(const Expression &left, const Expression &right, Context &context) {
+    // A jump requires a nonzero difference at the admitted parameter values.
+    auto difference = take(subtract(left, right, context));
+    auto proof = take(semantics::query(difference, Property::Nonzero, context)).verdict();
+    if (proof != Verdict::Undetermined) return proof;
+    const auto expanded = take(algebra::expand(difference, context));
+    if (expanded.conditions().empty()) {
+        const auto simplified = take(semantics::simplify(expanded.expression(), context));
+        if (simplified.conditions().empty()) {
+            difference = simplified.expression();
+            proof = take(semantics::query(difference, Property::Nonzero, context)).verdict();
+            if (proof != Verdict::Undetermined) return proof;
         }
-        if (truth == Tribool::True) { return branch.expression; }
     }
-    return piecewise.default_expr();
+    const auto same = take(semantics::equivalent(left, right, context));
+    return same.verdict() == Verdict::Proven && same.conditions().empty() ?
+        Verdict::Disproven : Verdict::Undetermined;
 }
+} // namespace
 
-Result<ExprPtr> continuity_point_value(
-    ExprPtr value, const FactsQuery& facts, ComputationContext& context) {
-    const AssumptionContext empty_assumptions;
-    const auto& assumptions = context.assumptions() ? *context.assumptions() : empty_assumptions;
-    while (const auto piecewise = std::dynamic_pointer_cast<const PiecewiseNode>(detail::node(value))) {
-        auto selected = select_continuity_branch(*piecewise, facts, assumptions, context);
-        if (!selected) { return Result<ExprPtr>::failure(selected.error()); }
-        if (!selected.value()) { return ExprPtr{}; }
-        value = detail::make_expression_ptr(selected.value());
-    }
-    return value;
-}
+Outcome<std::optional<Continuity>> continuity_at(
+    Expression value, Expression variable, Expression point, Context &context) {
+    return detail::guarded([&]() -> Outcome<std::optional<Continuity>> {
+        try {
+            detail::Execution execution(context);
+            take(detail::measure(value, execution));
+            take(detail::measure(variable, execution));
+            take(detail::measure(point, execution));
+            if (variable.kind() != ExpressionKind::Symbol ||
+                (value.shape() && value.shape()->kind != ShapeKind::Scalar) ||
+                (point.shape() && point.shape()->kind != ShapeKind::Scalar))
+                return Failure{ErrorCode::InvalidArgument, "continuity requires scalar values and a symbol variable"};
+            if (!point.shape()) return std::optional<Continuity>{};
+            const auto defined = take(semantics::query(point, Property::Defined, context)).verdict();
+            if (defined == Verdict::Disproven)
+                return Failure{ErrorCode::Domain, "continuity point is undefined"};
+            if (defined != Verdict::Proven) return std::optional<Continuity>{};
+            const auto real = take(semantics::query(point, Property::Real, context)).verdict();
+            if (real == Verdict::Disproven)
+                return Failure{ErrorCode::Domain, "continuity requires a finite real point"};
+            if (real != Verdict::Proven) return std::optional<Continuity>{};
 
-ContinuityResult classify_continuity_point_value(
-    const ExprPtr& limit, const ExprPtr& value,
-    const FactsQuery& facts, ComputationContext& context) {
-    auto defined = detail::query_definedness(detail::node(value), facts, Domain::Real, context);
-    if (!defined) { return ContinuityResult::failure(defined.error()); }
-    if (defined.value() == Tribool::False) {
-        return ContinuityResult::success(ContinuityType::Removable);
-    }
-    if (defined.value() != Tribool::True) {
-        return ContinuityResult::failure(CasErrc::Inconclusive,
-            "point-value definedness is unknown", "continuity_at");
-    }
-    auto same = detail::compare_pointwise_values(limit, value, context, Domain::Real);
-    if (!same) { return ContinuityResult::failure(same.error()); }
-    if (same.value() == Tribool::True) {
-        return ContinuityResult::success(ContinuityType::Continuous);
-    }
-    if (same.value() == Tribool::False) {
-        return ContinuityResult::success(ContinuityType::Removable);
-    }
-    return ContinuityResult::failure(CasErrc::Inconclusive,
-        "point value could not be compared with the limit", "continuity_at");
-}
+            const auto side = [&](LimitDirection direction) {
+                return take(calculus::limit(take(lmcas::limit(value,
+                    {variable, point, BindingDomain::Real, direction}, context)), context));
+            };
+            const auto left = side(LimitDirection::FromBelow);
+            const auto right = side(LimitDirection::FromAbove);
+            if (divergent(left) || divergent(right)) return std::optional<Continuity>{Continuity::Essential};
+            const auto *a = known(left), *b = known(right);
+            if (!a || !b) return std::optional<Continuity>{};
+            if (take(semantics::query(*a, Property::Real, context)).verdict() != Verdict::Proven ||
+                take(semantics::query(*b, Property::Real, context)).verdict() != Verdict::Proven)
+                return std::optional<Continuity>{};
+            const auto sides = different(*a, *b, context);
+            if (sides == Verdict::Proven) return std::optional<Continuity>{Continuity::Jump};
+            if (sides != Verdict::Disproven) return std::optional<Continuity>{};
 
-ContinuityResult continuity_with_limit(
-    const ExprPtr& f, const std::string& var, const ExprPtr& point,
-    const ExprPtr& limit, ComputationContext& context) try {
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto value = detail::make_expression_ptr(detail::substitute_node(detail::node(f), var, detail::node(point), transform_budget));
-    if (!value) {
-        return ContinuityResult::failure(CasErrc::InternalInvariant,
-            "substitution produced no value", "continuity_at");
-    }
-    std::optional<detail::AssumptionFacts> assumed;
-    if (context.assumptions()) { assumed.emplace(*context.assumptions()); }
-    const auto& facts = assumed ? static_cast<const FactsQuery&>(*assumed) : detail::no_facts();
-    auto selected = continuity_point_value(value, facts, context);
-    if (!selected) { return ContinuityResult::failure(selected.error()); }
-    if (!selected.value()) { return ContinuityResult::success(ContinuityType::Removable); }
-    return classify_continuity_point_value(limit, selected.value(), facts, context);
-} catch (const CasError& error) {
-    return ContinuityResult::failure(error);
-} catch (const std::bad_alloc&) {
-    return ContinuityResult::failure(CasErrc::ResourceLimit, "allocation failed", "continuity_with_limit");
-} catch (const std::length_error& error) {
-    return ContinuityResult::failure(CasErrc::ResourceLimit, error.what(), "continuity_with_limit");
-} catch (const std::exception& error) {
-    return ContinuityResult::failure(CasErrc::InternalInvariant, error.what(), "continuity_with_limit");
+            // Only point evaluation may turn a Domain failure into a removable hole.
+            auto at = substitute(value, take(rule(variable, point, context)), context);
+            if (!at) {
+                if (at.error().code == ErrorCode::Domain) return std::optional<Continuity>{Continuity::Removable};
+                return at.error();
+            }
+            const auto point_defined = take(semantics::query(at.value(), Property::Defined, context)).verdict();
+            if (point_defined == Verdict::Disproven) return std::optional<Continuity>{Continuity::Removable};
+            if (point_defined != Verdict::Proven) return std::optional<Continuity>{};
+            auto simplified = take(semantics::simplify(at.value(), context));
+            if (!simplified.conditions().empty()) return std::optional<Continuity>{};
+            const auto comparison = different(*a, simplified.expression(), context);
+            if (comparison == Verdict::Disproven) return std::optional<Continuity>{Continuity::Continuous};
+            if (comparison == Verdict::Proven) return std::optional<Continuity>{Continuity::Removable};
+            return std::optional<Continuity>{};
+        } catch (const Failure &failure) { return failure; }
+    });
 }
-
-ContinuityResult continuity_from_limits(
-    const ExprPtr& f, const std::string& var, const ExprPtr& point,
-    const LimitOutcome& left, const LimitOutcome& right, ComputationContext& context) {
-    const auto* left_finite = std::get_if<FiniteLimit>(&left);
-    const auto* right_finite = std::get_if<FiniteLimit>(&right);
-    if (!left_finite || !right_finite) {
-        return ContinuityResult::success(ContinuityType::Essential);
-    }
-    auto sides = detail::compare_pointwise_values(
-        left_finite->value, right_finite->value, context, Domain::Real);
-    if (!sides) { return ContinuityResult::failure(sides.error()); }
-    if (sides.value() == Tribool::False) {
-        return ContinuityResult::success(ContinuityType::Jump);
-    }
-    if (sides.value() != Tribool::True) {
-        return ContinuityResult::failure(CasErrc::Inconclusive,
-            "one-sided values could not be compared", "continuity_at");
-    }
-    return continuity_with_limit(f, var, point, left_finite->value, context);
-}
-}
-
-ContinuityResult continuity_at_checked(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var,
-    const std::shared_ptr<SymbolicExpr>& point, ComputationContext& context) {
-    const std::string operation = "continuity_at";
-    try {
-        if (!f || !point || var.empty()) {
-            return ContinuityResult::failure(CasErrc::InvalidArgument,
-                "continuity analysis requires an expression, point, and variable", operation);
-        }
-        auto input = calculus_utils_validate_expr(f, var, context, operation);
-        if (!input) { return ContinuityResult::failure(input.error()); }
-        auto left = limit_checked(f, var, point, LimitDirection::FromBelow, context);
-        if (!left) { return ContinuityResult::failure(left.error()); }
-        auto right = limit_checked(f, var, point, LimitDirection::FromAbove, context);
-        if (!right) { return ContinuityResult::failure(right.error()); }
-        return continuity_from_limits(f, var, point, left.value().value, right.value().value, context);
-    } catch (const std::bad_alloc&) {
-        return ContinuityResult::failure(CasErrc::ResourceLimit, "continuity analysis allocation failed", operation);
-    } catch (const std::exception& ex) {
-        return ContinuityResult::failure(CasErrc::InternalInvariant, ex.what(), operation);
-    }
-}
-
-ContinuityResult continuity_at_checked(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var,
-    const std::shared_ptr<SymbolicExpr>& point) {
-    ComputationContext context;
-    return continuity_at_checked(f, var, point, context);
-}
-}
+} // namespace lmcas::calculus

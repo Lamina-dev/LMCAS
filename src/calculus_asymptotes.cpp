@@ -1,411 +1,314 @@
-#include <stdexcept>
-#include "internal/expression_transform.hpp"
-#include "limit_result.hpp"
-#include "poly_utils.hpp"
-#include "root_of_utils.hpp"
-#include "solve_strategies.hpp"
-#include "internal/calculus_utils_support.hpp"
-#include "internal/symbolic_ast.hpp"
+#include <lmcas/calculus.hpp>
 
-namespace LMCAS {
+#include "rational_projection.hpp"
 
-using namespace calculus_utils_detail;
+namespace lmcas::calculus {
+namespace {
+using algebra::CoefficientDomain;
+using algebra::polynomial_detail::RationalProjection;
+using algebra::polynomial_detail::Unsupported;
+using algebra::polynomial_detail::take;
+using semantics::Property;
+using semantics::Verdict;
+using Kind = ExpressionKind;
 
-static std::shared_ptr<const SymbolicNode> denominator_factor(
-    const std::shared_ptr<const SymbolicNode>& node)
-{
-    auto power = std::dynamic_pointer_cast<const PowerNode>(node);
-    if (!power) {
-        return nullptr;
+Asymptotes rational_asymptotes(RationalProjection &projection,
+    algebra::polynomial_detail::Fraction fraction) {
+    auto &work = projection.work();
+    Asymptotes result;
+    auto divided = work.division(std::move(fraction.numerator), fraction.denominator, false, CoefficientDomain::Rational);
+    if (!divided.remainder.empty() && fraction.denominator.size() > 1) {
+        auto common = work.gcd(std::move(divided.remainder), work.copy(fraction.denominator), CoefficientDomain::Rational);
+        auto denominator = work.division(std::move(fraction.denominator), common, false, CoefficientDomain::Rational).quotient;
+        auto roots = work.roots(std::move(denominator), solve::RootDomain::Real);
+        result.vertical.reserve(roots.size());
+        for (auto &root : roots) {
+            work.step();
+            result.vertical.push_back(std::move(root.value));
+        }
     }
-    auto number = std::dynamic_pointer_cast<const NumberNode>(power->exponent());
-    if (!number) {
-        return nullptr;
-    }
-    const Rational exponent = std::holds_alternative<BigInt>(number->value())
-        ? Rational(std::get<BigInt>(number->value()))
-        : std::get<Rational>(number->value());
-    if (!(exponent < Rational(0))) {
-        return nullptr;
-    }
-    if (exponent == Rational(-1)) {
-        return power->base();
-    }
-    auto positive = LMCAS::detail::make_node<NumberNode>(-exponent);
-    return LMCAS::detail::make_node<PowerNode>(power->base(), positive);
+    // The proper remainder tends to zero on both tails, regardless of holes.
+    if (divided.quotient.empty()) result.horizontal.push_back(work.zero());
+    else if (divided.quotient.size() == 1) result.horizontal.push_back(std::move(divided.quotient.front()));
+    else if (divided.quotient.size() == 2)
+        result.oblique.push_back({std::move(divided.quotient[1]), std::move(divided.quotient[0])});
+    result.conditions = work.conditions();
+    return result;
 }
 
-static std::shared_ptr<SymbolicExpr> calculus_utils_extract_denominator(
-    const std::shared_ptr<SymbolicExpr>& expr)
-{
-    if (!expr || !LMCAS::detail::node(expr)) {
-        return nullptr;
-    }
-    auto factor = denominator_factor(LMCAS::detail::node(expr));
-    if (factor) {
-        return LMCAS::detail::make_expression_ptr(factor);
-    }
-    auto multiply = std::dynamic_pointer_cast<const MultiplyNode>(LMCAS::detail::node(expr));
-    if (!multiply) {
-        return nullptr;
-    }
-    std::vector<std::shared_ptr<const SymbolicNode>> factors;
-    for (const auto& operand : multiply->operands()) {
-        auto denominator = denominator_factor(operand);
-        if (denominator) factors.push_back(std::move(denominator));
-    }
-    if (factors.empty()) {
-        return nullptr;
-    }
-    if (factors.size() == 1) {
-        return LMCAS::detail::make_expression_ptr(factors[0]);
-    }
-    return LMCAS::detail::make_expression_ptr(
-        LMCAS::detail::make_node<MultiplyNode>(factors));
+bool proven(const Expression &value, Property property, Context &context) {
+    return take(semantics::query(value, property, context)).verdict() == Verdict::Proven;
 }
 
-static std::shared_ptr<SymbolicExpr> calculus_utils_product(
-    const std::vector<std::shared_ptr<const SymbolicNode>>& factors, ComputationContext& context)
-{
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    if (factors.empty()) {
-        return SymbolicExpr::number(1);
+bool finite_zeros(const Expression &value, const Expression &variable,
+                  std::vector<Expression> &points, detail::Execution &execution) {
+    auto &context = execution.context();
+    RationalProjection projection(variable, context);
+    auto &work = projection.work();
+    std::optional<algebra::polynomial_detail::Fraction> fraction;
+    try { fraction = projection.input(value); }
+    catch (const Unsupported &) { return false; }
+    if (fraction->numerator.empty() || !work.premises().empty()) return false;
+    for (auto &root : work.roots(std::move(fraction->numerator), solve::RootDomain::Real)) {
+        bool duplicate = false;
+        for (const auto &point : points) {
+            take(execution.step());
+            if (take(numeric_equal(point, root.value, context))) { duplicate = true; break; }
+        }
+        if (!duplicate) {
+            work.storage(work.sum(points.size(), 1));
+            points.push_back(std::move(root.value));
+        }
     }
-    if (factors.size() == 1) {
-        return LMCAS::detail::make_expression_ptr(factors[0]);
-    }
-    return detail::make_expression_ptr(detail::normalize_node(LMCAS::detail::make_node<MultiplyNode>(factors), transform_budget));
+    return true;
 }
 
-static bool calculus_utils_is_minus_one(const std::shared_ptr<const NumberNode>& number)
-{
-    if (!number) {
+/* The bound coordinate ranges over the real line outside the finite candidate
+ * set. Each child supplies its own domain and continuity proof. */
+bool continuous_except(const Expression &value, const Expression &variable,
+                       std::vector<Expression> &points, detail::Execution &execution) {
+    detail::Recursion recursion(execution);
+    if (!recursion) throw recursion.error();
+    take(execution.step());
+    if (value.precision()) return false;
+    auto &context = execution.context();
+    switch (value.kind()) {
+    case Kind::Number:
+    case Kind::Symbol:
+    case Kind::AlgebraicRoot: return proven(value, Property::Real, context);
+    case Kind::Negate:
+    case Kind::Add:
+    case Kind::Subtract:
+    case Kind::Multiply:
+    case Kind::Divide:
+    case Kind::Power:
+    case Kind::Call: break;
+    default: return false;
+    }
+    for (std::size_t i = 0; i < value.child_count(); ++i)
+        if (!continuous_except(take(value.child(i)), variable, points, execution)) return false;
+    switch (value.kind()) {
+    case Kind::Divide: {
+        const auto denominator = take(value.child(1));
+        const auto nonzero = take(semantics::query(denominator, Property::Nonzero, context)).verdict();
+        if (nonzero == Verdict::Disproven)
+            throw Failure{ErrorCode::Domain, "zero function divisor"};
+        return nonzero == Verdict::Proven || finite_zeros(denominator, variable, points, execution);
+    }
+    case Kind::Power: {
+        const auto base = take(value.child(0)), exponent = take(value.child(1));
+        if (proven(base, Property::Positive, context)) return true;
+        if (proven(exponent, Property::Positive, context) &&
+            (proven(exponent, Property::Integer, context) || proven(base, Property::Nonnegative, context))) return true;
+        return proven(exponent, Property::Integer, context) &&
+            (proven(base, Property::Nonzero, context) || finite_zeros(base, variable, points, execution));
+    }
+    case Kind::Call:
+        if (!value.function()) return false;
+        switch (*value.function()) {
+        case Function::RealPart:
+        case Function::ImagPart:
+        case Function::Conjugate: return true;
+        case Function::Arg: {
+            const auto argument = take(value.child(0));
+            return proven(argument, Property::PrincipalLogInterior, context) ||
+                (proven(argument, Property::Real, context) &&
+                    (proven(argument, Property::Nonzero, context) || finite_zeros(argument, variable, points, execution)));
+        }
+        case Function::Sin:
+        case Function::Cos:
+        case Function::Exp:
+        case Function::Atan:
+        case Function::Expm1:
+        case Function::Sinh:
+        case Function::Cosh:
+        case Function::Tanh:
+        case Function::Asinh:
+        case Function::Erf:
+        case Function::Erfc:
+        case Function::Si:
+        case Function::Max:
+        case Function::Min:
+        case Function::Abs: return true;
+        case Function::Asin:
+        case Function::Acos: return proven(value, Property::Real, context);
+        case Function::Tan:
+        case Function::Cot:
+        case Function::Sec:
+        case Function::Csc: {
+            const auto target = *value.function();
+            const auto denominator = take(apply(target == Function::Cot || target == Function::Csc ?
+                Function::Sin : Function::Cos, take(value.child(0)), context));
+            return proven(denominator, Property::Nonzero, context) ||
+                finite_zeros(denominator, variable, points, execution);
+        }
+        case Function::Acosh: {
+            const auto margin = take(subtract(take(value.child(0)), take(integer(1, context)), context));
+            return proven(margin, Property::Nonnegative, context);
+        }
+        case Function::Atanh: {
+            const auto argument = take(value.child(0)), one = take(integer(1, context));
+            return proven(take(add(one, argument, context)), Property::Positive, context) &&
+                proven(take(subtract(one, argument, context)), Property::Positive, context);
+        }
+        case Function::Log1p: {
+            const auto argument = take(add(take(integer(1, context)), take(value.child(0)), context));
+            return proven(argument, Property::Positive, context) ||
+                (proven(argument, Property::Nonnegative, context) && finite_zeros(argument, variable, points, execution));
+        }
+        case Function::Sqrt: return proven(take(value.child(0)), Property::Nonnegative, context);
+        case Function::Ln:
+        case Function::Log10: {
+            const auto argument = take(value.child(0));
+            return proven(argument, Property::Positive, context) ||
+                (proven(argument, Property::Nonnegative, context) && finite_zeros(argument, variable, points, execution));
+        }
+        case Function::Gamma:
+        case Function::LogGamma:
+        case Function::Digamma:
+        case Function::Ci: return proven(take(value.child(0)), Property::Positive, context);
+        case Function::Ei:
+        case Function::Sign: {
+            const auto argument = take(value.child(0));
+            return proven(argument, Property::Nonzero, context) || finite_zeros(argument, variable, points, execution);
+        }
+        case Function::Li: {
+            const auto argument = take(value.child(0));
+            return proven(argument, Property::Positive, context) &&
+                proven(take(subtract(argument, take(integer(1, context)), context)), Property::Nonzero, context);
+        }
+        case Function::LambertW: return proven(take(value.child(0)), Property::Nonnegative, context);
+        case Function::Beta:
+            return proven(take(value.child(0)), Property::Positive, context) &&
+                proven(take(value.child(1)), Property::Positive, context);
+        case Function::Log: {
+            const auto base = take(value.child(1));
+            return proven(take(value.child(0)), Property::Positive, context) &&
+                proven(base, Property::Positive, context) &&
+                proven(take(subtract(base, take(integer(1, context)), context)), Property::Nonzero, context);
+        }
+        case Function::Atan2:
+            return proven(take(value.child(0)), Property::Nonzero, context) ||
+                proven(take(value.child(1)), Property::Positive, context);
+        case Function::Zeta:
+            return proven(take(subtract(take(value.child(0)), take(integer(1, context)), context)),
+                Property::Nonzero, context);
+        case Function::EllipticE:
+        case Function::EllipticK: return proven(value, Property::Real, context);
+        case Function::LambertWMinusOne:
+        case Function::Remainder:
+        case Function::Floor:
+        case Function::Ceil:
+        case Function::Round: return false;
+        }
         return false;
+    default: return true;
     }
-    if (std::holds_alternative<BigInt>(number->value())) {
-        return std::get<BigInt>(number->value()) == BigInt(-1);
-    }
-    return std::get<Rational>(number->value()) == Rational(-1);
 }
 
-static bool calculus_utils_split_rational(
-    const std::shared_ptr<SymbolicExpr>& expr,
-    std::shared_ptr<SymbolicExpr>& numerator,
-    std::shared_ptr<SymbolicExpr>& denominator, ComputationContext& context)
-{
-    if (!expr || !LMCAS::detail::node(expr)) {
-        return false;
+const Expression *known(const LimitResult &result) {
+    const auto *value = std::get_if<semantics::Result>(&result);
+    return value && value->kind() == semantics::ResultKind::Value && value->conditions().empty() ?
+        &value->expression() : nullptr;
+}
+bool infinite(const LimitResult &result) {
+    const auto *value = known(result);
+    return value && value->number_properties() && !value->number_properties()->finite;
+}
+bool divergent(const LimitResult &result) {
+    return std::holds_alternative<LimitDoesNotExist>(result) || infinite(result);
+}
+bool equal(const Expression &left, const Expression &right, Context &context) {
+    const auto difference = take(subtract(left, right, context));
+    const auto proof = take(semantics::query(difference, Property::Nonzero, context)).verdict();
+    if (proof == Verdict::Undetermined) throw Unsupported{};
+    return proof == Verdict::Disproven;
+}
+
+void tail(const Expression &value, const Expression &variable, InfinitySign sign,
+          Asymptotes &result, Context &context) {
+    const auto point = take(infinity(sign, context));
+    const auto at_infinity = [&](Expression expression) {
+        return take(calculus::limit(take(lmcas::limit(std::move(expression),
+            {variable, point, BindingDomain::Real, LimitDirection::Both}, context)), context));
+    };
+    const auto height = at_infinity(value);
+    if (const auto *finite = known(height); finite && proven(*finite, Property::Real, context)) {
+        for (const auto &old : result.horizontal) if (equal(old, *finite, context)) return;
+        result.horizontal.push_back(*finite);
+        return;
     }
+    if (std::holds_alternative<LimitDoesNotExist>(height)) return;
+    if (!divergent(height)) throw Unsupported{};
+    const auto slope = at_infinity(take(divide(value, variable, context)));
+    if (divergent(slope)) return;
+    const auto *m = known(slope);
+    if (!m || !proven(*m, Property::Real, context)) throw Unsupported{};
+    const auto nonzero = take(semantics::query(*m, Property::Nonzero, context)).verdict();
+    if (nonzero == Verdict::Disproven) return;
+    if (nonzero != Verdict::Proven) throw Unsupported{};
+    const auto intercept = at_infinity(take(subtract(value, take(multiply(*m, variable, context)), context)));
+    if (divergent(intercept)) return;
+    const auto *b = known(intercept);
+    if (!b || !proven(*b, Property::Real, context)) throw Unsupported{};
+    for (const auto &old : result.oblique)
+        if (equal(old.slope, *m, context) && equal(old.intercept, *b, context)) return;
+    result.oblique.push_back({*m, *b});
+}
+} // namespace
 
-    std::vector<std::shared_ptr<const SymbolicNode>> num_factors;
-    std::vector<std::shared_ptr<const SymbolicNode>> den_factors;
-
-    auto collect_factor = [&](const std::shared_ptr<const SymbolicNode>& factor) {
-        if (auto power = std::dynamic_pointer_cast<const PowerNode>(factor)) {
-            auto exponent = std::dynamic_pointer_cast<const NumberNode>(power->exponent());
-            if (calculus_utils_is_minus_one(exponent)) {
-                den_factors.push_back(power->base());
-                return;
+Outcome<std::optional<Asymptotes>> asymptotes(Expression value, Expression variable, Context &context) {
+    return algebra::polynomial_detail::recognized<Asymptotes>([&] {
+        RationalProjection projection(variable, context);
+        auto &work = projection.work();
+        detail::Execution execution(context);
+        take(detail::measure(value, execution));
+        if (!value.shape()) throw Unsupported{};
+        if (value.shape()->kind != ShapeKind::Scalar)
+            throw Failure{ErrorCode::InvalidArgument, "asymptotes requires a scalar expression"};
+        std::optional<algebra::polynomial_detail::Fraction> fraction;
+        try { fraction = projection.input(value); }
+        catch (const Unsupported &) {}
+        Asymptotes result;
+        if (fraction) result = rational_asymptotes(projection, std::move(*fraction));
+        else if (!take(detail::occurs_free(value, variable, execution))) {
+            detail::AssumptionScope scope(context, variable, BindingDomain::Real);
+            if (!proven(value, Property::Real, context)) throw Unsupported{};
+            result.horizontal.push_back(value);
+        } else {
+            std::vector<Expression> candidates;
+            {
+                detail::AssumptionScope scope(context, variable, BindingDomain::Real);
+                if (!continuous_except(value, variable, candidates, execution)) throw Unsupported{};
             }
+            for (const auto &point : candidates) {
+                const auto side = [&](LimitDirection direction) {
+                    return take(calculus::limit(take(lmcas::limit(value,
+                        {variable, point, BindingDomain::Real, direction}, context)), context));
+                };
+                const auto below = side(LimitDirection::FromBelow);
+                const auto above = side(LimitDirection::FromAbove);
+                if (infinite(below) || infinite(above)) result.vertical.push_back(point);
+                else {
+                    for (const auto *answer : {&below, &above}) {
+                        if (std::holds_alternative<LimitDoesNotExist>(*answer)) continue;
+                        const auto *finite = known(*answer);
+                        if (!finite || !proven(*finite, Property::Real, context)) throw Unsupported{};
+                    }
+                }
+            }
+            tail(value, variable, InfinitySign::Positive, result, context);
+            tail(value, variable, InfinitySign::Negative, result, context);
         }
-        num_factors.push_back(factor);
-    };
-
-    if (auto multiply = std::dynamic_pointer_cast<const MultiplyNode>(LMCAS::detail::node(expr))) {
-        for (const auto& factor : multiply->operands()) collect_factor(factor);
-    } else {
-        collect_factor(LMCAS::detail::node(expr));
-    }
-
-    if (den_factors.empty()) {
-        return false;
-    }
-    numerator = calculus_utils_product(num_factors, context);
-    denominator = calculus_utils_product(den_factors, context);
-    return numerator && denominator;
+        work.storage(work.sum(work.sum(result.vertical.size(), result.horizontal.size()),
+            work.product(result.oblique.size(), 2)));
+        for (const auto &point : result.vertical) work.measure_output(point);
+        for (const auto &height : result.horizontal) work.measure_output(height);
+        for (const auto &line : result.oblique) {
+            work.measure_output(line.slope);
+            work.measure_output(line.intercept);
+        }
+        return result;
+    });
 }
-
-static bool calculus_utils_oblique_from_rational(
-    const std::shared_ptr<SymbolicExpr>& f,
-    const std::string& var,
-    std::shared_ptr<SymbolicExpr>& slope,
-    std::shared_ptr<SymbolicExpr>& intercept, ComputationContext& context)
-{
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    std::shared_ptr<SymbolicExpr> numerator;
-    std::shared_ptr<SymbolicExpr> denominator;
-    if (!calculus_utils_split_rational(f, numerator, denominator, context)) {
-        return false;
-    }
-
-    try {
-        auto num_poly = symbolic_to_poly<Rational>(detail::make_expression_ptr(detail::expand_node(detail::node(numerator), transform_budget)), var);
-        auto den_poly = symbolic_to_poly<Rational>(detail::make_expression_ptr(detail::expand_node(detail::node(denominator), transform_budget)), var);
-        if (!num_poly || !den_poly || den_poly.value().is_zero()) {
-            return false;
-        }
-        auto [quotient, remainder] = num_poly.value().div_mod(den_poly.value());
-        (void)remainder;
-        if (quotient.degree() != 1 || quotient.coeffs.size() < 2) {
-            return false;
-        }
-        intercept = detail::make_expression_ptr(detail::normalize_node(detail::node(SymbolicExpr::number(quotient.coeffs[0])), transform_budget));
-        slope = detail::make_expression_ptr(detail::normalize_node(detail::node(SymbolicExpr::number(quotient.coeffs[1])), transform_budget));
-        return !slope->is_zero();
-    } catch (const std::invalid_argument&) {
-        return false;
-    } catch (const std::out_of_range&) {
-        return false;
-    }
-}
-static SymbolicExprVectorResult asymptote_candidates(
-    const std::shared_ptr<SymbolicExpr>& denominator,
-    const std::string& var, ComputationContext& context,
-    const std::string& operation)
-{
-    auto solved = solve_equation(denominator, var, context, SolveOptions{});
-    if (!solved) {
-        return SymbolicExprVectorResult::failure(solved.error());
-    }
-    const auto& zero_set = solved.value();
-    const auto* finite = std::get_if<FiniteSolutions>(&zero_set);
-    if (!std::holds_alternative<EmptySolutions>(zero_set) && !finite) {
-        return SymbolicExprVectorResult::failure(
-            CasErrc::Inconclusive,
-            "asymptote denominator zeros are outside the finite exact support domain",
-            operation);
-    }
-    std::vector<std::shared_ptr<SymbolicExpr>> zeros;
-    if (!finite) {
-        return SymbolicExprVectorResult::success(std::move(zeros));
-    }
-    zeros.reserve(finite->values.size());
-    for (const auto& solution : finite->values) {
-        if (!solution.value || !LMCAS::detail::node(solution.value)) {
-            return SymbolicExprVectorResult::failure(
-                CasErrc::InternalInvariant,
-                "checked solver returned a null vertical-asymptote candidate", operation);
-        }
-        auto candidate = rootof_simplify(solution.value);
-        if (!candidate || !LMCAS::detail::node(candidate)) {
-            return SymbolicExprVectorResult::failure(
-                CasErrc::InternalInvariant,
-                "checked solver returned a malformed vertical-asymptote candidate", operation);
-        }
-        if (LMCAS::detail::contains_node_type<RootOfNode>(LMCAS::detail::node(candidate))) {
-            return SymbolicExprVectorResult::failure(
-                CasErrc::Inconclusive,
-                "vertical-asymptote candidate could not be reduced to an exact explicit point",
-                operation);
-        }
-        zeros.push_back(candidate);
-    }
-    return SymbolicExprVectorResult::success(std::move(zeros));
-}
-
-static Result<bool> is_vertical_asymptote(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var,
-    const std::shared_ptr<SymbolicExpr>& point, ComputationContext& context)
-{
-    auto right = limit_checked(f, var, point, LimitDirection::FromAbove, context);
-    if (!right && right.error().code != CasErrc::Inconclusive) {
-        return Result<bool>::failure(right.error());
-    }
-    auto left = limit_checked(f, var, point, LimitDirection::FromBelow, context);
-    if (!left && left.error().code != CasErrc::Inconclusive) {
-        return Result<bool>::failure(left.error());
-    }
-    auto infinite = [](const LimitResult& value) {
-        return value && (std::holds_alternative<PositiveInfinityLimit>(value.value().value) ||
-                         std::holds_alternative<NegativeInfinityLimit>(value.value().value));
-    };
-    if (infinite(right) || infinite(left)) { return true; }
-    if (!right) { return Result<bool>::failure(right.error()); }
-    if (!left) { return Result<bool>::failure(left.error()); }
-    return false;
-}
-
-static Result<void> collect_vertical_asymptotes(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var,
-    ComputationContext& context, AsymptoteResult& result,
-    const std::string& operation)
-{
-    auto denominator = calculus_utils_extract_denominator(f);
-    if (!denominator) {
-        return Result<void>::success();
-    }
-    auto zeros = asymptote_candidates(denominator, var, context, operation);
-    if (!zeros) {
-        return Result<void>::failure(zeros.error());
-    }
-    for (const auto& point : zeros.value()) {
-        if (!point || calculus_utils_is_infinity(point)) {
-            continue;
-        }
-        auto vertical = is_vertical_asymptote(f, var, point, context);
-        if (!vertical) {
-            return Result<void>::failure(vertical.error());
-        }
-        if (vertical.value()) result.vertical.push_back(point);
-    }
-    return Result<void>::success();
-}
-
-static bool has_oblique_asymptote(
-    const AsymptoteResult& result, const std::shared_ptr<SymbolicExpr>& slope,
-    const std::shared_ptr<SymbolicExpr>& intercept)
-{
-    for (const auto& entry : result.oblique) {
-        if (calculus_utils_expr_equal(entry.first, slope) &&
-            calculus_utils_expr_equal(entry.second, intercept)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static Result<void> collect_oblique_asymptote(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var,
-    const std::shared_ptr<SymbolicExpr>& x_expr,
-    const std::shared_ptr<SymbolicExpr>& infinity, ComputationContext& context,
-    AsymptoteResult& result)
-try {
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto quotient = SymbolicExpr::multiply(f,
-        SymbolicExpr::power(x_expr, SymbolicExpr::number(-1)));
-    auto slope_result = limit_expression_checked(
-        quotient, var, infinity, LimitDirection::Both, context);
-    if (!slope_result) {
-        return Result<void>::failure(slope_result.error());
-    }
-    auto slope = std::move(slope_result.value());
-    if (slope) slope = detail::make_expression_ptr(detail::normalize_node(detail::node(slope), transform_budget));
-    if (!slope || calculus_utils_is_infinity(slope) || slope->is_zero()) {
-        return Result<void>::success();
-    }
-    auto linear = SymbolicExpr::multiply(slope, x_expr);
-    auto remainder = SymbolicExpr::add(f,
-        SymbolicExpr::multiply(SymbolicExpr::number(-1), linear));
-    auto intercept_result = limit_expression_checked(
-        remainder, var, infinity, LimitDirection::Both, context);
-    if (!intercept_result) {
-        return Result<void>::failure(intercept_result.error());
-    }
-    auto intercept = std::move(intercept_result.value());
-    if (intercept) intercept = detail::make_expression_ptr(detail::normalize_node(detail::node(intercept), transform_budget));
-    if (intercept && !calculus_utils_is_infinity(intercept)) {
-        if (!has_oblique_asymptote(result, slope, intercept)) {
-            result.oblique.emplace_back(slope, intercept);
-        }
-    }
-    return Result<void>::success();
-} catch (const CasError& error) {
-    return Result<void>::failure(error);
-} catch (const std::bad_alloc&) {
-    return Result<void>::failure(CasErrc::ResourceLimit, "allocation failed", "collect_oblique_asymptote");
-} catch (const std::length_error& error) {
-    return Result<void>::failure(CasErrc::ResourceLimit, error.what(), "collect_oblique_asymptote");
-} catch (const std::exception& error) {
-    return Result<void>::failure(CasErrc::InternalInvariant, error.what(), "collect_oblique_asymptote");
-}
-
-static bool simplify_finite_limit(std::shared_ptr<SymbolicExpr>& value, ComputationContext& context)
-{
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    if (value) {
-        value = detail::make_expression_ptr(detail::normalize_node(detail::node(value), transform_budget));
-    }
-    return value && !calculus_utils_is_infinity(value);
-}
-
-static Result<void> collect_infinite_asymptotes(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var,
-    const std::shared_ptr<SymbolicExpr>& pos_inf,
-    const std::shared_ptr<SymbolicExpr>& neg_inf,
-    ComputationContext& context, AsymptoteResult& result)
-{
-    auto positive = limit_expression_checked(f, var, pos_inf, LimitDirection::Both, context);
-    if (!positive) {
-        return Result<void>::failure(positive.error());
-    }
-    auto negative = limit_expression_checked(f, var, neg_inf, LimitDirection::Both, context);
-    if (!negative) {
-        return Result<void>::failure(negative.error());
-    }
-    auto lim_pos = std::move(positive.value());
-    auto lim_neg = std::move(negative.value());
-    const bool horizontal_pos = simplify_finite_limit(lim_pos, context);
-    const bool horizontal_neg = simplify_finite_limit(lim_neg, context);
-    if (horizontal_pos) result.horizontal.push_back(lim_pos);
-    if (horizontal_neg) {
-        if (!horizontal_pos || !calculus_utils_expr_equal(lim_pos, lim_neg)) {
-            result.horizontal.push_back(lim_neg);
-        }
-    }
-    auto x_expr = SymbolicExpr::variable(var);
-    if (!horizontal_pos && !horizontal_neg) {
-        std::shared_ptr<SymbolicExpr> slope;
-        std::shared_ptr<SymbolicExpr> intercept;
-        if (calculus_utils_oblique_from_rational(f, var, slope, intercept, context)) {
-            result.oblique.emplace_back(slope, intercept);
-            return Result<void>::success();
-        }
-    }
-    if (!horizontal_pos) {
-        auto status = collect_oblique_asymptote(f, var, x_expr, pos_inf, context, result);
-        if (!status) {
-            return status;
-        }
-    }
-    if (!horizontal_neg) {
-        return collect_oblique_asymptote(f, var, x_expr, neg_inf, context, result);
-    }
-    return Result<void>::success();
-}
-
-AsymptoteAnalysisResult asymptotes_checked(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var,
-    ComputationContext& context)
-{
-    try {
-        AsymptoteResult result;
-        const std::string operation = "asymptotes";
-        auto input = calculus_utils_validate_expr(f, var, context, operation);
-        if (!input) {
-            return AsymptoteAnalysisResult::failure(input.error());
-        }
-        auto pos_inf = SymbolicExpr::infinity(1);
-        auto neg_inf = SymbolicExpr::infinity(-1);
-        auto vertical = collect_vertical_asymptotes(f, var, context, result, operation);
-        if (!vertical) {
-            return AsymptoteAnalysisResult::failure(vertical.error());
-        }
-        auto infinite = collect_infinite_asymptotes(f, var, pos_inf, neg_inf, context, result);
-        if (!infinite) {
-            return AsymptoteAnalysisResult::failure(infinite.error());
-        }
-        return AsymptoteAnalysisResult::success(std::move(result));
-    } catch (const std::bad_alloc&) {
-        return AsymptoteAnalysisResult::failure(
-            CasErrc::ResourceLimit, "asymptote analysis allocation failed", "asymptotes");
-    } catch (const std::exception& ex) {
-        return AsymptoteAnalysisResult::failure(
-            CasErrc::InternalInvariant, ex.what(), "asymptotes");
-    }
-}
-
-AsymptoteAnalysisResult asymptotes_checked(
-    const std::shared_ptr<SymbolicExpr>& f, const std::string& var)
-{
-    ComputationContext context;
-    return asymptotes_checked(f, var, context);
-}
-
-}
+} // namespace lmcas::calculus
