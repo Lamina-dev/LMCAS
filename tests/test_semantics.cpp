@@ -266,11 +266,11 @@ bool product_premises() {
     for (const char *text : {"x-1/3", "1-3*x"})
         CHECK(property(value(parse(text, context)), Property::Zero, zero_fraction) == Verdict::Proven);
     CHECK(property(y, Property::Nonzero, zero_fraction) == Verdict::Proven);
+    const Condition real_y{y, Property::Real};
+    const Condition nonzero_numerator{numerator, Property::Nonzero};
     for (const bool reverse : {false, true}) {
-        std::vector<Condition> facts{
-            {y, Property::Real}, {zero_quotient, Property::Zero}, {numerator, Property::Nonzero}};
-        if (reverse) std::swap(facts.front(), facts.back());
-        const auto invalid = Assumptions::create(std::move(facts), context);
+        const auto invalid = Assumptions::create({reverse ? nonzero_numerator : real_y,
+            {zero_quotient, Property::Zero}, reverse ? real_y : nonzero_numerator}, context);
         CHECK(!invalid && invalid.error().code == ErrorCode::ConflictingRules);
     }
     const auto vanished = value(divide(x, value(infinity(InfinitySign::Positive, context)), context));
