@@ -15,7 +15,6 @@
 #include <lmcas/multivariate.hpp>
 #include <lmcas/algebraization.hpp>
 #include <lmcas/algebraic.hpp>
-#include <lmcas/multivariate_lifting.hpp>
 #include <lmcas/collections.hpp>
 #include <lmcas/solve.hpp>
 #include <lmcas/multivariate_factor.hpp>
@@ -27,7 +26,7 @@
 #include <lmcas/geometry.hpp>
 #include <lmcas/piecewise.hpp>
 #include <lmcas/ode_first_order.hpp>
-#include <lmcas/ode_symbolic.hpp>
+#include <lmcas/ode.hpp>
 #include <lmcas/numeric_ode.hpp>
 #include <lmcas/ode_classification.hpp>
 #include <lmcas/summation.hpp>
@@ -447,14 +446,21 @@ int main() {
     REQUIRE(atom_restored && lmcas::same_structure(atom_restored.value(), atom_input.value()));
     auto diagonal_input = lmcas::parse("matrix(3,2,-3,0,0,2,0,0)", context);
     REQUIRE(diagonal_input);
-    auto singular_factors = lmcas::linear_algebra::svd(diagonal_input.value(), context);
-    REQUIRE(singular_factors && singular_factors.value());
-    auto singular_product = lmcas::linear_algebra::multiply(singular_factors.value()->left,
-        singular_factors.value()->singular, context);
-    auto singular_right = lmcas::linear_algebra::transpose(singular_factors.value()->right, context);
-    REQUIRE(singular_product && singular_product.value() && singular_right);
+    auto singular_factors = lmcas::decomposition::svd(diagonal_input.value(), 100, 100, context);
+    REQUIRE(singular_factors);
+    const auto &values = singular_factors.value().singular_values;
+    REQUIRE(values.child_count() == 2);
+    auto first_singular = values.child(0);
+    auto second_singular = values.child(1);
+    auto padding = lmcas::integer(0, context);
+    REQUIRE(first_singular && second_singular && padding);
+    auto singular = lmcas::matrix(3, 2, {first_singular.value(), padding.value(),
+        padding.value(), second_singular.value(), padding.value(), padding.value()}, context);
+    REQUIRE(singular);
+    auto singular_product = lmcas::linear_algebra::multiply(singular_factors.value().left, singular.value(), context);
+    REQUIRE(singular_product && singular_product.value());
     auto singular_certificate = lmcas::linear_algebra::check_product(*singular_product.value(),
-        singular_right.value(), diagonal_input.value(), context);
+        singular_factors.value().right_transpose, diagonal_input.value(), context);
     REQUIRE(singular_certificate && singular_certificate.value());
     REQUIRE(singular_certificate.value()->zero_residual.verdict() == lmcas::semantics::Verdict::Proven);
     auto classification = lmcas::linear_algebra::classify_quadratic_form(positive_input.value(), context);
@@ -483,28 +489,38 @@ int main() {
         auto target = lmcas::parse("(x+y)*(x+1+y)", certified), seed = lmcas::parse("x+1", certified);
         REQUIRE(target && seed);
         const std::vector<lmcas::Expression> ring{variable.value(), lifting_variable.value()};
-        const std::vector<lmcas::Expression> seeds{variable.value(), seed.value()};
-        auto lifted = lmcas::algebra::multivariate_hensel_lift(target.value(), seeds,
-            variable.value(), lifting_variable.value(), zero.value(), 2, ring, certified);
-        REQUIRE(lifted && lifted.value() && lifted.value()->size() == 2);
-        auto lifted_product = lmcas::multiply((*lifted.value())[0], (*lifted.value())[1], certified);
+        auto lifted = lmcas::algebra::factor_multivariate(target.value(), ring,
+            lmcas::algebra::MonomialOrder::Lex, certified);
+        REQUIRE(lifted && lifted.value() &&
+            lifted.value()->completeness == lmcas::algebra::FactorizationCompleteness::Complete);
+        const auto &pair = lifted.value()->factors;
+        REQUIRE(pair.size() == 2);
+        auto lifted_product = lmcas::multiply(pair[0].expression, pair[1].expression, certified);
         REQUIRE(lifted_product);
         auto lifted_identity = lmcas::semantics::equivalent(lifted_product.value(), target.value(), certified);
         REQUIRE(lifted_identity && lifted_identity.value().verdict() == lmcas::semantics::Verdict::Proven);
-        auto combination = lmcas::algebra::multivariate_diophantine(seeds, one.value(), lifting_variable.value(),
-            zero.value(), 2, ring, certified);
-        REQUIRE(combination && combination.value());
-        const auto *witness = std::get_if<lmcas::algebra::PolynomialCombination>(&*combination.value());
-        REQUIRE(witness && witness->coefficients.size() == seeds.size());
-        auto sum = zero.value();
-        for (std::size_t i = 0; i < seeds.size(); ++i) {
-            auto term = lmcas::multiply(witness->coefficients[i], seeds[i], certified);
-            REQUIRE(term);
-            auto next = lmcas::add(sum, term.value(), certified);
-            REQUIRE(next);
-            sum = std::move(next).value();
+        auto specialize = lmcas::rule(lifting_variable.value(), zero.value(), certified);
+        REQUIRE(specialize);
+        auto first = lmcas::substitute(pair[0].expression, specialize.value(), certified);
+        auto second = lmcas::substitute(pair[1].expression, specialize.value(), certified);
+        REQUIRE(first && second);
+        for (auto *factor : {&first, &second}) {
+            auto reduced = lmcas::semantics::simplify(factor->value(), certified);
+            REQUIRE(reduced && reduced.value().kind() == lmcas::semantics::ResultKind::Value);
+            factor->value() = reduced.value().expression();
         }
-        auto combination_identity = lmcas::semantics::equivalent(sum, one.value(), certified);
+        if (lmcas::same_structure(second.value(), variable.value())) std::swap(first, second);
+        REQUIRE(lmcas::same_structure(first.value(), variable.value()));
+        auto seed_identity = lmcas::semantics::equivalent(second.value(), seed.value(), certified);
+        REQUIRE(seed_identity && seed_identity.value().verdict() == lmcas::semantics::Verdict::Proven);
+        auto basis = lmcas::algebra::groebner_basis({first.value(), second.value()}, ring,
+            lmcas::algebra::MonomialOrder::Lex, certified);
+        REQUIRE(basis && basis.value());
+        auto unit = lmcas::algebra::ideal_membership(one.value(), *basis.value(), certified);
+        REQUIRE(unit && unit.value() && unit.value()->verdict() == lmcas::semantics::Verdict::Proven);
+        auto difference = lmcas::subtract(second.value(), first.value(), certified);
+        REQUIRE(difference);
+        auto combination_identity = lmcas::semantics::equivalent(difference.value(), one.value(), certified);
         REQUIRE(combination_identity && combination_identity.value().verdict() == lmcas::semantics::Verdict::Proven);
         auto defining = lmcas::parse("x^2-2", certified);
         REQUIRE(defining);
@@ -680,22 +696,27 @@ int main() {
         REQUIRE(spaces.value()->front().algebraic_multiplicity == 2);
         REQUIRE(spaces.value()->front().basis.shape() &&
             spaces.value()->front().basis.shape()->rows == 2 && spaces.value()->front().basis.shape()->cols == 1);
-        auto rank = lmcas::linear_algebra::rank(jordan.value()->transform, spectral_context);
+        auto rank = lmcas::linear_algebra::rank(jordan.value()->basis, spectral_context);
         REQUIRE(rank && rank.value() && *rank.value() == 2);
-        auto image = lmcas::linear_algebra::multiply(jordan.value()->transform, jordan.value()->form, spectral_context);
+        auto image = lmcas::linear_algebra::multiply(jordan.value()->basis, jordan.value()->form, spectral_context);
         REQUIRE(image && image.value());
         auto residual = lmcas::linear_algebra::check_product(
-            source.value(), jordan.value()->transform, *image.value(), spectral_context);
+            source.value(), jordan.value()->basis, *image.value(), spectral_context);
         REQUIRE(residual && residual.value() &&
                 residual.value()->zero_residual.verdict() == lmcas::semantics::Verdict::Proven);
         auto zero = lmcas::parse("matrix(2,2,0,0,0,0)", spectral_context);
         auto identity = lmcas::parse("matrix(2,2,1,0,0,1)", spectral_context);
         REQUIRE(zero && identity);
-        auto exponential = lmcas::linear_algebra::exponential(zero.value(), spectral_context);
-        auto logarithm = lmcas::linear_algebra::logarithm(identity.value(), spectral_context);
-        REQUIRE(exponential && logarithm && logarithm.value());
-        REQUIRE(lmcas::same_structure(exponential.value(), identity.value()));
-        REQUIRE(lmcas::same_structure(*logarithm.value(), zero.value()));
+        auto exp_entries = lmcas::parse("vector(exp(0),exp(0))", spectral_context);
+        auto log_entries = lmcas::parse("vector(ln(1),ln(1))", spectral_context);
+        REQUIRE(exp_entries && log_entries);
+        auto exponential = lmcas::linear_algebra::diagonal(exp_entries.value(), spectral_context);
+        auto logarithm = lmcas::linear_algebra::diagonal(log_entries.value(), spectral_context);
+        REQUIRE(exponential && logarithm);
+        auto exp_value = lmcas::semantics::simplify(exponential.value(), spectral_context);
+        auto log_value = lmcas::semantics::simplify(logarithm.value(), spectral_context);
+        REQUIRE(exp_value && lmcas::same_structure(exp_value.value().expression(), identity.value()));
+        REQUIRE(log_value && lmcas::same_structure(log_value.value().expression(), zero.value()));
     }
     {
         lmcas::Context differential_context;
@@ -785,12 +806,17 @@ int main() {
         REQUIRE(nonexistent && std::holds_alternative<lmcas::calculus::LimitDoesNotExist>(nonexistent.value()));
         auto matrix = lmcas::parse("matrix(2,2,1,0,0,approximate(1e-200,15))", limits);
         REQUIRE(matrix);
-        auto condition = lmcas::linear_algebra::condition_number(matrix.value(), limits);
+        auto inverse = lmcas::linear_algebra::inverse(matrix.value(), limits);
+        REQUIRE(inverse && inverse.value());
+        auto norm = lmcas::linear_algebra::norm(matrix.value(), lmcas::linear_algebra::Norm::One, limits);
+        auto inverse_norm = lmcas::linear_algebra::norm(*inverse.value(), lmcas::linear_algebra::Norm::One, limits);
+        REQUIRE(norm && norm.value() && inverse_norm && inverse_norm.value());
+        auto condition = lmcas::multiply(*norm.value(), *inverse_norm.value(), limits);
         auto rank = lmcas::linear_algebra::rank(matrix.value(), limits);
-        REQUIRE(condition && condition.value() && rank && rank.value() && *rank.value() == 2);
+        REQUIRE(condition && rank && rank.value() && *rank.value() == 2);
         auto magnitude = lmcas::parse("1e200", limits);
-        REQUIRE(magnitude && condition.value()->precision() == 15);
-        auto equal = lmcas::numeric_equal(*condition.value(), magnitude.value(), limits);
+        REQUIRE(magnitude && condition.value().precision() == 15);
+        auto equal = lmcas::numeric_equal(condition.value(), magnitude.value(), limits);
         REQUIRE(equal && equal.value());
     }
     {
@@ -1091,28 +1117,27 @@ int main() {
         auto zero = lmcas::integer(0, ode_context), one = lmcas::integer(1, ode_context);
         auto quarter = lmcas::exact("0.25", ode_context), half = lmcas::exact("0.5", ode_context);
         REQUIRE(x && y && zero && one && quarter && half);
-        auto jet = lmcas::symbol("sdk_dy", ode_context);
-        REQUIRE(jet);
-        const lmcas::ode::SymbolicEquation symbolic_equation = lmcas::ode::JetEquation{
-            jet.value(), x.value(), {y.value(), jet.value()}};
-        auto symbolic = lmcas::ode::solve(symbolic_equation, {}, ode_context);
-        REQUIRE(symbolic && symbolic.value() && !symbolic.value()->branches.empty());
-        auto symbolic_fitted = lmcas::ode::fit_initial_conditions(symbolic_equation,
-            *symbolic.value(), {{0, zero.value(), one.value()}}, ode_context);
-        REQUIRE(symbolic_fitted && symbolic_fitted.value() && !symbolic_fitted.value()->branches.empty());
-        auto initial_x = lmcas::rule(x.value(), zero.value(), ode_context);
-        auto initial_y = lmcas::rule(y.value(), one.value(), ode_context);
-        REQUIRE(initial_x && initial_y);
-        auto at_initial = lmcas::substitute(symbolic_fitted.value()->branches.front().relation,
-            {initial_x.value(), initial_y.value()}, ode_context);
-        REQUIRE(at_initial);
-        auto symbolic_proof = lmcas::relations::truth(at_initial.value(), ode_context);
+        auto symbolic = lmcas::ode::linear_equation({one.value(), zero.value()}, zero.value(), x.value(), ode_context);
+        REQUIRE(symbolic && symbolic.value() && symbolic.value()->basis.size() == 1);
+        auto symbolic_fitted = lmcas::ode::fit_initial_conditions(*symbolic.value(), x.value(), zero.value(),
+            {one.value()}, ode_context);
+        REQUIRE(symbolic_fitted && symbolic_fitted.value());
+        const auto *fitted = std::get_if<lmcas::ode::LinearFamily>(&*symbolic_fitted.value());
+        REQUIRE(fitted && fitted->basis.empty());
+        auto symbolic_proof = lmcas::semantics::equivalent(fitted->particular, one.value(), ode_context);
         REQUIRE(symbolic_proof && symbolic_proof.value().verdict() == lmcas::semantics::Verdict::Proven);
-        auto series = lmcas::ode::frobenius(zero.value(), one.value(), zero.value(),
-            x.value(), 2, ode_context);
+        auto cosine = lmcas::apply(lmcas::Function::Cos, x.value(), ode_context);
+        REQUIRE(cosine);
+        auto series = lmcas::analysis::series(cosine.value(), x.value(), 2, ode_context);
+        REQUIRE(series && series.value());
+        auto first = lmcas::calculus::differentiate(series.value()->value, x.value(), ode_context);
+        REQUIRE(first && first.value().kind() == lmcas::semantics::ResultKind::Value);
+        auto second = lmcas::calculus::differentiate(first.value().expression(), x.value(), ode_context);
+        REQUIRE(second && second.value().kind() == lmcas::semantics::ResultKind::Value);
+        auto residual = lmcas::add(second.value().expression(), series.value()->value, ode_context);
         auto expected = lmcas::parse("-x^2/2", ode_context);
-        REQUIRE(series && series.value() && expected);
-        auto proof = lmcas::semantics::equivalent(series.value()->residual, expected.value(), ode_context);
+        REQUIRE(residual && expected);
+        auto proof = lmcas::semantics::equivalent(residual.value(), expected.value(), ode_context);
         REQUIRE(proof && proof.value().verdict() == lmcas::semantics::Verdict::Proven);
         auto m = lmcas::parse("2*x+y", ode_context), n = lmcas::parse("x+2*y", ode_context);
         REQUIRE(m && n);
@@ -1293,8 +1318,10 @@ int main() {
         const auto defining = lmcas::parse("x^2+y^2+z^2-1", geometry_context);
         REQUIRE(x && y && z && defining);
         const lmcas::geometry::Surface sphere{defining.value(), {x.value(), y.value(), z.value()}};
-        const auto classification = lmcas::geometry::classify_quadric(sphere, geometry_context);
-        REQUIRE(classification && classification.value() && classification.value()->kind == lmcas::geometry::QuadricKind::Sphere);
+        const auto hessian = lmcas::calculus::hessian(sphere.value, sphere.coordinates, geometry_context);
+        const auto isotropic = lmcas::parse("matrix(3,3,2,0,0,0,2,0,0,0,2)", geometry_context);
+        REQUIRE(hessian && hessian.value().kind() == lmcas::semantics::ResultKind::Value && isotropic);
+        REQUIRE(lmcas::same_structure(hessian.value().expression(), isotropic.value()));
         const auto surface_normal = lmcas::geometry::surface_normal(sphere, point.value(), geometry_context);
         const auto tangent = lmcas::geometry::tangent_plane(sphere, point.value(), geometry_context);
         REQUIRE(surface_normal && surface_normal.value() && tangent && tangent.value());
@@ -1304,20 +1331,22 @@ int main() {
         REQUIRE(plane_dot && plane_dot.value());
         const auto tangent_incidence = lmcas::semantics::equivalent(plane_dot.value()->expression(), tangent.value()->constant, geometry_context);
         REQUIRE(tangent_incidence && tangent_incidence.value().verdict() == lmcas::semantics::Verdict::Proven);
-        const auto metric = lmcas::parse("matrix(2,2,1,0,0,1)", geometry_context);
-        REQUIRE(metric);
-        const auto curvature = lmcas::geometry::riemann_curvature_tensor(metric.value(), {x.value(), y.value()}, 0, 1, 0, 1, geometry_context);
-        REQUIRE(curvature && curvature.value() && curvature.value()->conditions().empty());
+        const auto one = lmcas::integer(1, geometry_context);
         const auto zero = lmcas::integer(0, geometry_context);
-        REQUIRE(zero);
-        const auto flat = lmcas::semantics::equivalent(curvature.value()->expression(), zero.value(), geometry_context);
-        REQUIRE(flat && flat.value().verdict() == lmcas::semantics::Verdict::Proven);
+        REQUIRE(one && zero);
+        for (const auto &row : {std::vector<lmcas::Expression>{one.value(), zero.value()},
+                                std::vector<lmcas::Expression>{zero.value(), one.value()}}) {
+            const auto derivative = lmcas::geometry::exterior_derivative(row, 1, {x.value(), y.value()}, geometry_context);
+            REQUIRE(derivative && derivative.value() && derivative.value()->conditions().empty());
+            const auto component = derivative.value()->expression().child(0);
+            REQUIRE(component);
+            const auto flat = lmcas::semantics::equivalent(component.value(), zero.value(), geometry_context);
+            REQUIRE(flat && flat.value().verdict() == lmcas::semantics::Verdict::Proven);
+        }
         const auto germ = lmcas::parse("1/sin(z)", geometry_context);
         REQUIRE(germ);
         const auto residue = lmcas::analysis::residue(germ.value(), z.value(), zero.value(), geometry_context);
         REQUIRE(residue && residue.value());
-        const auto one = lmcas::integer(1, geometry_context);
-        REQUIRE(one);
         const auto residue_certificate = lmcas::semantics::equivalent(residue.value()->expression(), one.value(), geometry_context);
         REQUIRE(residue_certificate && residue_certificate.value().verdict() == lmcas::semantics::Verdict::Proven);
         const auto roots = lmcas::analysis::quadratic_roots(one.value(), zero.value(), one.value(), geometry_context);
@@ -1330,7 +1359,7 @@ int main() {
             const auto certificate = lmcas::semantics::equivalent(residual.value(), zero.value(), geometry_context);
             REQUIRE(certificate && certificate.value().verdict() == lmcas::semantics::Verdict::Proven);
         }
-        std::puts("affine incidence, level-set tangency, quadric classification, flat curvature and complex root/residue certificates verified across the SDK");
+        std::puts("affine incidence, level-set tangency, sphere Hessian, closed coordinate forms and complex root/residue certificates verified across the SDK");
     }
     {
         lmcas::Context calculus_context;
@@ -1887,7 +1916,7 @@ int main() {
     std::puts("finite-field reconstruction, quotient-space FGLM, exact LU certificates and matrix norms verified");
     std::puts("multivariate exact division, simultaneous evaluation, coefficient projection and exact QR/Cholesky certificates verified");
     std::puts("recursive polynomial gcd, square-free reconstruction, atom restoration, diagonal SVD and exact inertia verified");
-    std::puts("rational factor reconstruction, Taylor lifting, Diophantine witnesses and certified algebraic roots verified");
+    std::puts("rational factor reconstruction, specialized factors, unit ideal witnesses and certified algebraic roots verified");
     std::puts("complete polynomial solutions, structural finite collections and multivariate factor certificates verified");
     std::puts("exact interval boundaries, Boolean set operations and rational inequality holes verified across the SDK");
     std::puts("number-domain rationality certificates and specialized parameter inequality cases verified across the SDK");
