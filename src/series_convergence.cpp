@@ -1,421 +1,250 @@
-#include <stdexcept>
-#include "internal/expression_transform.hpp"
-#include "limit_result.hpp"
-#include "series_engine.hpp"
-#include "symbolic.hpp"
-#include "internal/symbolic_ast.hpp"
-#include "internal/expression_analysis.hpp"
-#include "internal/series_support.hpp"
-#include <cmath>
-#include <limits>
-#include <memory>
-#include <optional>
-#include <string>
-#include <variant>
+#include <lmcas/series.hpp>
 
-namespace LMCAS {
+#include "series_internal.hpp"
 
-namespace detail::series_support {
-double series_number_value(const NumberNode& number) {
-    if (std::holds_alternative<BigInt>(number.value())) {
-        return std::get<BigInt>(number.value()).to_double();
-    }
-    return std::get<Rational>(number.value()).to_double();
+namespace lmcas::analysis {
+namespace {
+using namespace series_detail;
+
+SeriesRadius radius(Expression value, Work &work) {
+    work.output(value);
+    work.finish();
+    return {std::move(value), std::move(work.conditions)};
+}
+SeriesConvergence verdict(bool converges, ConvergenceMethod method, Work &work) {
+    work.finish();
+    return {converges ? ConvergenceVerdict::Convergent : ConvergenceVerdict::Divergent,
+        method, std::move(work.conditions)};
 }
 
-bool series_is_number(const std::shared_ptr<SymbolicExpr>& expr) {
-    if (!expr || !LMCAS::detail::node(expr)) {
-        return false;
+} // namespace
+
+namespace series_detail {
+std::optional<Geometric> geometric(const Expression &value, const Expression &index, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    work.step();
+    if (value.kind() == Kind::Power) {
+        const auto base = take(value.child(0)), exponent = take(value.child(1));
+        if (work.depends(base, index)) return {};
+        if (work.same(exponent, index)) return Geometric{work.one, base};
+        if (value.precision() || !work.depends(exponent, index) ||
+            work.query(base, Property::Nonzero) != Verdict::Proven) return {};
+        const auto powers = take(algebra::coefficients(
+            exponent, index, algebra::CoefficientDomain::Integer, work.context()));
+        if (!powers || !powers->conditions.empty() || powers->coefficients.size() != 2) return {};
+        return Geometric{work.arithmetic(Kind::Power, base, powers->coefficients[0]),
+            work.arithmetic(Kind::Power, base, powers->coefficients[1])};
     }
-    return expr->is_number();
+    if (value.kind() == Kind::Negate) {
+        auto result = geometric(take(value.child(0)), index, work);
+        if (result) result->coefficient = work.negative(result->coefficient);
+        return result;
+    }
+    if (value.kind() != Kind::Multiply && value.kind() != Kind::Divide) return {};
+    const auto a = take(value.child(0)), b = take(value.child(1));
+    if (!work.depends(b, index)) {
+        auto result = geometric(a, index, work);
+        if (result) result->coefficient = work.coefficient_product(value.kind(), result->coefficient, b);
+        return result;
+    }
+    if (value.precision() && value.kind() == Kind::Divide) return {};
+    auto right = geometric(b, index, work);
+    if (!right) return {};
+    if (!work.depends(a, index) && value.kind() == Kind::Multiply) {
+        right->coefficient = work.coefficient_product(Kind::Multiply, a, right->coefficient);
+        return right;
+    }
+    if (value.precision()) return {};
+    if (value.kind() == Kind::Divide && work.query(right->base, Property::Nonzero) != Verdict::Proven)
+        return {};
+    const auto left = work.depends(a, index) ? geometric(a, index, work) :
+        std::optional<Geometric>(Geometric{a, work.one});
+    if (!left) return {};
+    return Geometric{work.coefficient_product(value.kind(), left->coefficient, right->coefficient),
+        work.coefficient_product(value.kind(), left->base, right->base)};
 }
 
-double series_get_double(const std::shared_ptr<SymbolicExpr>& expr) {
-    if (!expr || !LMCAS::detail::node(expr)) {
-        return 0.0;
+std::optional<int> unit_comparison(const Expression &base, Work &work) {
+    if (base.number_properties()) {
+        const auto value = work.real_value(base);
+        return work.compare(work.absolute(value), work.one);
     }
-    auto num = std::dynamic_pointer_cast<const NumberNode>(LMCAS::detail::node(expr));
-    if (!num) {
-        return 0.0;
+    if (base.kind() == Kind::Complex && take(base.child(0)).number_properties() &&
+        take(base.child(1)).number_properties()) {
+        const auto real = work.real_value(take(base.child(0)));
+        const auto imag = work.real_value(take(base.child(1)));
+        const auto square = work.arithmetic(Kind::Add,
+            work.arithmetic(Kind::Multiply, real, real), work.arithmetic(Kind::Multiply, imag, imag));
+        return work.compare(square, work.one);
     }
-    return series_number_value(*num);
+    return {};
+}
+} // namespace series_detail
+
+namespace {
+using namespace series_detail;
+
+// Real logarithmico-exponential functions are eventually monotone (Hardy's
+// theorem). A zero tail limit therefore proves decreasing magnitude; a zero
+// limit alone would not suffice for a general oscillatory amplitude.
+bool log_exp(const Expression &value, const Expression &index, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    work.step();
+    if (work.same(value, index)) return true;
+    if (!work.depends(value, index)) return work.query(value, Property::Real) == Verdict::Proven;
+    switch (value.kind()) {
+    case Kind::Add: case Kind::Subtract: case Kind::Negate: case Kind::Multiply: case Kind::Divide:
+    case Kind::NaryAdd: case Kind::NaryMultiply: case Kind::Power: break;
+    case Kind::Call:
+        if (value.function() != Function::Exp && value.function() != Function::Ln &&
+            value.function() != Function::Sqrt && value.function() != Function::Abs &&
+            value.function() != Function::Log10 && value.function() != Function::Log1p &&
+            value.function() != Function::Expm1) return false;
+        break;
+    default: return false;
+    }
+    for (std::size_t i = 0; i < value.child_count(); ++i)
+        if (!log_exp(take(value.child(i)), index, work)) return false;
+    return true;
 }
 
-bool series_is_infinity(const std::shared_ptr<SymbolicExpr>& expr) {
-    if (!expr || !LMCAS::detail::node(expr)) {
-        return false;
-    }
-    auto func = std::dynamic_pointer_cast<const FunctionNode>(LMCAS::detail::node(expr));
-    if (func && func->type() == FunctionNode::FuncType::Infinity) {
-        return true;
-    }
-    if (series_is_number(expr)) {
-        return std::isinf(series_get_double(expr));
-    }
-    return false;
-}
-}
-
-using detail::series_support::series_number_value;
-using detail::series_support::series_is_number;
-using detail::series_support::series_get_double;
-using detail::series_support::series_is_infinity;
-
-using detail::series_support::validate_power_series_coefficients;
-using detail::series_support::supported_laurent_integer_power;
-using detail::series_support::validate_series_variable;
-
-static ConvergenceInfoResult convergence_test_impl(
-    const std::shared_ptr<SymbolicExpr>&,
-    const std::string&,
-    ComputationContext&);
-static bool series_index_variable(const std::shared_ptr<const VariableNode>& variable,
-                                  const std::string& index_var) {
-    return variable && !variable->is_constant() && variable->name() == index_var;
+bool nonzero_tail(const Expression &value, const Expression &index, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    work.step();
+    if (work.query(value, Property::Defined) == Verdict::Proven &&
+        work.query(value, Property::Nonzero) == Verdict::Proven) return true;
+    if (value.kind() == Kind::Multiply || value.kind() == Kind::Divide)
+        return nonzero_tail(take(value.child(0)), index, work) &&
+            nonzero_tail(take(value.child(1)), index, work);
+    if (value.kind() == Kind::Negate) return nonzero_tail(take(value.child(0)), index, work);
+    const auto limit = work.tail_limit(value, index);
+    return limit && work.query(*limit, Property::Nonzero) == Verdict::Proven;
 }
 
-static std::optional<std::shared_ptr<SymbolicExpr>> coefficient_power_radius(
-    const PowerNode& power, const std::string& index_var, ComputationContext& context) {
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto exponent_variable = std::dynamic_pointer_cast<const VariableNode>(
-        power.exponent());
-    if (series_index_variable(exponent_variable, index_var) &&
-        !expression_depends_on_variable(power.base(), index_var)) {
-        auto absolute = LMCAS::detail::make_expression_ptr(
-            LMCAS::detail::make_node<FunctionNode>(
-                FunctionNode::FuncType::Abs,
-                std::vector<std::shared_ptr<const SymbolicNode>>{
-                    power.base()}));
-        return detail::make_expression_ptr(detail::normalize_node(detail::node(SymbolicExpr::divide(SymbolicExpr::number(1), absolute)), transform_budget));
-    }
-    auto base_variable = std::dynamic_pointer_cast<const VariableNode>(
-        power.base());
-    if (series_index_variable(base_variable, index_var) &&
-        !expression_depends_on_variable(power.exponent(), index_var)) {
-        return SymbolicExpr::number(1);
-    }
-    return std::nullopt;
-}
-
-ExpressionResult convergence_radius_checked(
-    const std::shared_ptr<SymbolicExpr>& general_coefficient,
-    const std::string& index_var,
-    ComputationContext& context) {
-    constexpr const char* operation = "convergence_radius";
-    if (!general_coefficient || !LMCAS::detail::node(general_coefficient) ||
-        index_var.empty()) {
-        return ExpressionResult::failure(
-            CasErrc::InvalidArgument,
-            "convergence radius requires a coefficient term and index variable",
-            operation);
-    }
-    auto step = context.consume_steps(2, operation);
-    if (!step) {
-        return ExpressionResult::failure(step.error());
-    }
-    auto node = LMCAS::detail::node(general_coefficient);
-    if (auto number = std::dynamic_pointer_cast<const NumberNode>(node)) {
-        return ExpressionResult::success(
-            number->is_zero() ? SymbolicExpr::infinity()
-                              : SymbolicExpr::number(1));
-    }
-    if (auto power = std::dynamic_pointer_cast<const PowerNode>(node)) {
-        auto radius = coefficient_power_radius(*power, index_var, context);
-        if (radius) {
-            return ExpressionResult::success(std::move(*radius));
+SeriesConvergence analyze(const Expression &input, const Expression &index, Work &work) {
+    if (input.precision() && discrete_power(input, index, work) &&
+        !(input.kind() == Kind::Power && work.same(take(input.child(1)), index))) throw Unsupported{};
+    if (auto item = geometric(input, index, work)) {
+        work.require(item->coefficient, Property::Finite);
+        work.require(item->base, Property::Finite);
+        if (work.is_zero(item->coefficient) || work.is_zero(item->base))
+            return verdict(true, ConvergenceMethod::Geometric, work);
+        const auto comparison = unit_comparison(item->base, work);
+        if (comparison) {
+            if (*comparison >= 0) work.require(item->coefficient, Property::Nonzero);
+            return verdict(*comparison < 0, ConvergenceMethod::Geometric, work);
         }
     }
-    return ExpressionResult::failure(
-        CasErrc::Inconclusive,
-        "coefficient-term limit is outside the supported ratio/root-test domain",
-        operation);
-}
-
-ExpressionResult convergence_radius_checked(
-    const std::shared_ptr<SymbolicExpr>& general_coefficient,
-    const std::string& index_var) {
-    ComputationContext context;
-    return convergence_radius_checked(
-        general_coefficient, index_var, context);
-}
-
-ExpressionResult convergence_radius_checked(
-    const std::vector<std::shared_ptr<SymbolicExpr>>& coefficients,
-    const std::string& var,
-    ComputationContext& context)
-{
-    const std::string operation = "convergence_radius";
-    auto var_check = validate_series_variable(var, context, operation);
-    if (!var_check) {
-        return ExpressionResult::failure(var_check.error());
-    }
-    if (coefficients.empty()) {
-        return ExpressionResult::failure(CasErrc::InvalidArgument,
-                                         "coefficient list cannot be empty",
-                                         operation);
-    }
-    auto coeff_check = validate_power_series_coefficients(
-        coefficients, operation, "polynomial");
-    if (!coeff_check) {
-        return ExpressionResult::failure(coeff_check.error());
-    }
-    auto budget = context.consume_steps(coefficients.size() + 1, operation);
-    if (!budget) {
-        return ExpressionResult::failure(budget.error());
-    }
-
-    for (size_t index = 0; index < coefficients.size(); ++index) {
-        if (expression_depends_on_variable(
-                LMCAS::detail::node(coefficients[index]), var)) {
-            return ExpressionResult::failure(
-                CasErrc::InvalidArgument,
-                "coefficient at index " + std::to_string(index) +
-                    " depends on the series variable",
-                operation);
+    const auto split = alternating(input, index, work);
+    const auto &term = split.amplitude;
+    if (discrete_power(term, index, work)) throw Unsupported{};
+    if (auto item = monomial(term, index, work)) {
+        work.require(item->coefficient, Property::Finite);
+        if (work.is_zero(item->coefficient)) return verdict(true, ConvergenceMethod::Term, work);
+        if (split.odd) {
+            if (work.compare(item->exponent, work.zero) < 0)
+                return verdict(true, ConvergenceMethod::Leibniz, work);
+            work.require(item->coefficient, Property::Nonzero);
+            return verdict(false, ConvergenceMethod::Term, work);
         }
+        const bool converges = work.compare(item->exponent, work.negative(work.one)) < 0;
+        if (!converges) work.require(item->coefficient, Property::Nonzero);
+        return verdict(converges, ConvergenceMethod::Power, work);
+    }
+    if (split.odd && log_exp(term, index, work)) {
+        const auto limit = work.tail_limit(term, index);
+        if (limit && work.is_zero(*limit)) return verdict(true, ConvergenceMethod::Leibniz, work);
+        if (limit && work.query(*limit, Property::Nonzero) == Verdict::Proven)
+            return verdict(false, ConvergenceMethod::Term, work);
     }
 
-    try {
-        /// 有限系数列表完整地表示一个多项式,其收敛半径恒为无穷.
-        /// 无限级数必须使用通项重载,有限前缀不能证明其尾项行为.
-        return ExpressionResult::success(SymbolicExpr::infinity());
-    } catch (const std::bad_alloc&) {
-        return ExpressionResult::failure(
-            CasErrc::ResourceLimit,
-            "allocation failed while constructing convergence radius",
-            operation);
-    } catch (const std::exception& ex) {
-        return ExpressionResult::failure(
-            CasErrc::InternalInvariant, ex.what(), operation);
+    // A ratio is a proof only when the term is nonzero on the declared tail.
+    // Integer assumptions are local: (-1)^n is never treated as a real phase.
+    if (!nonzero_tail(term, index, work)) throw Unsupported{};
+    const auto next = take(substitute(term,
+        take(rule(index, work.arithmetic(Kind::Add, index, work.one), work.context())), work.context()));
+    const auto ratio = work.absolute(work.arithmetic(Kind::Divide, next, term));
+    const auto limit = work.tail_limit(ratio, index);
+    if (!limit) throw Unsupported{};
+    if (const auto properties = limit->number_properties(); properties && !properties->finite)
+        return verdict(false, ConvergenceMethod::Ratio, work);
+    if (limit->number_properties()) {
+        const int comparison = work.compare(*limit, work.one);
+        if (!comparison) throw Unsupported{};
+        return verdict(comparison < 0, ConvergenceMethod::Ratio, work);
     }
+    const auto margin = work.arithmetic(Kind::Subtract, work.one, *limit);
+    if (work.query(margin, Property::Positive) == Verdict::Proven)
+        return verdict(true, ConvergenceMethod::Ratio, work);
+    if (work.query(margin, Property::Nonnegative) == Verdict::Disproven)
+        return verdict(false, ConvergenceMethod::Ratio, work);
+    throw Unsupported{};
 }
+} // namespace
 
-ExpressionResult convergence_radius_checked(
-    const std::vector<std::shared_ptr<SymbolicExpr>>& coefficients,
-    const std::string& var)
-{
-    ComputationContext context;
-    return convergence_radius_checked(coefficients, var, context);
-}
-
-
-ConvergenceInfoResult convergence_test_checked(
-    const std::shared_ptr<SymbolicExpr>& general_term,
-    const std::string& index_var,
-    ComputationContext& context)
-{
-    const std::string operation = "convergence_test";
-    auto var_check = validate_series_variable(index_var, context, operation);
-    if (!var_check) {
-        return ConvergenceInfoResult::failure(var_check.error());
-    }
-    if (!general_term || !LMCAS::detail::node(general_term)) {
-        return ConvergenceInfoResult::failure(CasErrc::InvalidArgument,
-                                              "general term cannot be null",
-                                              operation);
-    }
-    auto budget = context.consume_steps(32, operation);
-    if (!budget) {
-        return ConvergenceInfoResult::failure(budget.error());
-    }
-    try {
-        auto analyzed =
-            convergence_test_impl(general_term, index_var, context);
-        if (!analyzed) {
-            return analyzed;
+Outcome<std::optional<SeriesRadius>> convergence_radius(
+    const std::vector<Expression> &coefficients, Expression variable, Context &context) {
+    return recognized<SeriesRadius>([&] {
+        Work work(context);
+        work.variable(variable);
+        if (coefficients.empty())
+            throw Failure{ErrorCode::InvalidArgument, "polynomial coefficient list cannot be empty"};
+        work.coefficients(coefficients);
+        for (const auto &coefficient : coefficients) {
+            if (work.depends(coefficient, variable))
+                throw Failure{ErrorCode::InvalidArgument, "coefficient depends on the series variable"};
+            work.require(coefficient, Property::Finite);
         }
-        auto info = std::move(analyzed.value());
-        if (info.result == ConvergenceResult::Inconclusive) {
-            return ConvergenceInfoResult::failure(
-                CasErrc::Inconclusive,
-                "convergence test is outside the current supported domain",
-                operation);
+        return radius(work.infinite(), work);
+    });
+}
+
+Outcome<std::optional<SeriesRadius>> convergence_radius(
+    Expression coefficient, Expression index, Context &context) {
+    return recognized<SeriesRadius>([&] {
+        Work work(context);
+        work.variable(index);
+        work.input(coefficient);
+        detail::AssumptionScope binding(context, index, BindingDomain::Integer);
+        const std::vector<Condition> tail{{index, Property::Positive, true}};
+        detail::AssumptionScope positive(context, tail);
+        if (auto item = geometric(coefficient, index, work)) {
+            work.require(item->coefficient, Property::Finite);
+            work.require(item->base, Property::Finite);
+            if (work.is_zero(item->coefficient) || work.is_zero(item->base)) return radius(work.infinite(), work);
+            work.require(item->coefficient, Property::Nonzero);
+            work.require(item->base, Property::Nonzero);
+            return radius(work.arithmetic(Kind::Divide, work.one, work.absolute(item->base)), work);
         }
-        return info;
-    } catch (const CasError& error) {
-        return ConvergenceInfoResult::failure(error);
-    } catch (const std::bad_alloc&) {
-        return ConvergenceInfoResult::failure(CasErrc::ResourceLimit,
-                                              "allocation failed while testing convergence",
-                                              operation);
-    } catch (const std::exception& ex) {
-        return ConvergenceInfoResult::failure(CasErrc::InternalInvariant,
-                                              ex.what(),
-                                              operation);
-    }
-}
-
-ConvergenceInfoResult convergence_test_checked(
-    const std::shared_ptr<SymbolicExpr>& general_term,
-    const std::string& index_var)
-{
-    ComputationContext context;
-    return convergence_test_checked(general_term, index_var, context);
-}
-
-static std::optional<ConvergenceInfo> geometric_term_convergence(
-    const std::shared_ptr<const SymbolicNode>& node,
-    const std::string& index_var) {
-    auto power = std::dynamic_pointer_cast<const PowerNode>(node);
-    if (!power) {
-        return std::nullopt;
-    }
-    auto exponent = std::dynamic_pointer_cast<const VariableNode>(power->exponent());
-    auto base = std::dynamic_pointer_cast<const NumberNode>(power->base());
-    if (!exponent || exponent->is_constant() || exponent->name() != index_var || !base) {
-        return std::nullopt;
-    }
-
-    bool inside_unit_circle = false;
-    if (const auto* integer = std::get_if<BigInt>(&base->value())) {
-        inside_unit_circle = *integer > BigInt(-1) && *integer < BigInt(1);
-    } else if (const auto* rational = std::get_if<Rational>(&base->value())) {
-        inside_unit_circle = *rational > Rational(-1) && *rational < Rational(1);
-    }
-    return ConvergenceInfo{
-        inside_unit_circle ? ConvergenceResult::Convergent
-                           : ConvergenceResult::Divergent,
-        "geometric"};
-}
-
-static std::optional<ConvergenceInfo> power_term_convergence(
-    const std::shared_ptr<const SymbolicNode>& node,
-    const std::string& index_var) {
-    auto power = std::dynamic_pointer_cast<const PowerNode>(node);
-    if (!power) {
-        return std::nullopt;
-    }
-    auto base_var = std::dynamic_pointer_cast<const VariableNode>(power->base());
-    auto exponent = std::dynamic_pointer_cast<const NumberNode>(power->exponent());
-    if (!base_var || base_var->is_constant() || base_var->name() != index_var || !exponent) {
-        return std::nullopt;
-    }
-
-    bool below_negative_one = false;
-    bool at_or_above_negative_one = false;
-    if (const auto* integer = std::get_if<BigInt>(&exponent->value())) {
-        below_negative_one = *integer < BigInt(-1);
-        at_or_above_negative_one = !below_negative_one;
-    } else if (const auto* rational = std::get_if<Rational>(&exponent->value())) {
-        below_negative_one = *rational < Rational(-1);
-        at_or_above_negative_one = !below_negative_one;
-    }
-    if (below_negative_one) {
-        return ConvergenceInfo{
-            ConvergenceResult::Convergent, "p-series"};
-    }
-    if (at_or_above_negative_one) {
-        return ConvergenceInfo{
-            ConvergenceResult::Divergent, "p-series"};
-    }
-    return std::nullopt;
-}
-
-static ConvergenceInfo classify_ratio_limit(
-    const std::shared_ptr<SymbolicExpr>& lim, ComputationContext& context) {
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    if (!lim) {
-        return {ConvergenceResult::Inconclusive, ""};
-    }
-    auto ls = detail::make_expression_ptr(detail::normalize_node(detail::node(lim), transform_budget));
-    auto infinity = ls
-        ? std::dynamic_pointer_cast<const FunctionNode>(detail::node(ls))
-        : nullptr;
-    if (infinity && infinity->type() == FunctionNode::FuncType::Infinity) {
-        return {ConvergenceResult::Divergent, "ratio"};
-    }
-    auto number = ls
-        ? std::dynamic_pointer_cast<const NumberNode>(LMCAS::detail::node(ls))
-        : nullptr;
-    if (!number) {
-        return {ConvergenceResult::Inconclusive, ""};
-    }
-    if (const auto* integer = std::get_if<BigInt>(&number->value())) {
-        return {*integer < BigInt(1) ? ConvergenceResult::Convergent
-                                     : *integer > BigInt(1) ? ConvergenceResult::Divergent
-                                                            : ConvergenceResult::Inconclusive, "ratio"};
-    }
-    if (const auto* rational = std::get_if<Rational>(&number->value())) {
-        return {*rational < Rational(1) ? ConvergenceResult::Convergent
-                                        : *rational > Rational(1) ? ConvergenceResult::Divergent
-                                                                  : ConvergenceResult::Inconclusive, "ratio"};
-    }
-    return {ConvergenceResult::Inconclusive, ""};
-}
-
-static ConvergenceInfoResult ratio_convergence_test(
-    const std::shared_ptr<SymbolicExpr>& general_term,
-    const std::string& index_var, ComputationContext& context) try {
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto n = SymbolicExpr::variable(index_var);
-    auto n1 = SymbolicExpr::add(n, SymbolicExpr::number(1));
-    auto inf = SymbolicExpr::infinity();
-    auto a_n1 = detail::make_expression_ptr(detail::substitute_node(detail::node(general_term), index_var, detail::node(n1), transform_budget));
-    if (a_n1) {
-        a_n1 = detail::make_expression_ptr(detail::normalize_node(detail::node(a_n1), transform_budget));
-        auto ratio = SymbolicExpr::divide(a_n1, general_term);
-        if (ratio) {
-            ratio = detail::make_expression_ptr(detail::normalize_node(detail::node(ratio), transform_budget));
-            auto abs_r = LMCAS::detail::make_expression_ptr(LMCAS::detail::make_node<FunctionNode>(
-                FunctionNode::FuncType::Abs, std::vector<std::shared_ptr<const SymbolicNode>>{LMCAS::detail::node(ratio)}));
-            abs_r = detail::make_expression_ptr(detail::normalize_node(detail::node(abs_r), transform_budget));
-            auto limited = limit_expression_checked(
-                abs_r, index_var, inf, LimitDirection::Both, context);
-            if (!limited) {
-                return ConvergenceInfoResult::failure(limited.error());
-            }
-            auto lim = std::move(limited.value());
-            return classify_ratio_limit(lim, context);
+        if (coefficient.kind() == Kind::Power && work.same(take(coefficient.child(0)), index) &&
+            !work.depends(take(coefficient.child(1)), index)) {
+            work.require(take(coefficient.child(1)), Property::Finite);
+            return radius(work.one, work);
         }
-    }
-    return ConvergenceInfo{ConvergenceResult::Inconclusive, ""};
-} catch (const CasError& error) {
-    return ConvergenceInfoResult::failure(error);
-} catch (const std::bad_alloc&) {
-    return ConvergenceInfoResult::failure(CasErrc::ResourceLimit, "allocation failed", "ratio_convergence_test");
-} catch (const std::length_error& error) {
-    return ConvergenceInfoResult::failure(CasErrc::ResourceLimit, error.what(), "ratio_convergence_test");
-} catch (const std::exception& error) {
-    return ConvergenceInfoResult::failure(CasErrc::InternalInvariant, error.what(), "ratio_convergence_test");
+        if (auto item = monomial(coefficient, index, work)) {
+            work.require(item->coefficient, Property::Finite);
+            if (work.is_zero(item->coefficient)) return radius(work.infinite(), work);
+            work.require(item->coefficient, Property::Nonzero);
+            return radius(work.one, work);
+        }
+        throw Unsupported{};
+    });
 }
 
-static ConvergenceInfoResult convergence_test_impl(
-    const std::shared_ptr<SymbolicExpr>& general_term,
-    const std::string& index_var,
-    ComputationContext& context) {
-    if (!general_term || !LMCAS::detail::node(general_term)) {
-        return ConvergenceInfo{
-            ConvergenceResult::Inconclusive, ""};
-    }
-    if (auto geometric = geometric_term_convergence(
-            detail::node(general_term), index_var)) {
-        return std::move(*geometric);
-    }
-    auto power_info = power_term_convergence(detail::node(general_term), index_var);
-    if (power_info) {
-        return std::move(*power_info);
-    }
-    /**
-     * @brief 对 Laurent 单项式 c*n^e 直接应用 p 级数判据。
-     * 倒数幂沿用线性规则，省去 Abs 比值极限的递归化简。
-     */
-    if (const auto laurent_power = supported_laurent_integer_power(
-            LMCAS::detail::node(general_term), index_var)) {
-        if (*laurent_power < -1) {
-            return ConvergenceInfo{
-                ConvergenceResult::Convergent, "p-series"};
-        }
-        if (*laurent_power >= -1) {
-            return ConvergenceInfo{
-                ConvergenceResult::Divergent, "p-series"};
-        }
-    }
-    return ratio_convergence_test(general_term, index_var, context);
+Outcome<std::optional<SeriesConvergence>> convergence_test(
+    Expression term, Expression index, Context &context) {
+    return recognized<SeriesConvergence>([&] {
+        Work work(context);
+        work.variable(index);
+        work.input(term);
+        detail::AssumptionScope binding(context, index, BindingDomain::Integer);
+        const std::vector<Condition> tail{{index, Property::Positive, true}};
+        detail::AssumptionScope positive(context, tail);
+        return analyze(term, index, work);
+    });
 }
 
-}
+} // namespace lmcas::analysis

@@ -1,212 +1,211 @@
-#include <stdexcept>
-#include "internal/expression_transform.hpp"
-#include "limit_result.hpp"
-#include "series_engine.hpp"
-#include "symbolic.hpp"
-#include "internal/symbolic_ast.hpp"
-#include "internal/series_support.hpp"
-#include <memory>
-#include <string>
+#include <lmcas/series.hpp>
 
-namespace LMCAS {
+#include "series_internal.hpp"
+#include "limit_internal.hpp"
 
-using detail::series_support::series_is_infinity;
+namespace lmcas::analysis {
+namespace series_detail {
 
-static bool is_alternating_factor(
-    const std::shared_ptr<const SymbolicNode>& node, const std::string& n) {
-    auto power = std::dynamic_pointer_cast<const PowerNode>(node);
-    if (!power) {
-        return false;
-    }
-    auto base = std::dynamic_pointer_cast<const NumberNode>(power->base());
-    auto exponent = std::dynamic_pointer_cast<const VariableNode>(power->exponent());
-    if (!base || !exponent || exponent->is_constant() || exponent->name() != n) {
-        return false;
-    }
-    return base->is_negative_one();
-}
-
-static std::shared_ptr<SymbolicExpr> product_without_factor(
-    const MultiplyNode& product, size_t omitted) {
-    std::vector<std::shared_ptr<const SymbolicNode>> rest;
-    for (size_t j = 0; j < product.operands().size(); ++j) {
-        if (j != omitted) {
-            rest.push_back(product.operands()[j]);
+/* Separate the parity character (-1)^n from a real amplitude. Products and
+ * reciprocals multiply the same character; two such factors cancel. */
+Alternating alternating(const Expression &value, const Expression &index, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    work.step();
+    if (value.kind() == Kind::Power) {
+        const auto base = take(value.child(0));
+        if (const auto properties = base.number_properties(); properties && properties->finite &&
+            properties->signbit && !properties->zero) {
+            const auto exponent = take(value.child(1));
+            bool odd = true, negative = false;
+            if (!work.same(exponent, index)) {
+                if (!work.depends(exponent, index)) return {value, false};
+                const auto polynomial = take(algebra::coefficients(
+                    exponent, index, algebra::CoefficientDomain::Integer, work.context()));
+                if (!polynomial || !polynomial->conditions.empty()) return {value, false};
+                // Modulo two every positive power of n equals n.
+                odd = false;
+                for (std::size_t i = 0; i < polynomial->coefficients.size(); ++i) {
+                    work.step();
+                    if (work.query(polynomial->coefficients[i], Property::Odd) == Verdict::Proven) {
+                        if (i) odd = !odd;
+                        else negative = true;
+                    }
+                }
+            }
+            const auto magnitude = work.absolute(base);
+            auto amplitude = work.compare(magnitude, work.one) == 0 ? work.one
+                : work.arithmetic(Kind::Power, magnitude, exponent);
+            if (negative) amplitude = work.negative(amplitude);
+            return {std::move(amplitude), odd};
         }
     }
-    if (rest.empty()) {
-        return SymbolicExpr::number(1);
+    if (value.kind() == Kind::Negate) {
+        const auto child = take(value.child(0));
+        auto item = alternating(child, index, work);
+        item.amplitude = work.same(item.amplitude, child) ? value : work.negative(item.amplitude);
+        return item;
     }
-    if (rest.size() == 1) {
-        return detail::make_expression_ptr(rest[0]);
+    if (value.kind() == Kind::Multiply || value.kind() == Kind::Divide) {
+        const auto left = take(value.child(0)), right = take(value.child(1));
+        auto a = alternating(left, index, work);
+        auto b = alternating(right, index, work);
+        if (work.same(a.amplitude, left) && work.same(b.amplitude, right)) return {value, false};
+        return {work.coefficient_product(value.kind(), a.amplitude, b.amplitude), a.odd != b.odd};
     }
-    return detail::make_expression_ptr(detail::make_node<MultiplyNode>(rest));
+    return {value, false};
 }
 
-static bool series_extract_alternating(
-    const std::shared_ptr<const SymbolicNode>& node,
-    const std::string& n, std::shared_ptr<SymbolicExpr>& remainder) {
-    if (is_alternating_factor(node, n)) {
-        remainder = SymbolicExpr::number(1);
-        return true;
+bool discrete_power(const Expression &value, const Expression &index, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    work.step();
+    if (value.kind() == Kind::Power && work.depends(take(value.child(1)), index)) {
+        const auto base = take(value.child(0));
+        if (work.query(base, Property::Nonnegative) != Verdict::Proven) return true;
     }
-    auto product = std::dynamic_pointer_cast<const MultiplyNode>(node);
-    if (!product) {
-        return false;
-    }
-    for (size_t i = 0; i < product->operands().size(); ++i) {
-        if (is_alternating_factor(product->operands()[i], n)) {
-            remainder = product_without_factor(*product, i);
-            return true;
-        }
-    }
+    for (std::size_t i = 0; i < value.child_count(); ++i)
+        if (discrete_power(take(value.child(i)), index, work)) return true;
     return false;
 }
+} // namespace series_detail
 
+namespace {
+using namespace series_detail;
 
-static std::shared_ptr<SymbolicExpr> series_abs(const std::shared_ptr<SymbolicExpr>& expr, ComputationContext& context) {
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    if (!expr) {
-        return nullptr;
+bool finite(const Expression &value, Work &work) {
+    return work.query(value, Property::Real) == Verdict::Proven;
+}
+std::optional<Expression> ordinary_limit(const Expression &value, const Expression &index, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    work.step();
+    if (!work.depends(value, index)) {
+        work.require(value, Property::ExtendedReal);
+        return work.normal(value);
     }
-    return detail::make_expression_ptr(detail::normalize_node(LMCAS::detail::make_node<FunctionNode>(FunctionNode::FuncType::Abs,
-        std::vector<std::shared_ptr<const SymbolicNode>>{LMCAS::detail::node(expr)}), transform_budget));
+    if (auto item = monomial(value, index, work)) {
+        work.require(item->coefficient, Property::Real);
+        const int exponent = work.compare(item->exponent, work.zero);
+        if (exponent < 0 || work.is_zero(item->coefficient)) return work.zero;
+        if (!exponent) return item->coefficient;
+        if (work.query(item->coefficient, Property::Positive) == Verdict::Proven) return work.infinite();
+        if (work.query(item->coefficient, Property::Nonnegative) == Verdict::Disproven) return work.infinite(false);
+        return {};
+    }
+    if (value.kind() == Kind::Power && work.same(take(value.child(1)), index)) {
+        const auto base = take(value.child(0));
+        if (const auto properties = base.number_properties(); properties && properties->finite) {
+            const auto stored = work.real_value(base);
+            if (work.compare(stored, work.zero) < 0) return {};
+            const int comparison = work.compare(stored, work.one);
+            if (comparison < 0) return work.zero;
+            if (!comparison) return base;
+            return work.infinite();
+        }
+    }
+    if (value.kind() == Kind::Negate) {
+        const auto inner = ordinary_limit(take(value.child(0)), index, work);
+        return inner ? std::optional<Expression>(work.negative(*inner)) : std::nullopt;
+    }
+    if (value.kind() == Kind::Multiply || value.kind() == Kind::Divide ||
+        value.kind() == Kind::Add || value.kind() == Kind::Subtract) {
+        const auto a = ordinary_limit(take(value.child(0)), index, work);
+        const auto b = ordinary_limit(take(value.child(1)), index, work);
+        if (a && b) {
+            const bool af = finite(*a, work), bf = finite(*b, work);
+            bool defined = af && bf;
+            if (value.kind() == Kind::Divide) defined = bf && !work.is_zero(*b);
+            else if (value.kind() == Kind::Multiply)
+                defined = (af || bf) && !(af && work.is_zero(*a) && !bf) && !(bf && work.is_zero(*b) && !af);
+            if (defined) return work.arithmetic(value.kind(), *a, *b);
+        }
+    }
+    // A certified real-tail limit restricts to every integer subsequence.
+    // The converse is false; in particular, a real phase is not a parity proof.
+    if (discrete_power(value, index, work)) return {};
+    return work.tail_limit(value, index);
 }
 
-static std::shared_ptr<SymbolicExpr> series_negate(const std::shared_ptr<SymbolicExpr>& expr, ComputationContext& context) {
-
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    if (!expr) {
-        return nullptr;
+bool two_periodic(const Expression &value, const Expression &index, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    work.step();
+    if (!work.depends(value, index)) return true;
+    if (value.kind() == Kind::Power && work.same(take(value.child(1)), index)) {
+        const auto base = take(value.child(0));
+        if (const auto properties = base.number_properties(); properties && properties->finite)
+            return work.compare(base, work.negative(work.one)) == 0 || work.compare(base, work.one) == 0;
     }
-    return detail::make_expression_ptr(detail::normalize_node(detail::node(SymbolicExpr::multiply(SymbolicExpr::number(-1), expr)), transform_budget));
+    switch (value.kind()) {
+    case Kind::Add: case Kind::Subtract: case Kind::Multiply: case Kind::Divide:
+    case Kind::Power: case Kind::Negate: case Kind::Complex: case Kind::Call:
+    case Kind::Approximate: case Kind::RoundResult: break;
+    default: return false;
+    }
+    for (std::size_t i = 0; i < value.child_count(); ++i)
+        if (!two_periodic(take(value.child(i)), index, work)) return false;
+    return true;
 }
 
-static ExpressionResult alternating_sequence_bound(
-    const std::shared_ptr<SymbolicExpr>& remainder, const std::string& n,
-    bool upper, ComputationContext& context) try {
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    auto limited = limit_expression_checked(
-        remainder, n, SymbolicExpr::infinity(), LimitDirection::Both, context);
-    if (!limited) {
-        return limited;
-    }
-    auto limit = std::move(limited.value());
-    auto simplified = limit ? detail::make_expression_ptr(detail::normalize_node(detail::node(limit), transform_budget)) : nullptr;
-    if (simplified && !series_is_infinity(simplified)) {
-        auto magnitude = series_abs(simplified, context);
-        return upper ? magnitude : series_negate(magnitude, context);
-    }
-    if (series_is_infinity(simplified)) {
-        return upper ? SymbolicExpr::infinity() : SymbolicExpr::infinity(-1);
-    }
-    auto magnitude = series_abs(limit, context);
-    return upper ? magnitude : series_negate(magnitude, context);
-} catch (const CasError& error) {
-    return ExpressionResult::failure(error);
-} catch (const std::bad_alloc&) {
-    return ExpressionResult::failure(CasErrc::ResourceLimit, "allocation failed", "alternating_sequence_bound");
-} catch (const std::length_error& error) {
-    return ExpressionResult::failure(CasErrc::ResourceLimit, error.what(), "alternating_sequence_bound");
-} catch (const std::exception& error) {
-    return ExpressionResult::failure(CasErrc::InternalInvariant, error.what(), "alternating_sequence_bound");
+Expression periodic_extreme(const Expression &term, const Expression &index, bool upper, Work &work) {
+    // Periodicity is established structurally before evaluating the two residue
+    // classes. Public evaluation retains every implicit/explicit rounding step.
+    const auto odd = work.normal(take(substitute(term,
+        take(rule(index, work.one, work.context())), work.context())));
+    const auto even = work.normal(take(substitute(term,
+        take(rule(index, take(integer(2, work.context())), work.context())), work.context())));
+    if (!odd.number_properties() || !even.number_properties()) throw Unsupported{};
+    const int comparison = work.compare(odd, even);
+    return (upper ? comparison >= 0 : comparison <= 0) ? odd : even;
 }
 
-
-static ExpressionResult sequence_extreme_limit(
-    const std::shared_ptr<SymbolicExpr>& a_n, const std::string& n,
-    bool upper, ComputationContext& context) try {
-    detail::RewriteBudget transform_budget(context, (context).limits().max_recursion_depth,
-                                            (context).limits().max_ast_nodes, "transform");
-    std::shared_ptr<SymbolicExpr> remainder;
-    if (series_extract_alternating(detail::node(a_n), n, remainder)) {
-        return alternating_sequence_bound(remainder, n, upper, context);
-    }
-    auto limited = limit_expression_checked(
-        a_n, n, SymbolicExpr::infinity(),
-        LimitDirection::Both, context);
-    if (!limited) {
-        return limited;
-    }
-    auto limit = std::move(limited.value());
-    auto simplified = limit ? detail::make_expression_ptr(detail::normalize_node(detail::node(limit), transform_budget)) : nullptr;
-    return ExpressionResult::success(
-        simplified ? std::move(simplified) : std::move(limit));
-} catch (const CasError& error) {
-    return ExpressionResult::failure(error);
-} catch (const std::bad_alloc&) {
-    return ExpressionResult::failure(CasErrc::ResourceLimit, "allocation failed", "sequence_extreme_limit");
-} catch (const std::length_error& error) {
-    return ExpressionResult::failure(CasErrc::ResourceLimit, error.what(), "sequence_extreme_limit");
-} catch (const std::exception& error) {
-    return ExpressionResult::failure(CasErrc::InternalInvariant, error.what(), "sequence_extreme_limit");
+bool direct_numeric_power(const Expression &value, const Expression &index, Work &work) {
+    if (value.kind() != Kind::Power) return false;
+    const auto base = take(value.child(0)), exponent = take(value.child(1));
+    return (work.same(base, index) && exponent.number_properties() && exponent.number_properties()->finite) ||
+        (work.same(exponent, index) && base.number_properties() && base.number_properties()->finite);
 }
 
-ExpressionResult lim_sup_checked(
-    const std::shared_ptr<SymbolicExpr>& a_n, const std::string& n,
-    ComputationContext& context) {
-    constexpr const char* operation = "lim_sup";
-    if (!a_n || !detail::node(a_n) || n.empty()) {
-        return ExpressionResult::failure(
-            CasErrc::InvalidArgument,
-            "upper limit requires a sequence term and index variable",
-            operation);
-    }
-    auto budget = context.consume_steps(1, operation);
-    if (!budget) {
-        return ExpressionResult::failure(budget.error());
-    }
-    try {
-        return sequence_extreme_limit(a_n, n, true, context);
-    } catch (const std::bad_alloc&) {
-        return ExpressionResult::failure(
-            CasErrc::ResourceLimit,
-            "allocation failed while calculating upper limit", operation);
-    } catch (const std::exception& ex) {
-        return ExpressionResult::failure(
-            CasErrc::InternalInvariant, ex.what(), operation);
-    }
+Outcome<std::optional<SequenceLimit>> extreme(
+    Expression term, Expression index, bool upper, Context &context) {
+    return recognized<SequenceLimit>([&] {
+        Work work(context);
+        work.variable(index);
+        work.input(term);
+        detail::AssumptionScope binding(context, index, BindingDomain::Integer);
+        const std::vector<Condition> tail{{index, Property::Positive, true}};
+        detail::AssumptionScope positive(context, tail);
+        if (take(detail::limit_has_rounding(term, work.execution)) && work.depends(term, index)) {
+            if (two_periodic(term, index, work)) {
+                auto value = periodic_extreme(term, index, upper, work);
+                work.output(value);
+                work.finish();
+                return SequenceLimit{std::move(value), std::move(work.conditions)};
+            }
+            if (!direct_numeric_power(term, index, work)) throw Unsupported{};
+        }
+        const auto split = alternating(term, index, work);
+        auto value = ordinary_limit(split.amplitude, index, work);
+        if (!value) throw Unsupported{};
+        if (split.odd) {
+            // Even and odd indices are both unbounded. A convergent real
+            // amplitude therefore gives the two limits +/-abs(amplitude).
+            *value = work.absolute(*value);
+            if (!upper) *value = work.negative(*value);
+        }
+        work.output(*value);
+        work.finish();
+        return SequenceLimit{std::move(*value), std::move(work.conditions)};
+    });
+}
+} // namespace
+
+Outcome<std::optional<SequenceLimit>> lim_sup(Expression term, Expression index, Context &context) {
+    return extreme(std::move(term), std::move(index), true, context);
+}
+Outcome<std::optional<SequenceLimit>> lim_inf(Expression term, Expression index, Context &context) {
+    return extreme(std::move(term), std::move(index), false, context);
 }
 
-ExpressionResult lim_sup_checked(
-    const std::shared_ptr<SymbolicExpr>& a_n, const std::string& n) {
-    ComputationContext context;
-    return lim_sup_checked(a_n, n, context);
-}
-
-ExpressionResult lim_inf_checked(
-    const std::shared_ptr<SymbolicExpr>& a_n, const std::string& n,
-    ComputationContext& context) {
-    constexpr const char* operation = "lim_inf";
-    if (!a_n || !detail::node(a_n) || n.empty()) {
-        return ExpressionResult::failure(
-            CasErrc::InvalidArgument,
-            "lower limit requires a sequence term and index variable",
-            operation);
-    }
-    auto budget = context.consume_steps(1, operation);
-    if (!budget) {
-        return ExpressionResult::failure(budget.error());
-    }
-    try {
-        return sequence_extreme_limit(a_n, n, false, context);
-    } catch (const std::bad_alloc&) {
-        return ExpressionResult::failure(
-            CasErrc::ResourceLimit,
-            "allocation failed while calculating lower limit", operation);
-    } catch (const std::exception& ex) {
-        return ExpressionResult::failure(
-            CasErrc::InternalInvariant, ex.what(), operation);
-    }
-}
-
-ExpressionResult lim_inf_checked(
-    const std::shared_ptr<SymbolicExpr>& a_n, const std::string& n) {
-    ComputationContext context;
-    return lim_inf_checked(a_n, n, context);
-}
-}
+} // namespace lmcas::analysis

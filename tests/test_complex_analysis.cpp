@@ -1,465 +1,222 @@
-#include "complex_analysis.hpp"
-#include "limit_result.hpp"
-#include "internal/symbolic_ast.hpp"
-#include "test_common.hpp"
-#include "expr.hpp"
+#include <lmcas/complex_analysis.hpp>
+#include <lmcas/calculus.hpp>
+#include <lmcas/functions.hpp>
+#include <lmcas/rules.hpp>
+#include <lmcas/text.hpp>
 
-using namespace LMCAS;
+#include <cstdio>
 
-static std::shared_ptr<SymbolicExpr> num(int n) { return SymbolicExpr::number(n); }
-static std::shared_ptr<SymbolicExpr> cmplx(int a, int b) {
-    return LMCAS::detail::make_expression_ptr(
-        SymbolicFactory::create_complex(
-            LMCAS::detail::node(num(a)), LMCAS::detail::node(num(b))));
+#define CHECK(condition) do { if (!(condition)) { \
+    std::fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; \
+} } while (0)
+
+using namespace lmcas;
+using namespace lmcas::analysis;
+using semantics::Property;
+using semantics::Verdict;
+
+template<class T> static T take(Outcome<T> result) {
+    if (!result) throw result.error();
+    return std::move(result).value();
+}
+static Expression expr(const char *source, Context &context) { return take(parse(source, context)); }
+static Expression normal(Expression value, Context &context) {
+    return take(semantics::simplify(value, context)).expression();
+}
+static bool equal(Expression a, Expression b, Context &context) {
+    return take(semantics::equivalent(normal(a, context), normal(b, context), context)).verdict() == Verdict::Proven;
 }
 
-TEST(LmcasComplexAnalysis, SimplePole) {
-    // ---- residue of 1/(z-a) at z=a is 1 ----
-    auto z = SymbolicExpr::variable("z");
-    auto a = num(2);
-    auto denom = SymbolicExpr::add(z, SymbolicExpr::multiply(num(-1), a));
-    auto f = SymbolicExpr::divide(num(1), denom);
-    auto res = residue_checked(f, "z", a, 1).value();
-    ASSERT_TRUE((res != nullptr)) << ("residue not null");
-    {
-        const auto actual_expr = LMCAS::simplify(res).value();
-        const auto expected_expr = num(1);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Res(1/(z-2), z=2) = 1");
+static int residues() {
+    Context context;
+    const auto z = expr("z", context);
+    struct Case { const char *input; const char *center; const char *expected; };
+    for (const auto &test : {Case{"1/(z-2)", "2", "1"},
+        Case{"1/(z-complex(0,1))", "complex(0,1)", "1"},
+        Case{"complex(0,1)/z", "0", "complex(0,1)"},
+        Case{"ln(z)/(z-2)", "2", "ln(2)"},
+        Case{"sqrt(z)/(z-4)", "4", "2"},
+        Case{"1/((z-3)^2*(z-2))", "3", "-1"},
+        Case{"1/(z^2*(1-z-z^2))", "0", "1"},
+        Case{"z^(-65)", "0", "0"},
+        Case{"z/z", "0", "0"}, Case{"z^3", "0", "0"},
+        Case{"exp(1/z)", "0", "1"}, Case{"exp(-2/z)", "0", "-2"},
+        Case{"exp(1/z^2)", "0", "0"},
+        Case{"sin(1/z)", "0", "1"}, Case{"z*exp(1/z)", "0", "1/2"},
+        Case{"z^2*sin(2/z)", "0", "-4/3"}, Case{"cos(3/z)/z", "0", "1"},
+        Case{"(z-2)^3*exp(2/(z-2)^2)", "2", "2"},
+        Case{"sin(1/z^2)", "0", "0"}, Case{"z*cos(1/z^2)", "0", "0"},
+        Case{"exp(1/(z-complex(2,3)))", "complex(2,3)", "1"},
+        Case{"exp(z)/z^3", "0", "1/2"}, Case{"sin(z)/z^2", "0", "1"}}) {
+        auto result = take(residue(expr(test.input, context), z, expr(test.center, context), context));
+        CHECK(result);
+        CHECK(result->conditions().empty());
+        CHECK(equal(result->expression(), expr(test.expected, context), context));
     }
+    // Full-germ metadata distinguishes zero residue from an unrecognized germ.
+    for (const auto *source : {"ln(z)", "sqrt(z)", "abs(z)"})
+        CHECK(!take(residue(expr(source, context), z, expr("0", context), context)));
+    const auto a = expr("a", context);
+    const auto symbolic_center = expr("1/a", context);
+    const auto input = take(apply(Function::Exp, take(divide(expr("1", context),
+        take(subtract(z, symbolic_center, context)), context)), context));
+    auto conditional = take(residue(input, z, symbolic_center, context));
+    CHECK(conditional && !conditional->conditions().empty());
+    CHECK(equal(conditional->expression(), expr("1", context), context));
+    for (const auto &condition : conditional->conditions()) {
+        const auto subject = normal(take(substitute(condition.subject,
+            take(rule(a, expr("2", context), context)), context)), context);
+        CHECK(take(semantics::query(subject, condition.property, context)).verdict() ==
+            (condition.truth ? Verdict::Proven : Verdict::Disproven));
+    }
+    return 0;
 }
 
-TEST(LmcasComplexAnalysis, ResidueAtNonrealPole) {
-    auto z = SymbolicExpr::variable("z");
-    auto i = cmplx(0, 1);
-    auto shifted = SymbolicExpr::add(z, SymbolicExpr::multiply(num(-1), i));
-    auto result = residue_checked(SymbolicExpr::divide(num(1), shifted), "z", i, 1);
-    ASSERT_TRUE(result.has_value()) << "residue at a nonreal pole succeeds";
-    ASSERT_TRUE(result.value());
-    auto simplified = LMCAS::simplify(result.value()).value();
-    ASSERT_TRUE(simplified);
-    EXPECT_EQ(simplified->to_string(), num(1)->to_string()) << "Res(1/(z-i), i) = 1";
+static int cauchy_formulas() {
+    Context context;
+    const auto z = expr("z", context), zero = expr("0", context);
+    struct Case { const char *input; const char *center; std::size_t order; const char *expected; };
+    for (const auto &test : {Case{"1", "0", 1, "complex(0,2)*acos(-1)"},
+        Case{"z^3", "2", 3, "complex(0,12)*acos(-1)"},
+        Case{"exp(z)", "0", 3, "complex(0,1)*acos(-1)"},
+        Case{"sin(z)", "0", 2, "complex(0,2)*acos(-1)"},
+        Case{"z^65", "0", 66, "complex(0,2)*acos(-1)"},
+        Case{"z", "complex(0,1)", 1, "-2*acos(-1)"}}) {
+        auto result = take(cauchy_integral(expr(test.input, context), z,
+            expr(test.center, context), test.order, context));
+        CHECK(result && result->conditions().empty());
+        CHECK(equal(result->expression(), expr(test.expected, context), context));
+    }
+    for (const auto *source : {"1/z", "z/z", "exp(1/z)"}) {
+        const auto result = cauchy_integral(expr(source, context), z, zero, 1, context);
+        CHECK(!result && result.error().code == ErrorCode::Domain);
+    }
+    // A principal logarithm has no holomorphic neighborhood across its cut.
+    CHECK(!take(cauchy_integral(expr("ln(z)", context), z, expr("-1", context), 1, context)));
+    return 0;
 }
 
-TEST(LmcasComplexAnalysis, ImaginaryResidue) {
-    auto z = SymbolicExpr::variable("z");
-    auto i = cmplx(0, 1);
-    auto result = residue_checked(SymbolicExpr::divide(i, z), "z", num(0), 1);
-    ASSERT_TRUE(result.has_value()) << "nonreal residue succeeds";
-    ASSERT_TRUE(result.value());
-    auto simplified = LMCAS::simplify(result.value()).value();
-    ASSERT_TRUE(simplified);
-    EXPECT_EQ(simplified->to_string(), i->to_string()) << "Res(i/z, 0) = i";
-}
-
-TEST(LmcasComplexAnalysis, LogarithmicResidueAwayFromBranchCut) {
-    auto z = SymbolicExpr::variable("z");
-    auto result = residue_checked(SymbolicExpr::divide(
-                                      SymbolicExpr::ln(z), SymbolicExpr::add(z, num(-2))),
-                                  "z", num(2), 1);
-    ASSERT_TRUE(result.has_value()) << "logarithmic residue away from branch cut succeeds";
-    ASSERT_TRUE(result.value());
-    auto simplified = LMCAS::simplify(result.value()).value();
-    auto expected = LMCAS::simplify(SymbolicExpr::ln(num(2))).value();
-    ASSERT_TRUE(simplified);
-    ASSERT_TRUE(expected);
-    EXPECT_EQ(simplified->to_string(), expected->to_string()) << "Res(ln(z)/(z-2), 2) = ln(2)";
-}
-
-TEST(LmcasComplexAnalysis, RadicalResidueAwayFromBranchCut) {
-    auto z = SymbolicExpr::variable("z");
-    auto result = residue_checked(SymbolicExpr::divide(
-                                      SymbolicExpr::sqrt(z), SymbolicExpr::add(z, num(-4))),
-                                  "z", num(4), 1);
-    ASSERT_TRUE(result.has_value()) << "radical residue away from branch cut succeeds";
-    ASSERT_TRUE(result.value());
-    auto simplified = LMCAS::simplify(result.value()).value();
-    ASSERT_TRUE(simplified);
-    EXPECT_EQ(simplified->to_string(), num(2)->to_string()) << "Res(sqrt(z)/(z-4), 4) = 2";
-}
-
-TEST(LmcasComplexAnalysis, ComplexIdentityLimit) {
-    auto z = SymbolicExpr::variable("z");
-    auto i = cmplx(0, 1);
-    auto result = limit_expression_checked(z, "z", i, LimitDirection::Both, Domain::Complex);
-    ASSERT_TRUE(result.has_value()) << "complex identity limit succeeds at i";
-    ASSERT_TRUE(result.value());
-    EXPECT_EQ(result.value()->to_string(), i->to_string()) << "lim z at i = i";
-}
-
-TEST(LmcasComplexAnalysis, ComplexVaryingLimit) {
-    auto z = SymbolicExpr::variable("z");
-    auto i = cmplx(0, 1);
-    auto product = SymbolicExpr::multiply(i, z);
-    auto result = limit_expression_checked(product, "z", num(1), LimitDirection::Both, Domain::Complex);
-    ASSERT_TRUE(result.has_value()) << "complex-valued varying limit succeeds";
-    ASSERT_TRUE(result.value());
-    auto simplified = LMCAS::simplify(result.value()).value();
-    ASSERT_TRUE(simplified);
-    EXPECT_EQ(simplified->to_string(), i->to_string()) << "lim i*z at 1 = i";
-}
-
-TEST(LmcasComplexAnalysis, ComplexConstantLimit) {
-    auto i = cmplx(0, 1);
-    auto result = limit_expression_checked(i, "z", num(0), LimitDirection::Both, Domain::Complex);
-    ASSERT_TRUE(result.has_value()) << "finite complex constant is preserved";
-    ASSERT_TRUE(result.value());
-    EXPECT_EQ(result.value()->to_string(), i->to_string()) << "lim i = i";
-}
-
-TEST(LmcasComplexAnalysis, ComplexRemovablePoleLimit) {
-    auto z = SymbolicExpr::variable("z");
-    auto i = cmplx(0, 1);
-    auto result = limit_expression_checked(
-        SymbolicExpr::divide(SymbolicExpr::multiply(i, z), z),
-        "z", num(0), LimitDirection::Both, Domain::Complex);
-    ASSERT_TRUE(result.has_value()) << "complex removable pole has a finite limit";
-    ASSERT_TRUE(result.value());
-    auto simplified = LMCAS::simplify(result.value()).value();
-    ASSERT_TRUE(simplified);
-    EXPECT_EQ(simplified->to_string(), i->to_string()) << "lim (i*z)/z at 0 = i";
-}
-
-TEST(LmcasComplexAnalysis, ComplexPuncturedNormalization) {
-    auto z = SymbolicExpr::variable("z");
-    auto i = cmplx(0, 1);
-    auto shifted = SymbolicExpr::add(z, SymbolicExpr::multiply(num(-1), i));
-    auto zero_product = SymbolicExpr::multiply(num(0), SymbolicExpr::power(shifted, num(-1)));
-    auto zero_limit = limit_expression_checked(zero_product, "z", i, LimitDirection::Both, Domain::Complex);
-    ASSERT_TRUE((zero_limit.has_value())) << ("zero times a punctured pole has a complex limit");
-    if (zero_limit) {
-        {
-            const auto actual_expr = zero_limit.value();
-            const auto expected_expr = num(0);
-            EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("punctured zero product tends to zero");
+static int holomorphy() {
+    Context context;
+    const auto z = expr("z", context), w = expr("w", context);
+    for (const auto *source : {"z", "z*z+3*z-2", "sin(z)", "exp(z)", "sin(w)", "z^2+exp(z)",
+        "complex(real_part(z),imag_part(z))", "real_part(z)+complex(0,1)*imag_part(z)",
+        "2*real_part(z)-conjugate(z)", "conjugate(conjugate(z))",
+        "conjugate(z)*conjugate(z)-conjugate(z^2)", "abs(z)^2-z*conjugate(z)",
+        "abs(z+1)^2-(z+1)*conjugate(z+1)", "conjugate(exp(conjugate(z)))"}) {
+        auto result = take(is_analytic(expr(source, context), z, context));
+        CHECK(result.verdict() == Verdict::Proven);
+        CHECK(result.conditions().empty());
+    }
+    const auto rational = take(is_analytic(expr("1/z", context), z, context));
+    CHECK(rational.verdict() == Verdict::Proven && !rational.conditions().empty());
+    bool excludes_zero = false;
+    for (const auto &condition : rational.conditions()) {
+        auto replaced = substitute(condition.subject, take(rule(z, expr("0", context), context)), context);
+        if (!replaced) {
+            CHECK(replaced.error().code == ErrorCode::Domain);
+            excludes_zero = true;
+        } else {
+            const auto proof = semantics::query(replaced.value(), condition.property, context);
+            excludes_zero = excludes_zero || (!proof && proof.error().code == ErrorCode::Domain) ||
+                (proof && proof.value().verdict() == Verdict::Disproven && condition.truth);
         }
     }
-    auto zero_power = limit_expression_checked(SymbolicExpr::power(shifted, num(0)),
-                                               "z", i, LimitDirection::Both, Domain::Complex);
-    ASSERT_TRUE((zero_power.has_value())) << ("zero power is defined throughout the punctured neighborhood");
-    if (zero_power) {
-        {
-            const auto actual_expr = zero_power.value();
-            const auto expected_expr = num(1);
-            EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("punctured zero power tends to one");
-        }
+    CHECK(excludes_zero);
+    const auto logarithm = take(is_analytic(expr("ln(z)", context), z, context));
+    CHECK(logarithm.verdict() == Verdict::Proven);
+    bool interior = false;
+    for (const auto &condition : logarithm.conditions())
+        interior = interior || condition.property == Property::PrincipalLogInterior;
+    CHECK(interior);
+    const auto punctured = take(is_analytic(expr("conjugate(z)/conjugate(z)", context), z, context));
+    CHECK(punctured.verdict() == Verdict::Proven && !punctured.conditions().empty());
+    const auto cut = take(is_analytic(expr("conjugate(ln(conjugate(z)))", context), z, context));
+    CHECK(cut.verdict() == Verdict::Proven);
+    interior = false;
+    for (const auto &condition : cut.conditions()) {
+        interior |= condition.property == Property::PrincipalLogInterior;
+        for (const auto &name : take(free_variables(condition.subject, context)))
+            CHECK(same_structure(name, z));
     }
-}
-
-TEST(LmcasComplexAnalysis, ComplexLimitDomainProtection) {
-    using Node = std::shared_ptr<const SymbolicNode>;
-    auto z = SymbolicExpr::variable("z");
-    auto zero = num(0);
-    auto pole = detail::make_node<PowerNode>(detail::node(zero), detail::node(num(-1)));
-    auto masked_pole = detail::make_expression_ptr(detail::make_node<MultiplyNode>(
-        std::vector<Node>{detail::node(zero), pole}));
-    auto invalid = limit_checked(masked_pole, "z", zero, LimitDirection::Both, Domain::Complex);
-    EXPECT_TRUE((!invalid && invalid.error().code == CasErrc::Inconclusive)) << ("complex continuity cannot normalize away an undefined source");
-    auto a = SymbolicExpr::variable("a");
-    auto denominator = SymbolicExpr::multiply(a, z);
-    auto uncertain = limit_checked(SymbolicExpr::divide(denominator, denominator),
-                                   "z", zero, LimitDirection::Both, Domain::Complex);
-    EXPECT_TRUE((!uncertain && uncertain.error().code == CasErrc::Inconclusive)) << ("unknown polynomial coefficient is not proof of a punctured domain");
-    auto logarithm = detail::make_expression_ptr(detail::make_node<FunctionNode>(
-        FunctionNode::FuncType::Ln, std::vector<Node>{detail::node(z)}));
-    auto branch_cut = limit_checked(logarithm, "z", num(-1), LimitDirection::Both, Domain::Complex);
-    EXPECT_TRUE((!branch_cut && branch_cut.error().code == CasErrc::Inconclusive)) << ("complex definedness does not prove continuity across a branch cut");
-    auto ordered = limit_checked(z, "z", cmplx(0, 1), LimitDirection::FromAbove, Domain::Complex);
-    EXPECT_TRUE((!ordered && ordered.error().code == CasErrc::InvalidArgument)) << ("complex domain does not invent ordered one-sided approaches");
-    auto essential = SymbolicExpr::exp(
-        SymbolicExpr::multiply(num(-1), SymbolicExpr::power(z, num(-2))));
-    auto directional_only = limit_checked(essential, "z", zero, LimitDirection::Both, Domain::Complex);
-    EXPECT_TRUE((!directional_only && directional_only.error().code == CasErrc::Inconclusive)) << ("a finite limit along the real axis does not certify a complex limit");
-}
-
-TEST(LmcasComplexAnalysis, ComplexParts) {
-    // ---- real_part / imag_part of (3 + 4i) ----
-    auto z = cmplx(3, 4);
-    {
-        const auto actual_expr = real_part_checked(z).value();
-        const auto expected_expr = num(3);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Re(3+4i) = 3");
+    CHECK(interior);
+    for (const auto *source : {"abs(z)^2", "z*conjugate(z)", "2*real_part(z)+conjugate(z)"})
+        CHECK(take(is_analytic(expr(source, context), z, context)).verdict() == Verdict::Disproven);
+    CHECK(take(is_analytic(expr("w*conjugate(z)", context), z, context)).verdict() == Verdict::Undetermined);
+    CHECK(take(is_analytic(expr("complex(z,1)", context), z, context)).verdict() == Verdict::Undetermined);
+    CHECK(take(is_analytic(expr("conjugate(z)+call(\"f\",1,z)", context), z, context)).verdict() ==
+        Verdict::Undetermined);
+    CHECK(take(is_analytic(expr("abs(z)", context), z, context)).verdict() == Verdict::Disproven);
+    for (const auto function : {Function::Conjugate, Function::RealPart, Function::ImagPart, Function::Arg}) {
+        const auto result = take(is_analytic(take(apply(function, z, context)), z, context));
+        CHECK(result.verdict() == Verdict::Disproven);
     }
-    {
-        const auto actual_expr = imag_part_checked(z).value();
-        const auto expected_expr = num(4);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Im(3+4i) = 4");
+    const auto f = take(symbolic_function("f", 1, context));
+    CHECK(take(is_analytic(take(apply(f, {z}, context)), z, context)).verdict() == Verdict::Undetermined);
+    CHECK(take(is_analytic(take(apply(f, {w}, context)), z, context)).verdict() == Verdict::Proven);
+    // The integration variable shadows the differentiation variable.
+    const auto bound = take(integral(take(apply(f, {z}, context)), {z, expr("0", context), expr("1", context)}, context));
+    CHECK(take(is_analytic(bound, z, context)).verdict() == Verdict::Proven);
+    // A free symbol bearing an old synthetic-coordinate name must stay free.
+    const auto collision = expr("z*z+z_re*z+z_im", context);
+    CHECK(take(is_analytic(collision, z, context)).verdict() == Verdict::Proven);
+    const auto real = take(Assumptions::create({{z, Property::Real}}, context));
+    Context real_context({}, {}, real);
+    CHECK(take(is_analytic(expr("abs(z)", context), z, real_context)).verdict() == Verdict::Disproven);
+    return 0;
+}
+
+static int precision_and_contracts() {
+    Context context;
+    const auto z = expr("z", context), zero = expr("0", context), one = expr("1", context);
+    for (const auto precision : {15, 100}) {
+        const auto coefficient = take(approximate(expr("1/3", context), precision, context));
+        auto constant = take(is_analytic(coefficient, z, context));
+        CHECK(constant.verdict() == Verdict::Proven);
+        const auto rounded = take(multiply(coefficient, z, context));
+        CHECK(take(is_analytic(rounded, z, context)).verdict() == Verdict::Undetermined);
+        CHECK(!take(residue(rounded, z, zero, context)));
+        CHECK(take(is_analytic(take(round_result(z, precision, context)), z, context)).verdict() == Verdict::Undetermined);
     }
-
-    auto re_checked = real_part_checked(z);
-    auto im_checked = imag_part_checked(z);
-    ASSERT_TRUE(re_checked.has_value()) << "checked Re(3+4i) succeeds";
-    ASSERT_TRUE(im_checked.has_value()) << "checked Im(3+4i) succeeds";
-    EXPECT_TRUE(test_expression_text(re_checked.value(), num(3)))
-        << "checked Re(3+4i) = 3";
-    EXPECT_TRUE(test_expression_text(im_checked.value(), num(4)))
-        << "checked Im(3+4i) = 4";
+    const auto normalized = take(semantics::simplify(expr("z+z", context), context));
+    CHECK(equal(normalized.expression(), expr("2*z", context), context));
+    const auto cut = expr("ln(-1)", context);
+    CHECK(equal(take(semantics::simplify(cut, context)).expression(), cut, context));
+    auto bad_order = cauchy_integral(one, z, zero, 0, context);
+    CHECK(!bad_order && bad_order.error().code == ErrorCode::InvalidArgument);
+    auto bad_variable = residue(one, one, zero, context);
+    CHECK(!bad_variable && bad_variable.error().code == ErrorCode::InvalidArgument);
+    auto dependent_center = residue(one, z, z, context);
+    CHECK(!dependent_center && dependent_center.error().code == ErrorCode::InvalidArgument);
+    auto shape = is_analytic(take(vector({one}, context)), z, context);
+    CHECK(!shape && shape.error().code == ErrorCode::InvalidArgument);
+    auto moved = one;
+    const auto keep = std::move(moved);
+    auto invalid = real_part(moved, context);
+    CHECK(!invalid && invalid.error().code == ErrorCode::InvalidArgument);
+    CHECK(equal(keep, one, context));
+    Context stopped;
+    stopped.cancel();
+    auto cancelled = residue(one, z, zero, stopped);
+    CHECK(!cancelled && cancelled.error().code == ErrorCode::Cancelled);
+    Budget budget;
+    budget.max_steps = 0;
+    Context limited(budget);
+    auto exhausted = is_analytic(one, z, limited);
+    CHECK(!exhausted && exhausted.error().code == ErrorCode::ResourceLimit);
+    budget = {};
+    budget.max_output_nodes = 0;
+    Context output_limited(budget);
+    auto output = semantics::simplify(one, output_limited);
+    CHECK(!output && output.error().code == ErrorCode::ResourceLimit);
+    return 0;
 }
 
-TEST(LmcasComplexAnalysis, ProductParts) {
-    // ---- real/imag of (2+i)*(1+i) = 2 + 2i + i + i^2 = 1 + 3i ----
-    auto prod = SymbolicExpr::multiply(cmplx(2, 1), cmplx(1, 1));
-    {
-        const auto actual_expr = real_part_checked(prod).value();
-        const auto expected_expr = num(1);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Re((2+i)(1+i)) = 1");
+int main() {
+    try {
+        return residues() || cauchy_formulas() || holomorphy() || precision_and_contracts();
+    } catch (const Failure &failure) {
+        std::fprintf(stderr, "complex analysis failure: %s\n", failure.message);
+        return 1;
     }
-    {
-        const auto actual_expr = imag_part_checked(prod).value();
-        const auto expected_expr = num(3);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Im((2+i)(1+i)) = 3");
-    }
-}
-
-TEST(LmcasComplexAnalysis, Conjugate) {
-    // ---- conjugate of (3+4i) = 3-4i ----
-    auto z = cmplx(3, 4);
-    auto c = conjugate_checked(z).value();
-    {
-        const auto actual_expr = real_part_checked(c).value();
-        const auto expected_expr = num(3);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Re(conj(3+4i)) = 3");
-    }
-    {
-        const auto actual_expr = LMCAS::simplify(imag_part_checked(c).value()).value();
-        const auto expected_expr = num(-4);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Im(conj(3+4i)) = -4");
-    }
-
-    auto checked = conjugate_checked(z);
-    ASSERT_TRUE((checked.has_value())) << ("checked conjugate(3+4i) succeeds");
-    if (checked) {
-        {
-            const auto actual_expr = real_part_checked(checked.value()).value();
-            const auto expected_expr = num(3);
-            EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("checked Re(conj(3+4i)) = 3");
-        }
-        {
-            const auto actual_expr = LMCAS::simplify(imag_part_checked(checked.value()).value()).value();
-            const auto expected_expr = num(-4);
-            EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("checked Im(conj(3+4i)) = -4");
-        }
-    }
-}
-
-TEST(LmcasComplexAnalysis, InvalidComplexParts) {
-    // ---- checked complex part APIs reject invalid expressions ----
-    auto null_re = real_part_checked(nullptr);
-    auto null_im = imag_part_checked(nullptr);
-    auto null_conj = conjugate_checked(nullptr);
-    EXPECT_TRUE((!null_re && null_re.error().code == CasErrc::InvalidArgument)) << ("checked real_part rejects null expression");
-    EXPECT_TRUE((!null_im && null_im.error().code == CasErrc::InvalidArgument)) << ("checked imag_part rejects null expression");
-    EXPECT_TRUE((!null_conj && null_conj.error().code == CasErrc::InvalidArgument)) << ("checked conjugate rejects null expression");
-
-    std::shared_ptr<SymbolicExpr> empty_expr;
-    auto empty_re = real_part_checked(empty_expr);
-    EXPECT_TRUE((!empty_re && empty_re.error().code == CasErrc::InvalidArgument)) << ("checked real_part rejects null expression");
-}
-
-TEST(LmcasComplexAnalysis, CancelledComplexParts) {
-    // ---- checked complex part APIs observe computation context cancellation ----
-    CancellationToken token;
-    token.cancel();
-    ComputationContext context({}, token);
-    auto cancelled = real_part_checked(cmplx(1, 2), context);
-    EXPECT_TRUE((!cancelled && cancelled.error().code == CasErrc::Cancelled)) << ("checked real_part observes cancelled context");
-}
-
-TEST(LmcasComplexAnalysis, ComplexFunctionDomain) {
-    /// 受检实部/虚部接口对复合函数参数返回明确诊断.
-    auto i = cmplx(0, 1);
-    auto exp_i = SymbolicExpr::exp(i);
-    auto re = real_part_checked(exp_i);
-    auto im = imag_part_checked(exp_i);
-    auto conj = conjugate_checked(exp_i);
-    EXPECT_TRUE((!re && re.error().code == CasErrc::Inconclusive)) << ("checked real_part rejects unsupported function of complex argument");
-    EXPECT_TRUE((!im && im.error().code == CasErrc::Inconclusive)) << ("checked imag_part rejects unsupported function of complex argument");
-    EXPECT_TRUE((!conj && conj.error().code == CasErrc::Inconclusive)) << ("checked conjugate rejects unsupported function of complex argument");
-}
-
-TEST(LmcasComplexAnalysis, UninterpretedFunctionAnalyticityUsesFreeVariables) {
-    using Node = std::shared_ptr<const SymbolicNode>;
-    auto z = SymbolicExpr::variable("z");
-    auto w = SymbolicExpr::variable("w");
-    auto f_of_z = detail::make_expression_ptr(
-        detail::make_node<UninterpretedFunctionNode>(
-            "f", std::vector<Node>{detail::node(z)}));
-    auto f_of_w = detail::make_expression_ptr(
-        detail::make_node<UninterpretedFunctionNode>(
-            "f", std::vector<Node>{detail::node(w)}));
-
-    auto dependent = is_analytic_checked(f_of_z, "z");
-    ASSERT_FALSE(dependent);
-    EXPECT_EQ(dependent.error().code, CasErrc::Inconclusive);
-    EXPECT_EQ(dependent.error().operation, "is_analytic");
-
-    auto constant = is_analytic_checked(f_of_w, "z");
-    ASSERT_TRUE(constant);
-    EXPECT_TRUE(constant.value());
-}
-
-TEST(LmcasComplexAnalysis, AnalyticityRespectsBinderShadowing) {
-    using Node = std::shared_ptr<const SymbolicNode>;
-    auto z = SymbolicExpr::variable("z");
-    auto f_of_bound_z = detail::make_node<UninterpretedFunctionNode>(
-        "f", std::vector<Node>{detail::node(z)});
-    auto integral = detail::make_expression_ptr(
-        detail::make_node<IntegralNode>(f_of_bound_z, "z"));
-
-    auto result = is_analytic_checked(integral, "z");
-    ASSERT_TRUE(result);
-    EXPECT_TRUE(result.value());
-}
-
-TEST(LmcasComplexAnalysis, NestedContainersExposeComplexFunctionArguments) {
-    using Node = std::shared_ptr<const SymbolicNode>;
-    auto explicit_complex = detail::node(cmplx(2, 3));
-    auto integral = detail::make_node<IntegralNode>(explicit_complex, "x");
-    auto condition = detail::make_node<RelationalNode>(
-        detail::node(SymbolicExpr::variable("x")), detail::node(num(0)),
-        RelationOp::GT);
-    auto piecewise = detail::make_node<PiecewiseNode>(
-        std::vector<PiecewiseNode::Branch>{{integral, condition}},
-        detail::node(num(0)));
-    auto set = detail::make_node<FiniteSetNode>(std::vector<Node>{piecewise});
-    auto matrix = detail::make_node<MatrixNode>(
-        1, 1, MatrixNode::DenseStorage{set});
-    auto expression = detail::make_expression_ptr(
-        detail::make_node<UninterpretedFunctionNode>(
-            "f", std::vector<Node>{matrix}));
-
-    auto real = real_part_checked(expression);
-    auto imag = imag_part_checked(expression);
-    auto conjugate = conjugate_checked(expression);
-    ASSERT_FALSE(real);
-    ASSERT_FALSE(imag);
-    ASSERT_FALSE(conjugate);
-    EXPECT_EQ(real.error().code, CasErrc::Inconclusive);
-    EXPECT_EQ(real.error().operation, "real_part");
-    EXPECT_EQ(imag.error().code, CasErrc::Inconclusive);
-    EXPECT_EQ(imag.error().operation, "imag_part");
-    EXPECT_EQ(conjugate.error().code, CasErrc::Inconclusive);
-    EXPECT_EQ(conjugate.error().operation, "conjugate");
-}
-
-TEST(LmcasComplexAnalysis, ImaginaryUnitHasCanonicalPartsAndConjugate) {
-    auto constructed = LMCAS::imaginary_unit();
-    ASSERT_TRUE(constructed);
-    auto imaginary = constructed.value();
-    auto real = real_part_checked(imaginary);
-    auto imag = imag_part_checked(imaginary);
-    auto conjugate = conjugate_checked(imaginary);
-    ASSERT_TRUE(real);
-    ASSERT_TRUE(imag);
-    ASSERT_TRUE(conjugate);
-    EXPECT_TRUE(test_same_expression(real.value(), num(0)));
-    EXPECT_TRUE(test_same_expression(imag.value(), num(1)));
-
-    auto conjugate_real = real_part_checked(conjugate.value());
-    auto conjugate_imag = imag_part_checked(conjugate.value());
-    ASSERT_TRUE(conjugate_real);
-    ASSERT_TRUE(conjugate_imag);
-    EXPECT_TRUE(test_same_expression(conjugate_real.value(), num(0)));
-    EXPECT_TRUE(test_same_expression(conjugate_imag.value(), num(-1)));
-}
-
-TEST(LmcasComplexAnalysis, NamedIIsAnOrdinaryRealSymbol) {
-    for (const char *name : {"i", "I"}) {
-        auto symbol = SymbolicExpr::variable(name);
-        auto real = real_part_checked(symbol);
-        auto imag = imag_part_checked(symbol);
-        auto conjugate = conjugate_checked(symbol);
-        ASSERT_TRUE(real);
-        ASSERT_TRUE(imag);
-        ASSERT_TRUE(conjugate);
-        EXPECT_TRUE(test_same_expression(real.value(), symbol));
-        EXPECT_TRUE(test_same_expression(imag.value(), num(0)));
-        EXPECT_TRUE(test_same_expression(conjugate.value(), symbol));
-    }
-}
-
-TEST(LmcasComplexAnalysis, ImaginarySquare) {
-    // ---- i^2 = -1 ----
-    auto i = cmplx(0, 1);
-    auto i2 = LMCAS::simplify(SymbolicExpr::multiply(i, i)).value();
-    {
-        const auto actual_expr = real_part_checked(i2).value();
-        const auto expected_expr = num(-1);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Re(i^2) = -1");
-    }
-    {
-        const auto actual_expr = LMCAS::simplify(imag_part_checked(i2).value()).value();
-        const auto expected_expr = num(0);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("Im(i^2) = 0");
-    }
-}
-
-TEST(LmcasComplexAnalysis, PolynomialAnalyticity) {
-    auto z = SymbolicExpr::variable("z");
-    auto f = SymbolicExpr::multiply(z, z);
-    auto checked = is_analytic_checked(f, "z");
-    ASSERT_TRUE(checked.has_value())
-        << "checked is_analytic succeeds for z^2";
-    EXPECT_TRUE(checked.value()) << "checked z^2 is analytic";
-}
-
-TEST(LmcasComplexAnalysis, FunctionAnalyticity) {
-    /// 受检解析性接口显式报告当前支持域之外的依赖函数.
-    auto z = SymbolicExpr::variable("z");
-    auto sin_z = SymbolicExpr::sin(z);
-    auto checked = is_analytic_checked(sin_z, "z");
-    EXPECT_TRUE((!checked && checked.error().code == CasErrc::Inconclusive)) << ("checked is_analytic reports dependent function domain as inconclusive");
-
-    auto x = SymbolicExpr::variable("x");
-    auto sin_x = SymbolicExpr::sin(x);
-    auto constant_in_z = is_analytic_checked(sin_x, "z");
-    EXPECT_TRUE((constant_in_z.has_value() && constant_in_z.value())) << ("checked is_analytic treats functions independent of z as constants");
-}
-
-TEST(LmcasComplexAnalysis, ResidueAndCauchyDomains) {
-    // ---- checked residue and Cauchy APIs reject invalid domains explicitly ----
-    auto z = SymbolicExpr::variable("z");
-    auto z0 = num(2);
-    auto denom = SymbolicExpr::add(z, SymbolicExpr::multiply(num(-1), z0));
-    auto f = SymbolicExpr::divide(num(1), denom);
-
-    auto checked_residue = residue_checked(f, "z", z0, 1);
-    ASSERT_TRUE(checked_residue.has_value())
-        << "checked residue succeeds for simple pole";
-    ASSERT_TRUE(checked_residue.value());
-    EXPECT_TRUE(test_expression_text(
-        LMCAS::simplify(checked_residue.value()).value(), num(1)))
-        << "checked Res(1/(z-2), z=2) = 1";
-
-    auto bad_order = residue_checked(f, "z", z0, 0);
-    EXPECT_TRUE((!bad_order && bad_order.error().code == CasErrc::InvalidArgument)) << ("checked residue rejects order 0 instead of returning zero");
-
-    auto empty_var = cauchy_integral_checked(f, "", z0, 1);
-    EXPECT_TRUE((!empty_var && empty_var.error().code == CasErrc::InvalidArgument)) << ("checked Cauchy integral rejects empty variable");
-
-    auto cauchy = cauchy_integral_checked(num(1), "z", num(0), 1);
-    ASSERT_TRUE(cauchy.has_value())
-        << "checked Cauchy integral constructs constant analytic formula";
-    ASSERT_TRUE(cauchy.value());
-}
-
-TEST(LmcasComplexAnalysis, AnalysisContextErrors) {
-    auto z = SymbolicExpr::variable("z");
-    auto z0 = num(0);
-
-    CancellationToken token;
-    token.cancel();
-    ComputationContext cancelled_context({}, token);
-    auto cancelled = residue_checked(z, "z", z0, 1, cancelled_context);
-    EXPECT_TRUE((!cancelled && cancelled.error().code == CasErrc::Cancelled)) << ("checked residue observes cancellation");
-
-    ResourceLimits limits;
-    limits.max_steps = 1;
-    ComputationContext limited_context(limits);
-    auto limited = cauchy_integral_checked(z, "z", z0, 1, limited_context);
-    EXPECT_TRUE((!limited && limited.error().code == CasErrc::ResourceLimit)) << ("checked Cauchy integral observes exhausted step budget");
-
-    auto invalid_analytic = is_analytic_checked(nullptr, "z");
-    EXPECT_TRUE((!invalid_analytic &&
-                 invalid_analytic.error().code == CasErrc::InvalidArgument))
-        << ("checked is_analytic rejects null expression");
 }
