@@ -1,592 +1,435 @@
-#include "expr.hpp"
-#include "matrix_decomposition.hpp"
-#include "matrix_quadratic_form.hpp"
-#include "symbolic_matrix.hpp"
-#include "test_common.hpp"
-#include "numeric_evaluation.hpp"
-#include "residual_verification.hpp"
-#include <string>
-#include <variant>
-#include <vector>
+#include <lmcas/linear_algebra.hpp>
+#include <lmcas/functions.hpp>
+#include <lmcas/rules.hpp>
+#include <lmcas/text.hpp>
 
-using namespace LMCAS;
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <thread>
 
-static std::shared_ptr<SymbolicExpr> num(int n) { return SymbolicExpr::number(n); }
-static std::shared_ptr<SymbolicExpr> bigint_num(const BigInt &n) {
-    return LMCAS::detail::make_expression_ptr(
-        LMCAS::detail::make_node<NumberNode>(
-            std::variant<BigInt, Rational>{std::in_place_type<BigInt>, n}));
-}
+#define CHECK(condition) do { if (!(condition)) { \
+    std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); return false; \
+} } while (false)
 
-static std::shared_ptr<SymbolicExpr> exact_dense_matrix(
-    size_t rows,
-    size_t cols,
-    const std::vector<std::shared_ptr<SymbolicExpr>> &entries) {
-    MatrixNode::DenseStorage storage;
-    storage.reserve(entries.size());
-    for (const auto &entry : entries) {
-        storage.push_back(LMCAS::detail::node(entry));
+namespace {
+using namespace lmcas;
+namespace la = lmcas::linear_algebra;
+
+template<class T>
+T value(Outcome<T> result) {
+    if (!result) {
+        std::fprintf(stderr, "unexpected failure: %s\n", result.error().message);
+        std::exit(1);
     }
-    return LMCAS::detail::make_expression_ptr(
-        LMCAS::detail::make_node<MatrixNode>(rows, cols, std::move(storage)));
+    return std::move(result).value();
 }
-
-static std::shared_ptr<SymbolicExpr> mat2(int a, int b, int c, int d) {
-    return SymbolicExpr::matrix({{num(a), num(b)}, {num(c), num(d)}});
-}
-
-static std::shared_ptr<SymbolicExpr> mat3(int a, int b, int c, int d, int e, int f, int g, int h, int i) {
-    return SymbolicExpr::matrix({{num(a), num(b), num(c)}, {num(d), num(e), num(f)}, {num(g), num(h), num(i)}});
-}
-
-static bool require_jordan_result(const JordanDecompositionResult &result,
-                                  const std::string &message) {
-    if (!result)
-        std::cerr << message << ": code=" << static_cast<int>(result.error().code)
-                  << " operation=" << result.error().operation
-                  << " message=" << result.error().message << '\n';
-    EXPECT_TRUE((result.has_value())) << (message);
-    return result.has_value();
-}
-
-static void expect_exact_matrix_entries(const MatrixNode &actual, const MatrixNode &expected,
-                                        const std::string &message) {
-    ComputationContext context;
-    for (std::size_t row = 0; row < actual.rows(); ++row) {
-        for (std::size_t col = 0; col < actual.cols(); ++col) {
-            auto proof = check_equivalent(detail::make_expression_ptr(actual.get(row, col)),
-                                          detail::make_expression_ptr(expected.get(row, col)), context);
-            if (!proof) {
-                std::cerr << message << ": code=" << static_cast<int>(proof.error().code)
-                          << " operation=" << proof.error().operation
-                          << " message=" << proof.error().message << '\n';
-            }
-            EXPECT_TRUE((proof && std::holds_alternative<ProvedZeroResidual>(proof.value()))) << (message + " exact entry (" + std::to_string(row) + "," +
-                                                                                                  std::to_string(col) + ")");
-        }
+template<class T>
+T decided(Outcome<std::optional<T>> result) {
+    auto answer = value(std::move(result));
+    if (!answer) {
+        std::fprintf(stderr, "unexpected undecided result\n");
+        std::exit(1);
     }
+    return std::move(*answer);
+}
+template<class T>
+bool fails(const Outcome<T> &result, ErrorCode code) {
+    return !result && result.error().code == code;
+}
+Expression expression(const char *text, Context &context) { return value(parse(text, context)); }
+bool equal(const Expression &a, const Expression &b, Context &context) {
+    if (!(a.shape() == b.shape())) return false;
+    if (a.shape() == Shape{})
+        return value(semantics::equivalent(a, b, context)).verdict() == semantics::Verdict::Proven;
+    for (std::size_t i = 0; i < a.child_count(); ++i)
+        if (!equal(value(a.child(i)), value(b.child(i)), context)) return false;
+    return true;
 }
 
-static void expect_exact_matrix(const ExprPtr &actual, const ExprPtr &expected,
-                                const std::string &message) {
-    auto a = actual ? std::dynamic_pointer_cast<const MatrixNode>(
-                          detail::node(LMCAS::simplify(actual).value()))
-                    : nullptr;
-    auto b = expected ? std::dynamic_pointer_cast<const MatrixNode>(
-                            detail::node(LMCAS::simplify(expected).value()))
-                      : nullptr;
-    if (!a || !b) {
-        ADD_FAILURE() << (message + " dimensions agree");
-        return;
-    }
-    ASSERT_EQ(a->rows(), b->rows()) << message + " row count";
-    ASSERT_EQ(a->cols(), b->cols()) << message + " column count";
-    expect_exact_matrix_entries(*a, *b, message);
+bool trace_and_kronecker() {
+    Context context;
+    const auto a = expression("matrix(3,3,1,2,3,4,5,6,7,8,9)", context);
+    CHECK(equal(decided(la::trace(a, context)), expression("15", context), context));
+    const auto cancellation = expression("matrix(3,3,approximate(1000000,3),0,0,0,1,0,0,0,-1000000)", context);
+    const auto trace = decided(la::trace(cancellation, context));
+    CHECK(trace.precision() == 3 && equal(trace, expression("1", context), context));
+    const auto k = decided(la::kronecker(expression("matrix(2,2,1,2,3,4)", context),
+                                        expression("matrix(2,2,0,1,1,0)", context), context));
+    CHECK(equal(k, expression("matrix(4,4,0,1,0,2,1,0,2,0,0,3,0,4,3,0,4,0)", context), context));
+    const auto mixed = decided(la::kronecker(expression("matrix(1,2,approximate(1/3,15),2)", context),
+                                            expression("matrix(2,1,approximate(3,20),4)", context), context));
+    CHECK(equal(mixed, expression("matrix(2,2,0.999999999999999,6,1.333333333333332,8)", context), context));
+    for (std::size_t i = 0; i < mixed.child_count(); ++i) CHECK(value(mixed.child(i)).precision() == 20);
+    const auto empty = value(matrix(0, 0, {}, context));
+    CHECK(equal(decided(la::trace(empty, context)), expression("0", context), context));
+    const auto wide_empty = value(matrix(std::numeric_limits<std::size_t>::max(), 0, {}, context));
+    const auto result = decided(la::kronecker(wide_empty, expression("matrix(1,2,1,2)", context), context));
+    CHECK(result.shape().value().rows == std::numeric_limits<std::size_t>::max() && result.shape().value().cols == 0);
+    CHECK(fails(la::trace(expression("matrix(1,2,1,2)", context), context), ErrorCode::InvalidArgument));
+    const auto overflow = value(matrix(0, std::numeric_limits<std::size_t>::max(), {}, context));
+    CHECK(fails(la::kronecker(overflow, expression("matrix(1,2,1,2)", context), context), ErrorCode::ResourceLimit));
+    return true;
 }
 
-TEST(LmcasMatrixDecomposition, Trace) {
-    auto A = mat3(1, 2, 3, 4, 5, 6, 7, 8, 9);
-    auto tr = matrix_trace(A);
-    EXPECT_TRUE((tr != nullptr)) << ("trace not null");
-    EXPECT_TRUE(test_expression_text(tr, num(15))) << ("trace([[1..9]]) = 1+5+9 = 15");
-}
-
-TEST(LmcasMatrixDecomposition, Rank) {
-    auto I = mat2(1, 0, 0, 1);
-    auto identity_rank = matrix_rank_checked(I);
-    EXPECT_TRUE((identity_rank && identity_rank.value() == 2)) << ("rank(I2) = 2");
-    auto singular = mat2(1, 2, 2, 4);
-    auto singular_rank = matrix_rank_checked(singular);
-    EXPECT_TRUE((singular_rank && singular_rank.value() == 1)) << ("rank([[1,2],[2,4]]) = 1");
-    auto zero = mat2(0, 0, 0, 0);
-    auto zero_rank = matrix_rank_checked(zero);
-    EXPECT_TRUE((zero_rank && zero_rank.value() == 0)) << ("rank(0) = 0");
-}
-
-TEST(LmcasMatrixDecomposition, LuRoundtrip) {
-    auto A = mat2(4, 3, 6, 3);
-    auto decomposition = lu_decomposition_checked(A);
-    ASSERT_TRUE(decomposition.has_value()) << ("checked LU succeeds");
-    auto prod = LMCAS::simplify(SymbolicExpr::multiply(
-                    decomposition.value().L, decomposition.value().U)).value();
-    EXPECT_TRUE(test_expression_text(prod, LMCAS::simplify(A).value())) << ("L*U == A");
-}
-
-TEST(LmcasMatrixDecomposition, GramSchmidtOrthogonality) {
-    std::vector<std::vector<std::shared_ptr<SymbolicExpr>>> vs = {
-        {num(1), num(1), num(0)},
-        {num(1), num(0), num(1)}};
-    auto basis = gram_schmidt(vs, false);
-    ASSERT_EQ(basis.size(), 2u) << ("gram_schmidt returns 2 vectors");
-    // dot(b0, b1) == 0
-    auto dot = SymbolicExpr::number(0);
-    for (size_t k = 0; k < 3; ++k)
-        dot = SymbolicExpr::add(dot, SymbolicExpr::multiply(basis[0][k], basis[1][k]));
-    {
-        const auto actual_expr = LMCAS::simplify(dot).value();
-        const auto expected_expr = num(0);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("gram_schmidt vectors orthogonal");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, GramSchmidtDependence) {
-    std::vector<std::vector<std::shared_ptr<SymbolicExpr>>> vs = {
-        {num(1), num(0)},
-        {num(2), num(0)} // dependent
-    };
-    auto basis = gram_schmidt(vs, false);
-    EXPECT_TRUE((basis.size() == 1)) << ("gram_schmidt drops linearly dependent vector");
-}
-
-TEST(LmcasMatrixDecomposition, Kronecker) {
-    auto A = mat2(1, 2, 3, 4);
-    auto B = mat2(0, 1, 1, 0);
-    auto K = kronecker(A, B);
-    auto kn = std::dynamic_pointer_cast<const MatrixNode>(LMCAS::detail::node(K));
-    EXPECT_TRUE((kn && kn->rows() == 4 && kn->cols() == 4)) << ("kron(2x2,2x2) is 4x4");
-    // top-left block = 1*B => [[0,1],[1,0]]; element (0,1) = 1
-    {
-        const auto actual_expr = LMCAS::detail::make_expression_ptr(kn->get(0, 1));
-        const auto expected_expr = num(1);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("kron element (0,1)=1");
-    }
-    {
-        const auto actual_expr = LMCAS::detail::make_expression_ptr(kn->get(0, 0));
-        const auto expected_expr = num(0);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("kron element (0,0)=0");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, FrobeniusNorm) {
-    auto A = mat2(3, 0, 0, 4);
-    auto fn = matrix_norm(A, "frobenius");
-    {
-        const auto actual_expr = LMCAS::simplify(fn).value();
-        const auto expected_expr = num(5);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("frobenius([[3,0],[0,4]]) = 5");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, InducedNorms) {
-    auto A = mat2(1, 2, 3, 4);
-    auto n1 = matrix_norm(A, "1");
-    {
-        const auto actual_expr = LMCAS::simplify(n1).value();
-        const auto expected_expr = num(6);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("1-norm = max col sum = 2+4 = 6");
-    }
-    auto ninf = matrix_norm(A, "inf");
-    {
-        const auto actual_expr = LMCAS::simplify(ninf).value();
-        const auto expected_expr = num(7);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("inf-norm = max row sum = 3+4 = 7");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, ExactNormOrdering) {
-    const BigInt two_to_53("9007199254740992");
-    const BigInt next_integer = two_to_53 + BigInt(1);
-    auto A = exact_dense_matrix(2, 2, {bigint_num(two_to_53), bigint_num(next_integer), num(0), num(0)});
-    auto n1 = matrix_norm(A, "1");
-    EXPECT_TRUE(test_expression_text(n1, bigint_num(next_integer))) << ("1-norm preserves exact large ordering");
-
-    auto B = exact_dense_matrix(2, 2, {bigint_num(two_to_53), num(0), bigint_num(next_integer), num(0)});
-    auto ninf = matrix_norm(B, "inf");
-    EXPECT_TRUE(test_expression_text(ninf, bigint_num(next_integer))) << ("inf-norm preserves exact large ordering");
-}
-
-TEST(LmcasMatrixDecomposition, MatrixExponential) {
-    auto Z = mat2(0, 0, 0, 0);
-    auto E = matrix_exp(Z);
-    auto en = E
-        ? std::dynamic_pointer_cast<const MatrixNode>(LMCAS::detail::node(E))
-        : nullptr;
-    ASSERT_TRUE(en && en->rows() == 2 && en->cols() == 2)
-        << "matrix_exp of zero must return an explicit 2x2 matrix";
-    expect_exact_matrix(
-        E, mat2(1, 0, 0, 1), "exp(0) is the complete identity matrix");
-}
-
-TEST(LmcasMatrixDecomposition, QuadraticFormClassification) {
-    // x^2 + y^2 -> positive definite
-    auto x = SymbolicExpr::variable("x");
-    auto y = SymbolicExpr::variable("y");
-    auto q = SymbolicExpr::add(SymbolicExpr::multiply(x, x), SymbolicExpr::multiply(y, y));
-    auto A = quadratic_form_matrix(q, {"x", "y"});
-    EXPECT_TRUE((A != nullptr)) << ("quadratic_form_matrix not null");
-    EXPECT_TRUE((classify_quadratic_form(A) == "positive_definite")) << ("x^2+y^2 positive definite");
-
-    // x^2 - y^2 -> indefinite
-    auto q2 = SymbolicExpr::add(SymbolicExpr::multiply(x, x),
-                                SymbolicExpr::multiply(num(-1), SymbolicExpr::multiply(y, y)));
-    auto A2 = quadratic_form_matrix(q2, {"x", "y"});
-    EXPECT_TRUE((classify_quadratic_form(A2) == "indefinite")) << ("x^2-y^2 indefinite");
-}
-
-TEST(LmcasMatrixDecomposition, QuadraticFormMatrixValidatesHomogeneousQuadratics) {
-    auto x = SymbolicExpr::variable("x");
-    auto y = SymbolicExpr::variable("y");
-    auto a = SymbolicExpr::variable("a");
-    auto xy = SymbolicExpr::multiply(x, y);
-    auto quadratic = SymbolicExpr::add(
-        SymbolicExpr::power(x, num(2)),
-        SymbolicExpr::add(
-            SymbolicExpr::multiply(num(2), xy),
-            SymbolicExpr::multiply(
-                num(3), SymbolicExpr::power(y, num(2)))));
-
-    auto matrix_expression =
-        quadratic_form_matrix(quadratic, {"x", "y"});
-    ASSERT_NE(matrix_expression, nullptr);
-    auto matrix = std::dynamic_pointer_cast<const MatrixNode>(
-        detail::node(matrix_expression));
-    ASSERT_NE(matrix, nullptr);
-    ASSERT_EQ(matrix->rows(), 2u);
-    ASSERT_EQ(matrix->cols(), 2u);
-    const std::shared_ptr<SymbolicExpr> expected[2][2] = {
-        {num(1), num(1)}, {num(1), num(3)}};
-    for (std::size_t row = 0; row < 2; ++row) {
-        for (std::size_t col = 0; col < 2; ++col) {
-            EXPECT_TRUE(test_proved_equivalent(
-                detail::make_expression_ptr(matrix->get(row, col)),
-                expected[row][col]));
-        }
-    }
-
-    auto parameterized = quadratic_form_matrix(
-        SymbolicExpr::multiply(
-            a, SymbolicExpr::power(x, num(2))),
-        {"x"});
-    ASSERT_NE(parameterized, nullptr);
-    auto parameter_matrix = std::dynamic_pointer_cast<const MatrixNode>(
-        detail::node(parameterized));
-    ASSERT_NE(parameter_matrix, nullptr);
-    ASSERT_EQ(parameter_matrix->rows(), 1u);
-    ASSERT_EQ(parameter_matrix->cols(), 1u);
-    EXPECT_TRUE(test_proved_equivalent(
-        detail::make_expression_ptr(parameter_matrix->get(0, 0)), a));
-
-    EXPECT_EQ(quadratic_form_matrix(nullptr, {"x"}), nullptr);
-    EXPECT_EQ(quadratic_form_matrix(quadratic, {}), nullptr);
-    EXPECT_EQ(quadratic_form_matrix(quadratic, {"x", "x"}), nullptr);
-    EXPECT_EQ(
-        quadratic_form_matrix(
-            SymbolicExpr::power(x, num(3)), {"x"}),
-        nullptr);
-    EXPECT_EQ(
-        quadratic_form_matrix(
-            SymbolicExpr::add(
-                SymbolicExpr::power(x, num(2)), x),
-            {"x"}),
-        nullptr);
-}
-
-TEST(LmcasMatrixDecomposition, DiagonalJordan) {
-    auto A = mat2(2, 0, 0, 3);
-    auto decomposition = jordan_form_checked(A);
-    if (require_jordan_result(decomposition,
-                              "checked Jordan form exists for a diagonal matrix")) {
-        auto inverse =
-            matrix_inverse_checked(decomposition.value().P).value();
-        auto recon = LMCAS::simplify(SymbolicExpr::multiply(
-                         decomposition.value().P,
-                         SymbolicExpr::multiply(
-                             decomposition.value().J, inverse))).value();
-        expect_exact_matrix(recon, A, "P J P^-1 == A");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, CheckedLu) {
-    auto A = mat2(4, 3, 6, 3);
-    auto lu = lu_decomposition_checked(A);
-    ASSERT_TRUE(lu.has_value()) << "checked LU succeeds";
-    auto permuted = LMCAS::simplify(SymbolicExpr::multiply(lu.value().P, A)).value();
-    auto prod =
-        LMCAS::simplify(SymbolicExpr::multiply(lu.value().L, lu.value().U)).value();
-    EXPECT_TRUE(test_expression_text(prod, permuted))
-        << "checked PLU reconstructs P*A";
-}
-
-TEST(LmcasMatrixDecomposition, CheckedQrCholesky) {
-    auto qr = qr_decomposition_checked(mat2(1, 0, 0, 1));
-    ASSERT_TRUE(qr.has_value()) << "checked QR succeeds on identity";
-    EXPECT_TRUE(qr.value().Q != nullptr && qr.value().R != nullptr)
-        << "checked QR returns Q and R";
-
-    auto chol = cholesky_decomposition_checked(mat2(4, 0, 0, 9));
-    ASSERT_TRUE(chol.has_value())
-        << "checked Cholesky succeeds on diagonal SPD matrix";
-    EXPECT_TRUE(chol.value().L != nullptr)
-        << "checked Cholesky returns L";
-}
-
-TEST(LmcasMatrixDecomposition, CheckedJordan) {
-    auto jordan = jordan_form_checked(mat2(2, 0, 0, 3));
-    if (require_jordan_result(
-            jordan, "checked Jordan succeeds on diagonal matrix")) {
-        ASSERT_TRUE(
-            jordan.value().J != nullptr && jordan.value().P != nullptr)
-            << "checked Jordan returns J and P";
-        auto inverse = matrix_inverse_checked(jordan.value().P);
-        ASSERT_TRUE(inverse.has_value())
-            << "checked Jordan returns invertible P";
-        ASSERT_TRUE(inverse.value() != nullptr);
-        auto reconstructed =
-            LMCAS::simplify(SymbolicExpr::multiply(
-                jordan.value().P,
-                SymbolicExpr::multiply(jordan.value().J, inverse.value()))).value();
-        expect_exact_matrix(
-            reconstructed, mat2(2, 0, 0, 3),
-            "checked Jordan reconstructs exact diagonal input");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, CheckedJordanBlock) {
-    auto jordan_block = mat2(2, 1, 0, 2);
-    auto block_form = jordan_form_checked(jordan_block);
-    if (require_jordan_result(block_form,
-                              "checked Jordan accepts a non-diagonal Jordan block")) {
-        auto Pinv = matrix_inverse_checked(block_form.value().P).value();
-        auto reconstructed = Pinv
-                                 ? LMCAS::simplify(SymbolicExpr::multiply(
-                                       block_form.value().P,
-                                       SymbolicExpr::multiply(block_form.value().J, Pinv))).value()
-                                 : nullptr;
-        expect_exact_matrix(reconstructed, jordan_block,
-                            "Jordan block satisfies A=P*J*P^-1");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, CheckedSvd) {
-    auto svd = svd_decomposition_checked(mat2(2, 0, 0, 3));
-    ASSERT_TRUE((svd.has_value())) << ("checked SVD succeeds on exact nonnegative diagonal matrix");
-    if (svd) {
-        auto reconstructed = LMCAS::simplify(SymbolicExpr::multiply(
-                                 svd.value().U,
-                                 SymbolicExpr::multiply(svd.value().S, SymbolicExpr::transpose(svd.value().V)))).value();
-        EXPECT_TRUE(test_expression_text(reconstructed, LMCAS::simplify(mat2(2, 0, 0, 3)).value())) << ("checked SVD reconstructs exact diagonal input");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, LuDomain) {
-    auto non_square = SymbolicExpr::matrix({{num(1), num(2)}});
-    auto bad_lu = lu_decomposition_checked(non_square);
-    EXPECT_TRUE((!bad_lu && bad_lu.error().code == CasErrc::InvalidArgument)) << ("checked LU rejects non-square matrix");
-
-    auto needs_pivot_lu = lu_decomposition_checked(mat2(0, 1, 1, 0));
-    ASSERT_TRUE((needs_pivot_lu.has_value())) << ("checked PLU succeeds when row pivoting is required");
-    if (needs_pivot_lu) {
-        auto pivoted = LMCAS::simplify(SymbolicExpr::multiply(
-                           needs_pivot_lu.value().P, mat2(0, 1, 1, 0))).value();
-        auto reconstructed = LMCAS::simplify(SymbolicExpr::multiply(
-                                 needs_pivot_lu.value().L,
-                                 needs_pivot_lu.value().U)).value();
-        EXPECT_TRUE(test_expression_text(reconstructed, pivoted)) << ("pivoting PLU satisfies P*A=L*U");
-    }
-}
-
-TEST(LmcasMatrixDecomposition, DecompositionContextErrors) {
-    CancellationToken token;
-    token.cancel();
-    ComputationContext cancelled_context({}, token);
-    auto cancelled = lu_decomposition_checked(mat2(1, 0, 0, 1), cancelled_context);
-    EXPECT_TRUE((!cancelled && cancelled.error().code == CasErrc::Cancelled)) << ("checked LU observes cancellation");
-
-    ResourceLimits limits;
-    limits.max_steps = 1;
-    ComputationContext limited_context(limits);
-    auto limited = jordan_form_checked(mat2(2, 0, 0, 3), limited_context);
-    EXPECT_TRUE((!limited && limited.error().code == CasErrc::ResourceLimit)) << ("checked Jordan observes exhausted step budget");
-}
-
-TEST(LmcasMatrixDecomposition, SymbolicLu) {
-    auto x = SymbolicExpr::variable("x");
-    auto symbolic_lu_input = SymbolicExpr::matrix({{x, num(1)}, {num(1), num(1)}});
-    auto symbolic_lu = lu_decomposition_checked(symbolic_lu_input);
-    EXPECT_TRUE((!symbolic_lu && symbolic_lu.error().code == CasErrc::Inconclusive)) << ("checked PLU requires exact rational entries or proved pivots");
-}
-
-TEST(LmcasMatrixDecomposition, QrDomain) {
-    auto x = SymbolicExpr::variable("x");
-    auto bad_qr = qr_decomposition_checked(num(1));
-    EXPECT_TRUE((!bad_qr && bad_qr.error().code == CasErrc::InvalidArgument)) << ("checked QR rejects non-matrix input");
-
-    auto dependent_qr = qr_decomposition_checked(mat2(1, 0, 2, 0));
-    EXPECT_TRUE((!dependent_qr && dependent_qr.error().code == CasErrc::Inconclusive)) << ("checked QR reports Inconclusive for rank-deficient columns");
-
-    auto wide_qr = qr_decomposition_checked(
-        SymbolicExpr::matrix({{num(1), num(0), num(0)}, {num(0), num(1), num(0)}}));
-    EXPECT_TRUE((!wide_qr && wide_qr.error().code == CasErrc::Inconclusive)) << ("checked QR reports Inconclusive outside tall/full-column-rank support");
-
-    auto symbolic_qr_input = SymbolicExpr::matrix({{x, num(0)}, {num(0), num(1)}});
-    auto symbolic_qr = qr_decomposition_checked(symbolic_qr_input);
-    EXPECT_TRUE((!symbolic_qr && symbolic_qr.error().code == CasErrc::Inconclusive)) << ("checked QR requires proven exact rational full-column-rank support");
-}
-
-TEST(LmcasMatrixDecomposition, CholeskyDomain) {
-    auto x = SymbolicExpr::variable("x");
-    auto symbolic_spd = SymbolicExpr::matrix({{x, num(0)}, {num(0), num(1)}});
-    auto null_chol = cholesky_decomposition_checked(nullptr);
-    EXPECT_TRUE((!null_chol && null_chol.error().code == CasErrc::InvalidArgument)) << ("checked Cholesky rejects null input");
-
-    auto non_spd_chol = cholesky_decomposition_checked(mat2(-1, 0, 0, 1));
-    EXPECT_TRUE((!non_spd_chol && non_spd_chol.error().code == CasErrc::DomainError)) << ("checked Cholesky rejects proven non-SPD matrices");
-
-    auto semidefinite_chol = cholesky_decomposition_checked(mat2(1, 0, 0, 0));
-    EXPECT_TRUE((!semidefinite_chol && semidefinite_chol.error().code == CasErrc::DomainError)) << ("checked Cholesky rejects positive semidefinite matrices");
-    auto symbolic_chol = cholesky_decomposition_checked(symbolic_spd);
-    EXPECT_TRUE((!symbolic_chol && symbolic_chol.error().code == CasErrc::Inconclusive)) << ("checked Cholesky requires a proven exact rational SPD matrix");
-}
-
-TEST(LmcasMatrixDecomposition, JordanDomain) {
-    auto non_square = SymbolicExpr::matrix({{num(1), num(2)}});
-    auto x = SymbolicExpr::variable("x");
-    auto symbolic_spd = SymbolicExpr::matrix({{x, num(0)}, {num(0), num(1)}});
-    auto bad_jordan = jordan_form_checked(non_square);
-    EXPECT_TRUE((!bad_jordan && bad_jordan.error().code == CasErrc::InvalidArgument)) << ("checked Jordan rejects non-square matrix");
-
-    auto non_diagonal_jordan = jordan_form_checked(mat2(1, 1, 0, 1));
-    require_jordan_result(non_diagonal_jordan,
-                          "checked Jordan supports an exact rational Jordan block");
-
-    auto symbolic_jordan = jordan_form_checked(symbolic_spd);
-    EXPECT_TRUE((!symbolic_jordan && symbolic_jordan.error().code == CasErrc::Inconclusive)) << ("checked Jordan requires exact rational entries or proved chains");
-    auto rotation = jordan_form_checked(mat2(0, -1, 1, 0));
-    ASSERT_FALSE(rotation);
-    EXPECT_EQ(rotation.error().code, CasErrc::Inconclusive);
-}
-
-TEST(LmcasMatrixDecomposition, SvdDomain) {
-    auto x = SymbolicExpr::variable("x");
-    auto symbolic_spd = SymbolicExpr::matrix({{x, num(0)}, {num(0), num(1)}});
-    auto non_diagonal_svd = svd_decomposition_checked(mat2(1, 1, 0, 1));
-    EXPECT_TRUE((!non_diagonal_svd &&
-                 non_diagonal_svd.error().code == CasErrc::Inconclusive))
-        << ("checked SVD remains explicit when a complete singular basis is unproved");
-    auto rank_one = svd_decomposition_checked(mat2(3, 4, 0, 0));
-    ASSERT_FALSE(rank_one);
-    EXPECT_EQ(rank_one.error().code, CasErrc::Inconclusive);
-
-    auto negative_diagonal_svd = svd_decomposition_checked(mat2(-1, 0, 0, 1));
-    EXPECT_TRUE((negative_diagonal_svd.has_value())) << ("checked SVD absorbs diagonal signs into singular vectors");
-
-    auto symbolic_svd = svd_decomposition_checked(symbolic_spd);
-    EXPECT_TRUE((!symbolic_svd && symbolic_svd.error().code == CasErrc::Inconclusive)) << ("checked SVD requires exact rational entries or proved eigenspaces");
-}
-
-static void require_jordan_certificate(const ExprPtr &input, const JordanDecomposition &value,
-                                       std::size_t dimension) {
-    auto rank = matrix_rank_checked(value.P);
-    ASSERT_TRUE(rank.has_value());
-    EXPECT_EQ(rank.value(), dimension) << "Jordan basis has full rank";
-    auto ap = matrix_multiply_checked(input, value.P);
-    auto pj = matrix_multiply_checked(value.P, value.J);
-    ASSERT_TRUE(ap.has_value() && pj.has_value())
-        << "Jordan certificate products are defined";
-    expect_exact_matrix(
-        ap.value(), pj.value(), "Jordan certificate AP=PJ");
-}
-
-TEST(LmcasMatrixDecomposition, RepeatedEigenspaces) {
-    for (const auto &item : std::vector<std::pair<ExprPtr, std::size_t>>{
-             {mat3(1, 0, 1, 0, 1, 0, 0, 0, 2), 3}, {mat3(1, 1, 0, 0, 2, 0, 0, 1, 1), 3}, {mat2(0, 0, 0, 0), 2}, {mat2(1, 0, 0, 1), 2}, {mat2(2, 1, 0, 3), 2}}) {
-        const auto &input = item.first;
-        auto result = jordan_form_checked(input);
-        if (require_jordan_result(result, "complete repeated eigenspaces diagonalize"))
-            require_jordan_certificate(input, result.value(), item.second);
-    }
-    auto defective = mat3(1, 1, 0, 0, 1, 0, 0, 0, 2);
-    auto result = jordan_form_checked(defective);
-    EXPECT_TRUE((!result && result.error().code == CasErrc::Inconclusive)) << ("larger defective matrix does not return a singular basis");
-    auto block3 = jordan_form_checked(mat3(1, 1, 0, 0, 1, 1, 0, 0, 1));
-    EXPECT_TRUE((!block3 && block3.error().code == CasErrc::Inconclusive)) << ("unsupported length-three chain is explicit");
-    auto x = SymbolicExpr::variable("x");
-    auto symbolic = jordan_form_checked(SymbolicExpr::matrix({{num(0), num(0)}, {num(0), x}}));
-    EXPECT_TRUE((!symbolic && symbolic.error().code == CasErrc::Inconclusive)) << ("unproved eigenvalue distinction is not a complete basis");
-    for (const auto &scale : {num(1), num(2), SymbolicExpr::divide(num(-3), num(2))}) {
-        auto input = SymbolicExpr::matrix({{num(2), scale}, {num(0), num(2)}});
-        auto normalized = jordan_form_checked(input);
-        if (require_jordan_result(normalized, "rational two-dimensional chain is supported")) {
-            require_jordan_certificate(input, normalized.value(), 2);
-            expect_exact_matrix(normalized.value().J, mat2(2, 1, 0, 2), "Jordan superdiagonal is one");
-        }
-    }
-    CancellationToken token;
-    token.cancel();
-    ComputationContext cancelled({}, token);
-    auto stopped = jordan_form_checked(defective, cancelled);
-    EXPECT_TRUE((!stopped && stopped.error().code == CasErrc::Cancelled)) << ("Jordan cancellation remains Cancelled");
-}
-
-TEST(LmcasMatrixDecomposition, PairedMatrixFunctions) {
-    auto input = mat3(1, 0, 1, 0, 1, 0, 0, 0, 2);
-    auto e = SymbolicExpr::exp(num(1));
-    auto e2 = SymbolicExpr::exp(num(2));
-    auto expected_exp = SymbolicExpr::matrix({{e, num(0), SymbolicExpr::add(e2, SymbolicExpr::multiply(num(-1), e))},
-                                              {num(0), e, num(0)},
-                                              {num(0), num(0), e2}});
-    expect_exact_matrix(matrix_exp(input), expected_exp, "exp uses paired repeated eigenspaces");
-    auto log2 = SymbolicExpr::ln(num(2));
-    auto expected_log = SymbolicExpr::matrix({{num(0), num(0), log2}, {num(0), num(0), num(0)}, {num(0), num(0), log2}});
-    expect_exact_matrix(matrix_log(input), expected_log, "log uses paired repeated eigenspaces");
-    auto defect = mat3(1, 1, 0, 0, 1, 0, 0, 0, 2);
-    {
-        const auto actual_expr = matrix_exp(defect);
-        const auto expected_expr = SymbolicExpr::exp(defect);
-        EXPECT_TRUE(test_expression_text(actual_expr, expected_expr)) << ("unsupported defect exponential remains unevaluated");
-    }
-    EXPECT_TRUE((matrix_log(defect) == nullptr)) << ("unsupported defect logarithm fails");
-    EXPECT_TRUE((matrix_log(mat2(-1, 0, 0, 2)) == nullptr)) << ("real logarithm needs positive spectrum");
-}
-
-TEST(LmcasMatrixDecomposition, SymbolicNormCandidates) {
-    auto radical = SymbolicExpr::sqrt(num(2));
-    auto x = SymbolicExpr::variable("x");
-    for (const auto &type : {std::string("1"), std::string("inf")}) {
-        for (const auto &item : std::vector<std::pair<ExprPtr, double>>{
-                 {SymbolicExpr::matrix({{num(1), num(0)}, {num(0), radical}}), std::sqrt(2.0)},
-                 {SymbolicExpr::matrix({{radical, num(0)}, {num(0), num(1)}}), std::sqrt(2.0)},
-                 {SymbolicExpr::matrix({{num(2), num(0)}, {num(0), radical}}), 2.0},
-                 {SymbolicExpr::matrix({{radical, num(1)}, {num(1), num(0)}}), 1.0 + std::sqrt(2.0)}}) {
-            auto norm = matrix_norm(item.first, type);
-            ASSERT_TRUE(norm != nullptr) << "norm candidate expression exists";
-            auto value = evaluate_numeric(*norm);
-            ASSERT_TRUE(value.has_value()) << "radical norm evaluates";
-            EXPECT_TRUE(std::isfinite(value.value().value))
-                << "complete axis sums determine the norm";
-            EXPECT_NEAR(value.value().value, item.second, 1e-12)
-                << "complete axis sums determine the norm";
-        }
-        auto symbolic = matrix_norm(SymbolicExpr::matrix({{num(1), num(0)}, {num(0), x}}), type);
+bool norms() {
+    Context context;
+    const auto a = expression("matrix(2,2,1,2,3,4)", context);
+    CHECK(equal(decided(la::norm(a, la::Norm::One, context)), expression("6", context), context));
+    CHECK(equal(decided(la::norm(a, la::Norm::Infinity, context)), expression("7", context), context));
+    CHECK(equal(decided(la::norm(expression("matrix(2,2,3,0,0,4)", context), la::Norm::Frobenius, context)),
+                expression("5", context), context));
+    const auto complex = expression("matrix(1,2,complex(3,4),complex(0,12))", context);
+    CHECK(equal(decided(la::norm(complex, la::Norm::Frobenius, context)), expression("13", context), context));
+    CHECK(equal(decided(la::norm(complex, la::Norm::One, context)), expression("12", context), context));
+    CHECK(equal(decided(la::norm(complex, la::Norm::Infinity, context)), expression("17", context), context));
+    CHECK(equal(decided(la::norm(expression("matrix(1,1,complex(3/7,4/7))", context), la::Norm::Frobenius, context)),
+                expression("5/7", context), context));
+    const auto big = expression("matrix(2,2,9007199254740992,9007199254740993,0,0)", context);
+    CHECK(equal(decided(la::norm(big, la::Norm::One, context)), expression("9007199254740993", context), context));
+    const auto x = value(symbol("x", context));
+    for (const auto kind : {la::Norm::One, la::Norm::Infinity}) {
+        const auto symbolic = decided(la::norm(expression("matrix(2,2,1,0,0,x)", context), kind, context));
         for (const auto point : {0, -2}) {
-            auto value = evaluate_numeric(*LMCAS::substitute(symbolic, "x", num(point)).value());
-            ASSERT_TRUE((value.has_value())) << ("symbolic norm specializes");
-            const auto actual_value = value.value().value;
-            const auto expected_value = point == 0 ? 1.0 : 2.0;
-            EXPECT_TRUE(std::isfinite(actual_value))
-                << "all symbolic norm candidates survive";
-            EXPECT_NEAR(actual_value, expected_value, 1e-12)
-                << "all symbolic norm candidates survive";
+            const auto supplied = value(substitute(symbolic, value(rule(x, value(integer(point, context)), context)), context));
+            CHECK(equal(value(semantics::simplify(supplied, context)).expression(),
+                        value(integer(point == 0 ? 1 : 2, context)), context));
         }
+        const auto radical = decided(la::norm(expression("matrix(2,2,sqrt(2),1,1,0)", context), kind, context));
+        CHECK(equal(value(approximate(radical, 15, context)), expression("2.4142135623731", context), context));
+        CHECK(equal(decided(la::norm(value(matrix(0, 7, {}, context)), kind, context)), expression("0", context), context));
     }
+    const auto rounded = decided(la::norm(expression("matrix(1,2,approximate(1,15),1)", context),
+                                           la::Norm::Frobenius, context));
+    CHECK(rounded.precision() == 15 && equal(rounded, expression("1.4142135623731", context), context));
+    return true;
 }
 
-TEST(LmcasMatrixDecomposition, ExactQuadraticSigns) {
-    for (const auto &item : std::vector<std::pair<ExprPtr, std::string>>{
-             {mat2(0, 0, 0, 0), "positive_semidefinite"}, {SymbolicExpr::matrix({{num(0)}}), "positive_semidefinite"}, {mat2(1, 0, 0, 0), "positive_semidefinite"}, {mat2(-1, 0, 0, 0), "negative_semidefinite"}, {mat2(1, 0, 0, 1), "positive_definite"}, {mat2(-1, 0, 0, -1), "negative_definite"}, {mat2(1, 0, 0, -1), "indefinite"}, {SymbolicExpr::matrix({{SymbolicExpr::variable("x"), num(0)}, {num(0), num(1)}}), "unknown"}}) {
-        EXPECT_TRUE((classify_quadratic_form(item.first) == item.second)) << ("proved quadratic sign classification");
+bool lu_factorization() {
+    Context context;
+    for (const auto source : {"matrix(2,2,4,3,6,3)", "matrix(2,2,0,2,3,4)",
+                              "matrix(3,3,1,2,3,2,4,7,3,8,9)", "matrix(2,2,1,2,2,4)",
+                              "matrix(3,3,0,1,3,0,0,5,0,2,4)", "matrix(0,0)",
+                              "matrix(2,2,x,1,0,y)"}) {
+        const auto input = expression(source, context);
+        const auto factors = decided(la::lu(input, context));
+        const auto pa = decided(la::multiply(factors.permutation, input, context));
+        CHECK(decided(la::check_product(factors.lower, factors.upper, pa, context)).zero_residual.verdict() ==
+              semantics::Verdict::Proven);
+        const auto n = input.shape().value().rows;
+        for (std::size_t row = 0; row < n; ++row) {
+            CHECK(equal(value(factors.lower.child(row * n + row)), expression("1", context), context));
+            for (std::size_t col = 0; col < n; ++col) {
+                if (row < col) CHECK(equal(value(factors.lower.child(row * n + col)), expression("0", context), context));
+                if (row > col) CHECK(equal(value(factors.upper.child(row * n + col)), expression("0", context), context));
+            }
+        }
     }
-    auto tiny = SymbolicExpr::number(Rational(BigInt(1), BigInt("1000000000000")));
-    EXPECT_TRUE((classify_quadratic_form(SymbolicExpr::matrix({{tiny, num(0)}, {num(0), tiny}})) ==
-                 "positive_definite"))
-        << ("exact tiny positive spectrum is not zero");
-    auto radical = SymbolicExpr::sqrt(num(2));
-    EXPECT_TRUE((classify_quadratic_form(SymbolicExpr::matrix({{radical, num(0)}, {num(0), num(1)}})) ==
-                 "positive_definite"))
-        << ("radical signs are proved without approximate ordering");
-    for (double value : {0.0, 1e-12, -1e-12}) {
-        auto approximate = SymbolicExpr::number(value);
-        auto expected = value > 0 ? "positive_definite" : (value < 0 ? "negative_definite" : "positive_semidefinite");
-        EXPECT_TRUE((classify_quadratic_form(SymbolicExpr::matrix({{approximate}})) == expected)) << ("approximate spectrum uses its stored sign, not a zero tolerance");
+    CHECK(!value(la::lu(expression("matrix(2,2,x,1,y,2)", context), context)));
+    CHECK(fails(la::lu(expression("matrix(1,2,1,2)", context), context), ErrorCode::InvalidArgument));
+    for (const auto rounding : {Rounding::Floor, Rounding::Ceiling}) {
+        NumericalPolicy policy;
+        policy.rounding = rounding;
+        Context directed({}, policy);
+        const auto factors = decided(la::lu(expression("matrix(2,2,approximate(3,15),1,1,0)", directed), directed));
+        for (const auto *part : {&factors.permutation, &factors.lower, &factors.upper})
+            for (std::size_t i = 0; i < part->child_count(); ++i) CHECK(value(part->child(i)).precision() == 15);
+        CHECK(equal(value(factors.lower.child(2)), expression(rounding == Rounding::Floor ?
+            "0.333333333333333" : "0.333333333333334", directed), directed));
+        CHECK(equal(value(factors.upper.child(3)), expression(rounding == Rounding::Floor ?
+            "-0.333333333333334" : "-0.333333333333333", directed), directed));
     }
+    return true;
+}
+
+Expression identity(std::size_t size, Context &context) {
+    std::vector<Expression> entries(size * size, value(integer(0, context)));
+    for (std::size_t i = 0; i < size; ++i) entries[i * size + i] = value(integer(1, context));
+    return value(matrix(size, size, std::move(entries), context));
+}
+bool product_is(const Expression &a, const Expression &b, const Expression &expected, Context &context) {
+    return decided(la::check_product(a, b, expected, context)).zero_residual.verdict() == semantics::Verdict::Proven;
+}
+bool structural_transpose() {
+    Context context;
+    const auto input = expression(
+        "matrix(2,3,approximate(1/3,15),approximate(-0,100),1/x,complex(2,3),sqrt(2),7)", context);
+    const auto result = value(la::transpose(input, context));
+    CHECK((result.shape() == Shape{ShapeKind::Matrix, 3, 2}));
+    for (std::size_t row = 0; row < 2; ++row)
+        for (std::size_t col = 0; col < 3; ++col) {
+            const auto before = value(input.child(row * 3 + col));
+            const auto after = value(result.child(col * 2 + row));
+            CHECK(same_structure(before, after));
+            CHECK(before.precision() == after.precision());
+        }
+    CHECK(same_structure(input, value(la::transpose(result, context))));
+    const auto nonfinite = value(matrix(1, 1, {value(infinity(InfinitySign::Positive, context))}, context));
+    CHECK(same_structure(nonfinite, value(la::transpose(nonfinite, context))));
+    for (const auto rows : {std::size_t{0}, std::numeric_limits<std::size_t>::max()}) {
+        const auto empty = value(matrix(rows, 0, {}, context));
+        const auto transposed = value(la::transpose(empty, context));
+        CHECK(transposed.shape().value().rows == 0 && transposed.shape().value().cols == rows);
+        CHECK(same_structure(empty, value(la::transpose(transposed, context))));
+    }
+    CHECK(fails(la::transpose(expression("1", context), context), ErrorCode::InvalidArgument));
+    return true;
+}
+bool orthogonal_factorizations() {
+    Context context;
+    for (const auto source : {"matrix(2,2,1,0,0,1)", "matrix(3,2,1,1,1,0,0,1)",
+                              "matrix(3,2,1/3,2/7,-5/11,3/2,4/9,-1/5)",
+                              "matrix(2,2,9007199254740992,9007199254740993,1,1)",
+                              "matrix(0,0)", "matrix(3,0)"}) {
+        const auto input = expression(source, context);
+        const auto factors = decided(la::qr(input, context));
+        CHECK(factors.orthogonal.shape() == input.shape());
+        CHECK(factors.upper.shape().value().rows == input.shape().value().cols && factors.upper.shape().value().cols == input.shape().value().cols);
+        CHECK(product_is(factors.orthogonal, factors.upper, input, context));
+        CHECK(product_is(value(la::transpose(factors.orthogonal, context)), factors.orthogonal,
+                         identity(input.shape().value().cols, context), context));
+        for (std::size_t i = 0; i < factors.upper.child_count(); ++i) {
+            const auto entry = value(factors.upper.child(i));
+            CHECK(entry.precision() == 0);
+            if (i / input.shape().value().cols > i % input.shape().value().cols)
+                CHECK(equal(entry, expression("0", context), context));
+        }
+    }
+    for (const auto source : {"matrix(2,2,4,0,0,9)", "matrix(2,2,2,-1,-1,2)",
+                              "matrix(3,3,4,12,-16,12,37,-43,-16,-43,98)",
+                              "matrix(2,2,1/3,1/7,1/7,2/3)",
+                              "matrix(2,2,1,1,1,1.000000000000000000000000000001)", "matrix(0,0)"}) {
+        const auto input = expression(source, context);
+        const auto lower = decided(la::cholesky(input, context));
+        CHECK(product_is(lower, value(la::transpose(lower, context)), input, context));
+        for (std::size_t row = 0; row < lower.shape().value().rows; ++row) {
+            CHECK(value(semantics::query(value(lower.child(row * lower.shape().value().cols + row)),
+                                        semantics::Property::Positive, context)).verdict() == semantics::Verdict::Proven);
+            for (std::size_t col = row + 1; col < lower.shape().value().cols; ++col)
+                CHECK(equal(value(lower.child(row * lower.shape().value().cols + col)), expression("0", context), context));
+        }
+    }
+    for (const auto source : {"matrix(2,3,1,0,0,0,1,0)", "matrix(2,2,1,2,2,4)",
+                              "matrix(1,1,x)", "matrix(0,4)"})
+        CHECK(!value(la::qr(expression(source, context), context)));
+    CHECK(!value(la::cholesky(expression("matrix(1,1,x)", context), context)));
+    for (const auto source : {"matrix(2,2,1,2,0,1)", "matrix(2,2,-1,0,0,1)",
+                              "matrix(2,2,1,0,0,0)", "matrix(2,2,1,2,2,1)"})
+        CHECK(fails(la::cholesky(expression(source, context), context), ErrorCode::Domain));
+    CHECK(fails(la::cholesky(expression("matrix(1,2,1,2)", context), context), ErrorCode::InvalidArgument));
+    CHECK(fails(la::qr(expression("1", context), context), ErrorCode::InvalidArgument));
+    CHECK(fails(la::qr(expression("matrix(1,1,complex(0,1))", context), context), ErrorCode::Domain));
+    const auto empty = value(matrix(std::numeric_limits<std::size_t>::max(), 0, {}, context));
+    CHECK(decided(la::qr(empty, context)).orthogonal.shape() == empty.shape());
+    return true;
+}
+bool orthogonal_rounding() {
+    for (const auto precision : {15, 100}) {
+        Context context;
+        const auto high = value(approximate(expression("-1", context), precision, context));
+        const auto low = value(approximate(expression("1", context), 15, context));
+        const auto factors = decided(la::qr(value(matrix(2, 1, {high, low}, context)), context));
+        CHECK(equal(value(factors.orthogonal.child(0)),
+                    value(approximate(expression("-sqrt(1/2)", context), precision, context)), context));
+        CHECK(equal(value(factors.orthogonal.child(1)),
+                    value(approximate(expression("sqrt(1/2)", context), precision, context)), context));
+        for (const auto *part : {&factors.orthogonal, &factors.upper})
+            for (std::size_t i = 0; i < part->child_count(); ++i)
+                CHECK(value(part->child(i)).precision() == precision);
+        const auto two = value(approximate(expression("2", context), precision, context));
+        const auto minus_one = expression("-1", context);
+        const auto lower = decided(la::cholesky(value(matrix(2, 2, {two, minus_one, minus_one, two}, context)), context));
+        CHECK(equal(value(lower.child(2)),
+                    value(approximate(expression("-sqrt(1/2)", context), precision, context)), context));
+        CHECK(equal(value(lower.child(3)),
+                    value(approximate(expression("sqrt(3/2)", context), precision, context)), context));
+        for (std::size_t i = 0; i < lower.child_count(); ++i) CHECK(value(lower.child(i)).precision() == precision);
+        const auto basis = decided(la::gram_schmidt(value(matrix(2, 1, {high, low}, context)), true, context));
+        CHECK(equal(basis.expression(), factors.orthogonal, context));
+    }
+    for (const auto rounding : {Rounding::Floor, Rounding::Ceiling}) {
+        NumericalPolicy policy;
+        policy.rounding = rounding;
+        Context context({}, policy);
+        const auto factors = decided(la::qr(expression("matrix(2,1,approximate(-1,15),1)", context), context));
+        CHECK(equal(value(factors.orthogonal.child(0)), expression(rounding == Rounding::Floor ?
+            "-0.707106781186548" : "-0.707106781186547", context), context));
+        CHECK(equal(value(factors.orthogonal.child(1)), expression(rounding == Rounding::Floor ?
+            "0.707106781186547" : "0.707106781186548", context), context));
+        const auto lower = decided(la::cholesky(expression("matrix(2,2,approximate(2,15),-1,-1,2)", context), context));
+        CHECK(equal(value(lower.child(2)), expression(rounding == Rounding::Floor ?
+            "-0.707106781186548" : "-0.707106781186547", context), context));
+    }
+    return true;
+}
+bool gram_schmidt() {
+    Context context;
+    const auto input = expression("matrix(3,3,1,2,1,1,2,0,0,0,1)", context);
+    const auto orthogonal = decided(la::gram_schmidt(input, false, context));
+    CHECK(orthogonal.kind() == semantics::ResultKind::Value);
+    CHECK(equal(orthogonal.expression(), expression("matrix(3,2,1,1/2,1,-1/2,0,1)", context), context));
+    const auto gram = decided(la::multiply(value(la::transpose(orthogonal.expression(), context)),
+                                          orthogonal.expression(), context));
+    CHECK(equal(gram, expression("matrix(2,2,2,0,0,3/2)", context), context));
+    CHECK(product_is(orthogonal.expression(), expression("matrix(2,3,1,2,1/2,0,0,1)", context), input, context));
+    const auto normalized = decided(la::gram_schmidt(input, true, context));
+    CHECK(product_is(value(la::transpose(normalized.expression(), context)), normalized.expression(),
+                     identity(2, context), context));
+    const auto symbolic = decided(la::gram_schmidt(expression("matrix(2,3,x,2*x,0,0,0,1)", context), true, context));
+    CHECK(symbolic.kind() == semantics::ResultKind::Conditional);
+    CHECK(symbolic.expression().shape().value().cols == 2);
+    const auto x = expression("x", context);
+    for (const auto point : {-2, 0, 3}) {
+        const auto replacement = value(rule(x, value(integer(point, context)), context));
+        bool admitted = true;
+        for (const auto &condition : symbolic.conditions()) {
+            const auto subject = value(substitute(condition.subject, replacement, context));
+            const auto proof = value(semantics::query(subject, condition.property, context)).verdict();
+            CHECK(proof != semantics::Verdict::Undetermined);
+            admitted = admitted && ((proof == semantics::Verdict::Proven) == condition.truth);
+        }
+        CHECK(admitted == (point != 0));
+        if (admitted) {
+            const auto basis = value(substitute(symbolic.expression(), replacement, context));
+            CHECK(product_is(value(la::transpose(basis, context)), basis, identity(2, context), context));
+        }
+    }
+    const auto hole = decided(la::gram_schmidt(expression("matrix(1,1,1/x)", context), false, context));
+    CHECK(hole.kind() == semantics::ResultKind::Conditional && !hole.conditions().empty());
+    const auto zero_rule = value(rule(x, expression("0", context), context));
+    bool excluded = false;
+    for (const auto &condition : hole.conditions()) {
+        const auto subject = substitute(condition.subject, zero_rule, context);
+        if (!subject) {
+            CHECK(fails(subject, ErrorCode::Domain));
+            excluded = true;
+            continue;
+        }
+        const auto proof = semantics::query(subject.value(), condition.property, context);
+        excluded = excluded || fails(proof, ErrorCode::Domain) ||
+            (proof && proof.value().verdict() != semantics::Verdict::Undetermined &&
+             ((proof.value().verdict() == semantics::Verdict::Proven) != condition.truth));
+    }
+    CHECK(excluded);
+    CHECK(fails(la::gram_schmidt(expression("matrix(1,1,complex(0,1))", context), true, context), ErrorCode::Domain));
+    CHECK(decided(la::gram_schmidt(expression("matrix(2,2,0,0,0,0)", context), true, context)).expression().shape().value().cols == 0);
+    CHECK(decided(la::gram_schmidt(value(matrix(0, std::numeric_limits<std::size_t>::max(), {}, context)),
+                                   true, context)).expression().shape().value().cols == 0);
+    return true;
+}
+bool quadratic_forms() {
+    Context context;
+    const auto x = expression("x", context), y = expression("y", context);
+    const std::vector<Expression> variables{x, y};
+    for (const auto source : {"x^2+2*x*y+3*y^2", "(x+y)^2", "a*x^2+b*x*y+c*y^2",
+                              "(a+1)*x^2+sin(b)*x*y", "0"}) {
+        const auto input = expression(source, context);
+        const auto result = decided(la::quadratic_form_matrix(input, variables, context));
+        CHECK(result.kind() == semantics::ResultKind::Value);
+        const auto column = value(matrix(2, 1, variables, context));
+        const auto product = decided(la::multiply(result.expression(), column, context));
+        const auto reconstructed = decided(la::multiply(value(la::transpose(column, context)), product, context));
+        CHECK(equal(value(reconstructed.child(0)), input, context));
+    }
+    CHECK(equal(decided(la::quadratic_form_matrix(expression("x^2+3*x*y+2*y^2", context), variables, context)).expression(),
+                expression("matrix(2,2,1,3/2,3/2,2)", context), context));
+    const auto conditional = decided(la::quadratic_form_matrix(expression("x^2/a", context), variables, context));
+    CHECK(conditional.kind() == semantics::ResultKind::Conditional && !conditional.conditions().empty());
+    const auto a = expression("a", context);
+    const auto supplied = value(substitute(conditional.expression(), value(rule(a, expression("2", context), context)), context));
+    CHECK(equal(supplied, expression("matrix(2,2,1/2,0,0,0)", context), context));
+    bool excluded = false;
+    for (const auto &condition : conditional.conditions()) {
+        const auto subject = substitute(condition.subject, value(rule(a, expression("0", context), context)), context);
+        if (!subject) {
+            CHECK(fails(subject, ErrorCode::Domain));
+            excluded = true;
+            continue;
+        }
+        const auto proof = semantics::query(subject.value(), condition.property, context);
+        excluded = excluded || fails(proof, ErrorCode::Domain) ||
+            (proof && proof.value().verdict() != semantics::Verdict::Undetermined &&
+             ((proof.value().verdict() == semantics::Verdict::Proven) != condition.truth));
+    }
+    CHECK(excluded);
+    CHECK(decided(la::quadratic_form_matrix(expression("0", context), {}, context)).expression().child_count() == 0);
+    for (const auto source : {"1", "x", "x^3", "x^2+y", "sin(x)", "x^2*y", "x*y^2",
+                              "x^2+1", "approximate(2,15)*x^2"})
+        CHECK(!value(la::quadratic_form_matrix(expression(source, context), variables, context)));
+    CHECK(!value(la::quadratic_form_matrix(expression("1", context), {}, context)));
+    CHECK(fails(la::quadratic_form_matrix(expression("x^2", context), {x, x}, context), ErrorCode::InvalidArgument));
+    CHECK(fails(la::quadratic_form_matrix(expression("x^2", context), {expression("1", context)}, context),
+                ErrorCode::InvalidArgument));
+    const auto byte_name = value(symbol(std::string_view("x\0y", 3), context));
+    const auto byte_form = value(power(byte_name, expression("2", context), context));
+    CHECK(equal(decided(la::quadratic_form_matrix(byte_form, {byte_name, x}, context)).expression(),
+                expression("matrix(2,2,1,0,0,0)", context), context));
+    return true;
+}
+
+bool execution_contracts() {
+    Context source;
+    const auto a = expression("matrix(2,2,1,2,3,4)", source);
+    const auto infinity = value(lmcas::infinity(InfinitySign::Positive, source));
+    const auto nonfinite = value(matrix(1, 1, {infinity}, source));
+    CHECK(equal(decided(la::norm(nonfinite, la::Norm::One, source)), infinity, source));
+    CHECK(equal(decided(la::trace(nonfinite, source)), infinity, source));
+    CHECK(fails(la::lu(nonfinite, source), ErrorCode::Domain));
+    CHECK(fails(la::qr(nonfinite, source), ErrorCode::Domain));
+    CHECK(fails(la::cholesky(nonfinite, source), ErrorCode::Domain));
+    CHECK(fails(la::gram_schmidt(nonfinite, true, source), ErrorCode::Domain));
+    CHECK(fails(la::gram_schmidt(expression("1", source), true, source), ErrorCode::InvalidArgument));
+    CHECK(fails(la::cholesky(expression("1", source), source), ErrorCode::InvalidArgument));
+    const auto uncertain = expression("matrix(1,1,1/x)", source);
+    CHECK(!value(la::norm(uncertain, la::Norm::Frobenius, source)));
+    CHECK(!value(la::trace(uncertain, source)));
+    Budget budget;
+    budget.max_steps = 0;
+    Context exhausted(budget);
+    CHECK(fails(la::trace(a, exhausted), ErrorCode::ResourceLimit));
+    CHECK(fails(la::kronecker(a, a, exhausted), ErrorCode::ResourceLimit));
+    CHECK(fails(la::norm(a, la::Norm::One, exhausted), ErrorCode::ResourceLimit));
+    CHECK(fails(la::lu(a, exhausted), ErrorCode::ResourceLimit));
+    CHECK(fails(la::transpose(a, exhausted), ErrorCode::ResourceLimit));
+    CHECK(fails(la::qr(a, exhausted), ErrorCode::ResourceLimit));
+    CHECK(fails(la::cholesky(a, exhausted), ErrorCode::ResourceLimit));
+    CHECK(fails(la::gram_schmidt(a, true, exhausted), ErrorCode::ResourceLimit));
+    const auto x = expression("x", source);
+    const auto quadratic = expression("x^2", source);
+    CHECK(fails(la::quadratic_form_matrix(quadratic, {x}, exhausted), ErrorCode::ResourceLimit));
+    Context cancelled;
+    cancelled.cancel();
+    CHECK(fails(la::lu(a, cancelled), ErrorCode::Cancelled));
+    CHECK(fails(la::transpose(a, cancelled), ErrorCode::Cancelled));
+    CHECK(fails(la::qr(a, cancelled), ErrorCode::Cancelled));
+    CHECK(fails(la::cholesky(a, cancelled), ErrorCode::Cancelled));
+    CHECK(fails(la::gram_schmidt(a, false, cancelled), ErrorCode::Cancelled));
+    CHECK(fails(la::quadratic_form_matrix(quadratic, {x}, cancelled), ErrorCode::Cancelled));
+    bool wrong_thread = false;
+    std::thread worker([&] {
+        wrong_thread = fails(la::norm(a, la::Norm::Infinity, source), ErrorCode::WrongThread) &&
+            fails(la::transpose(a, source), ErrorCode::WrongThread) &&
+            fails(la::qr(a, source), ErrorCode::WrongThread) &&
+            fails(la::cholesky(a, source), ErrorCode::WrongThread) &&
+            fails(la::gram_schmidt(a, true, source), ErrorCode::WrongThread) &&
+            fails(la::quadratic_form_matrix(quadratic, {x}, source), ErrorCode::WrongThread);
+    });
+    worker.join();
+    CHECK(wrong_thread);
+    auto moved = a;
+    const auto retained = std::move(moved);
+    CHECK(fails(la::transpose(moved, source), ErrorCode::InvalidArgument));
+    CHECK(fails(la::qr(moved, source), ErrorCode::InvalidArgument));
+    CHECK(fails(la::cholesky(moved, source), ErrorCode::InvalidArgument));
+    CHECK(fails(la::gram_schmidt(moved, false, source), ErrorCode::InvalidArgument));
+    CHECK(fails(la::quadratic_form_matrix(moved, {x}, source), ErrorCode::InvalidArgument));
+    CHECK(same_structure(retained, a));
+    return true;
+}
+} // namespace
+
+int main() {
+    return trace_and_kronecker() && norms() && lu_factorization() && structural_transpose() &&
+        orthogonal_factorizations() && orthogonal_rounding() && gram_schmidt() && quadratic_forms() &&
+        execution_contracts() ? 0 : 1;
 }
