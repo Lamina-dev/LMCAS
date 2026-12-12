@@ -311,9 +311,12 @@ Outcome<std::shared_ptr<const Assumptions>> Assumptions::from_layers(
             for (const auto &fact : roots) validate(fact, context);
         }
         take(semantics::detail::close_facts(effective, base ? base->facts_.size() : 0, context));
-        if (base && added)
-            std::rotate(effective.begin() + first, effective.begin() + base->facts_.size(),
-                effective.begin() + base->facts_.size() + added);
+        if (base && added && first < base->facts_.size()) {
+            // Closure appends consequences. Restore the new declarations ahead of the inherited suffix.
+            const auto inherited_end = effective.begin() + base->facts_.size();
+            std::move_backward(effective.begin() + first, inherited_end, inherited_end + added);
+            std::copy_n(roots.begin() + first, added, effective.begin() + first);
+        }
         return std::shared_ptr<const Assumptions>(new Assumptions(std::move(layers), std::move(roots), std::move(effective)));
     });
 }
