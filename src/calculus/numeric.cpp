@@ -4,8 +4,11 @@
 #include <lmcas/functions.hpp>
 #include <limits>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "core/number_coordinates.hpp"
+#include "semantics/real_order.hpp"
 
+#include <lmmc/decimal_compare.h>
 #include <lmmc/numeric_quadrature.h>
 #include <lmmc/numeric_root.h>
 
@@ -25,7 +28,7 @@ void take(Outcome<void> result) {
 
 Expression real(Expression value, std::int64_t precision, Execution &execution) {
     take(detail::measure(value, execution));
-    if (!detail::number(value)) value = take(detail::evaluate_numeric(std::move(value), precision, execution));
+    if (!detail::number(value)) value = take(detail::round_result(std::move(value), precision, execution));
     const auto *scalar = take(detail::numeric_real(value, execution));
     if (!scalar || !detail::number(*scalar) || !detail::number(*scalar)->is_finite())
         throw Failure{ErrorCode::Domain, "numeric algorithm requires a finite real value"};
@@ -41,14 +44,43 @@ struct Inputs {
     std::array<NumberNumericAccess::Decimal, 9> owned;
     std::size_t count = 0;
 
+    const lmmc_decimal_t *store(const detail::Number &value, std::int64_t digits) {
+        auto &storage = owned[count++];
+        storage = take(NumberNumericAccess::materialize(value, digits, execution));
+        return storage.get();
+    }
     const lmmc_decimal_t *lower(const Expression &input) {
         auto value = real(input, precision, execution);
-        auto &storage = owned[count++];
-        storage = take(NumberNumericAccess::materialize(*detail::number(value), precision, execution));
-        return storage.get();
+        return store(*detail::number(value), precision);
     }
     const lmmc_decimal_t *lower(const std::optional<Expression> &input) {
         return input ? lower(*input) : nullptr;
+    }
+
+    std::int64_t coordinates(const std::optional<Expression> &first, const std::optional<Expression> &second,
+                             const lmmc_decimal_t *&left, const lmmc_decimal_t *&right) {
+        if (!first || !second)
+            throw Failure{ErrorCode::InvalidArgument, "numeric algorithm requires two coordinates"};
+        const auto x = real(*first, precision, execution), y = real(*second, precision, execution);
+        const auto &a = *detail::number(x), &b = *detail::number(y);
+        const auto order = take(a.compare(b, execution));
+        if (!order && (!detail::number(*first) || !detail::number(*second))) {
+            const auto original = take(detail::compare_real_values(*first, *second, execution));
+            if (!original || *original)
+                throw Failure{ErrorCode::NumericalRange, "insufficient precision to separate coordinates"};
+        }
+        const auto digits = order ? detail::coordinate_precision(a, b, precision, execution) : precision;
+        left = store(a, digits);
+        right = order ? store(b, digits) : left;
+        if (order) {
+            int converted = 0;
+            std::uint32_t status = 0;
+            if (!lmmc_decimal_order_q(&converted, left, right, &status))
+                throw Failure{ErrorCode::AllocationFailure, "coordinate comparison failed", 0, status};
+            if (converted != order)
+                throw Failure{ErrorCode::NumericalRange, "insufficient precision to separate coordinates"};
+        }
+        return digits;
     }
 };
 
@@ -98,6 +130,7 @@ lmmc_numeric_quadrature_method_t method(QuadratureMethod value) {
     case QuadratureMethod::Simpson: return LMMC_NUMERIC_QUADRATURE_SIMPSON;
     case QuadratureMethod::Legendre: return LMMC_NUMERIC_QUADRATURE_LEGENDRE;
     case QuadratureMethod::AdaptiveSimpson: return LMMC_NUMERIC_QUADRATURE_ADAPTIVE_SIMPSON;
+    case QuadratureMethod::GaussKronrod: return LMMC_NUMERIC_QUADRATURE_GAUSS_KRONROD;
     case QuadratureMethod::Romberg: return LMMC_NUMERIC_QUADRATURE_ROMBERG;
     case QuadratureMethod::TanhSinh: return LMMC_NUMERIC_QUADRATURE_TANH_SINH;
     case QuadratureMethod::Hermite: return LMMC_NUMERIC_QUADRATURE_HERMITE;
@@ -134,6 +167,7 @@ RootStop stop(lmmc_numeric_root_stop_t value) {
     case LMMC_NUMERIC_ROOT_SECANT_LIMIT: return RootStop::SecantLimit;
     case LMMC_NUMERIC_ROOT_ROUNDOFF_LIMIT: return RootStop::RoundoffLimit;
     case LMMC_NUMERIC_ROOT_STEP_SIZE_LIMIT: return RootStop::StepSizeLimit;
+    case LMMC_NUMERIC_ROOT_STAGNATION: return RootStop::Stagnation;
     case LMMC_NUMERIC_ROOT_EXECUTION_FAILURE: break;
     }
     throw Failure{ErrorCode::InternalInvariant, "invalid scalar root stop reason"};
@@ -158,7 +192,7 @@ Outcome<Callback> scalar_function(Expression expression, Expression variable, Co
                             return Failure{ErrorCode::InvalidArgument, "scalar callback requires a working precision"};
                         auto replacement = take(rule(variable, argument, invocation));
                         auto value = take(substitute(expression, replacement, invocation));
-                        return detail::evaluate_numeric(std::move(value), argument.precision(), current);
+                        return detail::round_result(std::move(value), argument.precision(), current);
                     } catch (const Failure &error) {
                         return error;
                     }
@@ -184,15 +218,30 @@ Outcome<QuadratureEstimate> quadrature(
             input.method = method(request.method);
             input.function = Callbacks::value;
             input.user = &callbacks;
-            if (request.method != QuadratureMethod::Hermite && request.method != QuadratureMethod::Laguerre) {
-                input.lower = inputs.lower(request.lower);
-                input.upper = inputs.lower(request.upper);
-            }
+            auto digits = precision;
+            if (request.method != QuadratureMethod::Hermite && request.method != QuadratureMethod::Laguerre)
+                digits = inputs.coordinates(request.lower, request.upper, input.lower, input.upper);
             const auto &controls = request.controls;
+            std::vector<NumberNumericAccess::Decimal> owned;
+            std::vector<const lmmc_decimal_t *> cuts;
+            if (!controls.breakpoints.empty()) {
+                if (request.method != QuadratureMethod::GaussKronrod)
+                    return Failure{ErrorCode::InvalidArgument, "breakpoints require Gauss-Kronrod quadrature"};
+                take(execution.terms(controls.breakpoints.size()));
+                owned.reserve(controls.breakpoints.size());
+                cuts.reserve(controls.breakpoints.size());
+                for (const auto &point : controls.breakpoints) {
+                    auto x = real(point, digits, execution);
+                    owned.push_back(take(NumberNumericAccess::materialize(*detail::number(x), digits, execution)));
+                    cuts.push_back(owned.back().get());
+                }
+                input.breakpoints = cuts.data();
+                input.breakpoint_count = cuts.size();
+            }
             input.panels = controls.panels;
             input.order = controls.order;
             if (request.method == QuadratureMethod::AdaptiveSimpson || request.method == QuadratureMethod::Romberg ||
-                request.method == QuadratureMethod::TanhSinh) {
+                request.method == QuadratureMethod::TanhSinh || request.method == QuadratureMethod::GaussKronrod) {
                 input.absolute_tolerance = inputs.lower(controls.absolute_tolerance);
                 input.relative_tolerance = inputs.lower(controls.relative_tolerance);
             }
@@ -289,14 +338,26 @@ Outcome<RootEstimate> root(const RootProblem &request, std::int64_t precision, C
             input.function = Callbacks::value;
             input.derivative = request.derivative ? Callbacks::slope : nullptr;
             input.user = &callbacks;
-            if (request.method != RootMethod::Bisection) input.initial = inputs.lower(request.initial);
-            if (request.method == RootMethod::Secant) input.second_initial = inputs.lower(request.second_initial);
-            else {
-                input.lower = inputs.lower(request.lower);
-                input.upper = inputs.lower(request.upper);
+            auto digits = precision;
+            if (request.method == RootMethod::Secant) {
+                digits = inputs.coordinates(request.initial, request.second_initial, input.initial, input.second_initial);
+            } else {
+                if (request.method == RootMethod::Bisection || request.lower || request.upper)
+                    digits = inputs.coordinates(request.lower, request.upper, input.lower, input.upper);
+                if (request.method == RootMethod::Newton && request.initial) {
+                    const auto initial = real(*request.initial, digits, execution);
+                    const auto &number = *detail::number(initial);
+                    if (input.lower && detail::number(*request.lower) && detail::number(*request.upper) &&
+                        (take(number.compare(*detail::number(*request.lower), execution)) < 0 ||
+                         take(number.compare(*detail::number(*request.upper), execution)) > 0))
+                        return Failure{ErrorCode::InvalidArgument, "Newton initial value outside bracket"};
+                    input.initial = inputs.store(number, digits);
+                }
             }
+            if (digits > precision + detail::coordinate_guard) call.context.decimal.precision = digits;
             const auto &controls = request.controls;
             input.residual_tolerance = inputs.lower(controls.residual_tolerance);
+            input.relative_residual = controls.relative_residual;
             input.absolute_step_tolerance = inputs.lower(controls.absolute_step_tolerance);
             input.relative_step_tolerance = inputs.lower(controls.relative_step_tolerance);
             input.minimum_derivative = inputs.lower(controls.minimum_derivative);

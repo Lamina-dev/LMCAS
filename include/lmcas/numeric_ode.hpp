@@ -8,7 +8,7 @@
 namespace lmcas::ode {
 
 enum class Method { Euler, RK4, CashKarp, ImplicitEuler, Trapezoidal, SDIRK4, GRK4T };
-enum class Stop { Complete, StepLimit, StepSizeLimit, RoundoffLimit, NewtonLimit };
+enum class Stop { Complete, StepLimit, StepSizeLimit, RoundoffLimit, NewtonLimit, SingularJacobian, Stagnation, Event };
 
 /* Steps are positive magnitudes; minimum_step may be zero. Tolerances are
  * nonnegative, with at least one positive for adaptive methods. An absent
@@ -42,6 +42,17 @@ struct IVP {
     Callback rhs;
     Callback jacobian;
     Callback time_derivative;
+    // Interpolate inside accepted steps instead of clipping at each sample.
+    bool dense_output = false;
+    // One continuous scalar; -1/0/+1 selects falling/either/rising in traversal order.
+    // Direction zero also searches for isolated touches. At shared endpoints
+    // directed hits need the next accepted step; outer endpoints are one-sided.
+    // A full step uses 16 probes plus precision-dependent root/extremum
+    // refinement on the dense solution. Reduce maximum_step for rapid events;
+    // unresolved clusters and numerical near-touches cannot be certified.
+    Callback event = {};
+    int event_direction = 0;
+    bool terminal = false;
 };
 
 struct Sample {
@@ -59,13 +70,18 @@ struct Solution {
     std::size_t jacobian_evaluations;
     std::size_t time_derivative_evaluations;
     std::uint32_t numeric_status;
+    /** Weighted RMS of the last attempted adaptive step, if finite. */
+    std::optional<Expression> local_error_norm;
+    std::vector<Sample> events;
+    std::size_t event_evaluations;
 };
 
 /* Precision is positive and explicit, independent of Context's default.
  * Times follow one monotone direction from initial_time; repeats and an empty
- * grid are allowed. Stored Decimal inputs retain their actual payload; rational
- * lowering and subsequent arithmetic use precision. Output/frame values carry
- * that precision, without rounding copied payloads a second time.
+ * grid are allowed. Time coordinates and step magnitudes use guard digits
+ * for the original sample spacing. State arithmetic uses precision. Stored
+ * Decimal inputs retain their payload; output/frame values carry precision
+ * without rounding copied payloads a second time.
  * Scientific stopping returns samples and the last accepted state as a value;
  * execution errors return Failure. Local error control is not a certified
  * global error bound. Cancellation and work limits share the caller's Context. */

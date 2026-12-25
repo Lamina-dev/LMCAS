@@ -5,7 +5,7 @@
 namespace lmcas::numeric {
 
 enum class QuadratureMethod {
-    Trapezoid, Simpson, Legendre, AdaptiveSimpson, Romberg, TanhSinh, Hermite, Laguerre
+    Trapezoid, Simpson, Legendre, AdaptiveSimpson, Romberg, TanhSinh, Hermite, Laguerre, GaussKronrod
 };
 enum class QuadratureStop { Complete, EvaluationLimit, DepthLimit, LevelLimit, RoundoffLimit };
 
@@ -19,6 +19,8 @@ struct QuadratureControls {
     std::size_t maximum_depth = Budget::unlimited;
     std::size_t maximum_levels = Budget::unlimited;
     std::size_t maximum_evaluations = Budget::unlimited;
+    /** Open Gauss-Kronrod panels split at these finite points in the closed interval. */
+    std::vector<Expression> breakpoints{};
 };
 
 struct QuadratureProblem {
@@ -42,8 +44,12 @@ struct QuadratureEstimate {
  * Laguerre ignore bounds and use exp(-x*x) on R and exp(-x) on [0,infinity).
  * Trapezoid requires panels>=1; Simpson requires even panels>=2; Gaussian
  * orders are 1..20. Adaptive methods require nonnegative tolerances with at
- * least one positive. Error fields contain numerical estimators.
- * Simpson depth starts at zero; Romberg/tanh-sinh require positive levels.
+ * least one positive. Error fields are numerical estimators, not certified
+ * bounds. An empty interval has exact zero adaptive error without sampling.
+ * Adaptive Simpson checks local agreement with an embedded Gauss-Kronrod
+ * pair. GaussKronrod uses the embedded pair directly on open panels;
+ * duplicate cuts and endpoints do not add panels. Depth starts at zero
+ * on each initial panel; Romberg/tanh-sinh require positive levels.
  * Evaluation limits count callback invocations. Numerical stops retain the
  * last completed estimate; execution errors return Failure. Fixed rules have
  * no error estimate. numeric_status is the caller Context's cumulative snapshot. */

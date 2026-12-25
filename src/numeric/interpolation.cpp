@@ -1,6 +1,8 @@
 #include <lmcas/interpolation.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "core/number_coordinates.hpp"
+#include <algorithm>
 #include <lmmc/numeric_interpolation.h>
 
 namespace lmcas::interpolation {
@@ -28,13 +30,18 @@ NumericalPolicy working_policy(std::int64_t precision, std::size_t count, Execut
     return policy;
 }
 
-NumberNumericAccess::Decimal lower(Expression value, std::int64_t precision, Execution &execution) {
+Expression real(Expression value, std::int64_t precision, Execution &execution) {
     take(detail::measure(value, execution));
-    if (!detail::number(value)) value = take(detail::evaluate_numeric(std::move(value), precision, execution));
+    if (!detail::number(value)) value = take(detail::round_result(std::move(value), precision, execution));
     const auto *scalar = take(detail::numeric_real(value, execution));
     if (!scalar || !detail::number(*scalar) || !detail::number(*scalar)->is_finite())
         throw Failure{ErrorCode::InvalidArgument, "interpolation input must be a finite real numeric value"};
-    return take(NumberNumericAccess::materialize(*detail::number(*scalar), precision, execution));
+    return *scalar;
+}
+
+NumberNumericAccess::Decimal lower(Expression value, std::int64_t precision, Execution &execution) {
+    auto scalar = real(std::move(value), precision, execution);
+    return take(NumberNumericAccess::materialize(*detail::number(scalar), precision, execution));
 }
 
 std::size_t vector_size(const Expression &value, Execution &execution) {
@@ -48,10 +55,13 @@ struct Input {
     std::vector<NumberNumericAccess::Decimal> owned;
     std::vector<const lmmc_decimal_t *> pointers;
 
-    Input(const Expression &value, std::int64_t precision, Execution &execution) {
-        const auto count = value.child_count();
+    Input(std::size_t count, Execution &execution) {
         take(execution.nodes(count));
         owned.reserve(count); pointers.reserve(count);
+    }
+    Input(const Expression &value, std::int64_t precision, Execution &execution)
+        : Input(value.child_count(), execution) {
+        const auto count = value.child_count();
         for (std::size_t i = 0; i < count; ++i) {
             owned.push_back(lower(take(value.child(i)), precision, execution));
             pointers.push_back(owned.back().get());
@@ -59,6 +69,59 @@ struct Input {
     }
     const lmmc_decimal_t *const *data() const noexcept { return pointers.data(); }
 };
+
+std::pair<Input, Input> coordinates(const Expression &axis, const Expression &queries,
+    std::int64_t precision, Execution &execution, bool lagrange = false) {
+    if (!axis.child_count())
+        throw Failure{ErrorCode::InvalidArgument, "empty interpolation axis"};
+    Input x(axis.child_count(), execution), q(queries.child_count(), execution);
+    const auto entries = [&](const Expression &input) {
+        std::vector<Expression> values;
+        values.reserve(input.child_count());
+        for (std::size_t i = 0; i < input.child_count(); ++i)
+            values.push_back(real(take(input.child(i)), precision, execution));
+        return values;
+    };
+    const auto nodes = entries(axis);
+    const auto points = entries(queries);
+    const auto less = [&](const Expression &a, const Expression &b) {
+        return take(detail::number(a)->compare(*detail::number(b), execution)) < 0;
+    };
+    std::vector<Expression> sorted;
+    if (lagrange) {
+        sorted = nodes;
+        std::sort(sorted.begin(), sorted.end(), less);
+    }
+    const auto &ordered = lagrange ? sorted : nodes;
+    auto work = precision;
+    const auto spacing = [&](const Expression &a, const Expression &b) {
+        const auto &left = *detail::number(a), &right = *detail::number(b);
+        if ((left.is_integer() || left.is_approximate()) && (right.is_integer() || right.is_approximate())) return;
+        work = std::max(work, detail::coordinate_precision(left, right, precision, execution));
+    };
+    for (std::size_t i = 1; i < ordered.size(); ++i) {
+        if (!less(ordered[i - 1], ordered[i]))
+            throw Failure{ErrorCode::InvalidArgument, "invalid interpolation node order"};
+        spacing(ordered[i - 1], ordered[i]);
+    }
+    for (const auto &point : points) {
+        if (!lagrange && (less(point, ordered.front()) || less(ordered.back(), point)))
+            throw Failure{ErrorCode::Domain, "interpolation query outside sampled interval"};
+        const auto it = std::lower_bound(ordered.begin(), ordered.end(), point, less);
+        if (it != ordered.begin()) spacing(it[-1], point);
+        if (it != ordered.end()) spacing(point, *it);
+    }
+    // Use a common precision so an exact node hit stays a hit after division.
+    const auto materialize = [&](Input &input, const std::vector<Expression> &values) {
+        for (const auto &value : values) {
+            input.owned.push_back(take(NumberNumericAccess::materialize(*detail::number(value), work, execution)));
+            input.pointers.push_back(input.owned.back().get());
+        }
+    };
+    materialize(x, nodes);
+    materialize(q, points);
+    return {std::move(x), std::move(q)};
+}
 
 Expression imported(lmmc_numeric_array_result_t result, std::size_t count,
     std::int64_t precision, detail::NumericCall &call, Execution &execution) {
@@ -112,7 +175,8 @@ Outcome<Expression> evaluate(const Problem &request, std::int64_t precision, Con
             const auto policy = working_policy(precision, count, execution);
             Execution lowering(context, policy);
             const auto work = policy.precision;
-            Input x(request.x, work, lowering), y(request.y, work, lowering), q(request.queries, work, lowering);
+            auto [x, q] = coordinates(request.x, request.queries, work, lowering, request.method == Method::Lagrange);
+            Input y(request.y, work, lowering);
             lmmc_numeric_interpolation_request_t input{};
             input.method = selected;
             input.x = x.data(); input.y = y.data(); input.count = count;
@@ -159,8 +223,9 @@ Outcome<Expression> evaluate_grid(const GridProblem &request, std::int64_t preci
             const auto policy = working_policy(precision, std::max(nx, ny), execution);
             Execution lowering(context, policy);
             const auto work = policy.precision;
-            Input x(request.x, work, lowering), y(request.y, work, lowering), z(request.values, work, lowering),
-                qx(request.query_x, work, lowering), qy(request.query_y, work, lowering);
+            auto [x, qx] = coordinates(request.x, request.query_x, work, lowering);
+            auto [y, qy] = coordinates(request.y, request.query_y, work, lowering);
+            Input z(request.values, work, lowering);
             lmmc_numeric_grid_interpolation_request_t input{};
             input.method = selected;
             input.x = x.data(); input.nx = nx; input.y = y.data(); input.ny = ny;

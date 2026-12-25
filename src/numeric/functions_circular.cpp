@@ -1,6 +1,6 @@
-#include "expression_internal.hpp"
-#include "semantics_internal.hpp"
-#include "real_order.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/internal.hpp"
+#include "semantics/real_order.hpp"
 
 namespace lmcas::detail {
 namespace {
@@ -9,6 +9,26 @@ template<class T> T take(Outcome<T> value) {
     return std::move(value).value();
 }
 void take(Outcome<void> value) { if (!value) throw value.error(); }
+
+// Reflect a rational multiple of pi/2 into the first quadrant.
+struct ReferenceAngle {
+    Number numerator, denominator, half_turn;
+    bool negative_sine, negative_cosine;
+};
+
+ReferenceAngle reference_angle(const Number &multiple, Execution &execution) {
+    auto parts = take(multiple.rational_parts(execution));
+    auto half = take(Number::add(parts[1], parts[1], execution));
+    const auto period = take(Number::add(half, half, execution));
+    auto division = take(Number::integer_divmod(parts[0], period, execution));
+    auto r = std::move(division[1]);
+    if (r.is_negative()) r = take(Number::add(r, period, execution));
+    const bool negative_sine = take(r.compare(half, execution)) > 0;
+    if (negative_sine) r = take(Number::subtract(period, r, execution));
+    const bool negative_cosine = take(r.compare(parts[1], execution)) > 0;
+    if (negative_cosine) r = take(Number::subtract(half, r, execution));
+    return {std::move(r), std::move(parts[1]), std::move(half), negative_sine, negative_cosine};
+}
 
 std::optional<Number> inverse_half_pi_multiple(Function function, const Expression &argument,
     Execution &execution) {
@@ -19,6 +39,20 @@ std::optional<Number> inverse_half_pi_multiple(Function function, const Expressi
         if (node->has_quantity || node->has_approximation || !(argument.shape() == Shape{}) ||
             (function != Function::Asin && function != Function::Acos && function != Function::Atan))
             return {};
+        if ((function == Function::Asin && argument.function() == Function::Sin) ||
+            (function == Function::Acos && argument.function() == Function::Cos) ||
+            (function == Function::Atan && argument.function() == Function::Tan)) {
+            auto multiple = half_pi_multiple(take(argument.child(0)), execution);
+            if (!multiple) return {};
+            auto [r, denominator, half, negative_sine, negative_cosine] = reference_angle(*multiple, execution);
+            if (function == Function::Atan && take(r.compare(denominator, execution)) == 0) return {};
+            if (function == Function::Acos) {
+                if (negative_cosine) r = take(Number::subtract(half, r, execution));
+            } else if (negative_sine != (function == Function::Atan && negative_cosine)) {
+                r = take(r.negate(execution));
+            }
+            return take(Number::divide(r, denominator, execution));
+        }
         const auto square = take(binary(Kind::Multiply, argument, argument, execution));
         const auto normalized = take(normalize_real_value(square, execution));
         if (!normalized) return {};
@@ -222,7 +256,8 @@ Outcome<CircularImage> circular_image(Function function, const Expression &argum
                 (function == Function::Acos && (!numeric || numeric->is_zero() || !numeric->is_integer()))) {
                 const auto multiple = inverse_half_pi_multiple(function, argument, execution);
                 if (!multiple) return CircularImage{};
-                if (multiple->is_zero()) return CircularImage{argument, 0, false};
+                if (multiple->is_zero())
+                    return CircularImage{numeric ? argument : take(make_number(Number::integer(0, execution), execution)), 0, false};
                 const auto pi = take(make_call(Function::Acos,
                     {take(make_number(Number::integer(-1, execution), execution))}, execution));
                 auto coefficient = take(Number::divide(*multiple, take(Number::integer(2, execution)), execution));
@@ -238,25 +273,9 @@ Outcome<CircularImage> circular_image(Function function, const Expression &argum
             if (const auto *n = number(argument); n && !n->is_approximate() && n->is_zero() &&
                 (function == Function::Sin || function == Function::Tan))
                 return CircularImage{argument, 0, false};
-            auto parts = take(multiple->rational_parts(execution));
-            auto two = take(Number::integer(2, execution));
-            auto four = take(Number::integer(4, execution));
-            auto period = take(Number::multiply(parts[1], four, execution));
-            auto division = take(Number::integer_divmod(parts[0], period, execution));
-            auto r = std::move(division[1]);
-            if (r.is_negative()) r = take(Number::add(r, period, execution));
-            auto half = take(Number::multiply(parts[1], two, execution));
-            bool negative_sine = false, negative_cosine = false;
-            if (take(r.compare(half, execution)) > 0) {
-                negative_sine = true;
-                r = take(Number::subtract(period, r, execution));
-            }
-            if (take(r.compare(parts[1], execution)) > 0) {
-                negative_cosine = true;
-                r = take(Number::subtract(half, r, execution));
-            }
+            const auto [r, denominator, half, negative_sine, negative_cosine] = reference_angle(*multiple, execution);
             const bool sine_zero = r.is_zero();
-            const bool cosine_zero = take(r.compare(parts[1], execution)) == 0;
+            const bool cosine_zero = take(r.compare(denominator, execution)) == 0;
             const int sine_sign = sine_zero ? 0 : negative_sine ? -1 : 1;
             const int cosine_sign = cosine_zero ? 0 : negative_cosine ? -1 : 1;
             CircularImage result;
@@ -267,11 +286,10 @@ Outcome<CircularImage> circular_image(Function function, const Expression &argum
             }
             result.sign = function == Function::Sin || function == Function::Csc ? sine_sign :
                 function == Function::Cos || function == Function::Sec ? cosine_sign : sine_sign * cosine_sign;
-            auto twice = take(Number::multiply(r, two, execution));
-            const bool quarter = take(twice.compare(parts[1], execution)) == 0;
-            auto three = take(Number::integer(3, execution));
-            auto thrice = take(Number::multiply(r, three, execution));
-            const bool sixth = take(thrice.compare(parts[1], execution)) == 0;
+            auto twice = take(Number::add(r, r, execution));
+            const bool quarter = take(twice.compare(denominator, execution)) == 0;
+            auto thrice = take(Number::add(twice, r, execution));
+            const bool sixth = take(thrice.compare(denominator, execution)) == 0;
             const bool third = take(thrice.compare(half, execution)) == 0;
             if (!sine_zero && !cosine_zero && !quarter && !sixth && !third) return result;
             const auto integer = [&](std::int64_t n) { return take(make_number(Number::integer(n, execution), execution)); };

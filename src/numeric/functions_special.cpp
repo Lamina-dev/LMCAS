@@ -1,4 +1,4 @@
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 #include <lmcas/numbers.hpp>
 #include <lmcas/scalar_tasks.hpp>
 #include <limits>
@@ -177,6 +177,10 @@ Outcome<std::optional<Expression>> special_function_image(
     Function function, const Expression &argument, Execution &execution) {
     return guarded([&]() -> Outcome<std::optional<Expression>> {
         try {
+            if (function == Function::Factorial) {
+                if (!take(numeric_parts(argument, execution)).real) return std::optional<Expression>{};
+                return std::optional<Expression>(take(numbers::factorial(argument, execution.context())));
+            }
             if (function == Function::Sign || function == Function::Floor ||
                 function == Function::Ceil || function == Function::Round) {
                 if (const auto *n = number(argument))
@@ -248,17 +252,11 @@ Outcome<std::optional<Expression>> special_function_image(
             }
             if (function == Function::LambertW || function == Function::LambertWMinusOne) {
                 auto term = exponential_monomial(argument, execution);
-                if (term) {
-                    const auto minus_one = take(Number::integer(-1, execution));
-                    if (take(term->exponent.compare(minus_one, execution)) == 0 &&
-                        take(term->coefficient.compare(minus_one, execution)) == 0)
-                        return std::optional<Expression>(integer(-1));
-                    if (function == Function::LambertW) {
-                        const auto one = take(Number::integer(1, execution));
-                        if (take(term->exponent.compare(one, execution)) == 0 &&
-                            take(term->coefficient.compare(one, execution)) == 0)
-                            return std::optional<Expression>(integer(1));
-                    }
+                if (term && take(term->coefficient.compare(term->exponent, execution)) == 0) {
+                    // Each real inverse of t exp(t) is confined to its own side of -1.
+                    const auto order = take(term->exponent.compare(take(Number::integer(-1, execution)), execution));
+                    if (function == Function::LambertW ? order >= 0 : order <= 0)
+                        return std::optional<Expression>(take(make_number(std::move(term->exponent), execution)));
                 }
             }
             return std::optional<Expression>{};
@@ -269,8 +267,119 @@ Outcome<std::optional<Expression>> special_function_image(
 }
 Outcome<std::optional<Expression>> special_function_image(
     Function function, const Children &arguments, Execution &execution) {
+    if (function == Function::RootOf) return specialize_root(arguments, execution);
     return guarded([&]() -> Outcome<std::optional<Expression>> {
         try {
+            if (function == Function::JacobiP) {
+                const auto *degree = number(arguments[0]);
+                if (!degree) return std::optional<Expression>{};
+                if (!degree->is_integer() || !degree->is_finite() || (degree->is_negative() && !degree->is_zero()))
+                    return Failure{ErrorCode::Domain, "Jacobi degree must be a nonnegative integer"};
+                auto &context = execution.context();
+                const auto input = [&](const Expression &value) {
+                    if (const auto *x = number(value); x && x->is_approximate())
+                        return take(make_number(x->exact_value(execution), execution));
+                    return value;
+                };
+                for (std::size_t i = 1; i < arguments.size(); ++i) {
+                    if (!degree->is_zero() && ExpressionAccess::get(arguments[i])->has_symbol)
+                        return std::optional<Expression>{};
+                    auto finite = take(semantics::query(arguments[i], semantics::Property::Finite, context));
+                    if (finite.verdict() == semantics::Verdict::Disproven)
+                        return Failure{ErrorCode::Domain, "Jacobi parameters and argument must be finite"};
+                    if (finite.verdict() != semantics::Verdict::Proven || !finite.conditions().empty())
+                        return std::optional<Expression>{};
+                }
+                const auto n = take(gamma_shift_count(*degree, execution));
+                const auto one = take(integer(1, context));
+                if (!n) return std::optional<Expression>(one);
+                const auto top = take(add(input(arguments[0]), input(arguments[1]), context));
+                const auto sum = take(add(top, input(arguments[2]), context));
+                const auto t = take(divide(take(subtract(input(arguments[3]), one, context)),
+                                           take(integer(2, context)), context));
+                // Descending Horner in (x-1)/2. Only positive integers divide
+                // the coefficients, even at singular hypergeometric parameters.
+                auto choose = one, result = one;
+                for (std::size_t j = 1; j <= n; ++j) {
+                    take(execution.step());
+                    auto k = take(numbers::from_unsigned(n - j + 1, context));
+                    auto factor = take(add(sum, k, context));
+                    auto next = take(subtract(top, take(numbers::from_unsigned(j - 1, context)), context));
+                    choose = take(divide(take(multiply(choose, next, context)),
+                                         take(numbers::from_unsigned(j, context)), context));
+                    auto ratio = take(divide(factor, k, context));
+                    result = take(add(choose, take(multiply(take(multiply(ratio, t, context)), result, context)), context));
+                }
+                return std::optional<Expression>(std::move(result));
+            }
+            if (function == Function::EllipticF || function == Function::EllipticEIncomplete ||
+                function == Function::EllipticPi) {
+                const auto &phi = arguments[arguments.size() - 2];
+                const auto &m = arguments[arguments.size() - 1];
+                const auto zero = [](const Expression &x) { return number(x) && number(x)->is_zero(); };
+                auto &context = execution.context();
+                if (function == Function::EllipticPi && zero(arguments[0]))
+                    return std::optional<Expression>(take(apply(Function::EllipticF, {phi, m}, context)));
+                if (zero(phi) || (function != Function::EllipticPi && zero(m))) {
+                    for (const auto &x : arguments) {
+                        auto real = take(semantics::query(x, semantics::Property::Real, context));
+                        if (real.verdict() != semantics::Verdict::Proven || !real.conditions().empty())
+                            return std::optional<Expression>{};
+                    }
+                    return std::optional<Expression>(phi);
+                }
+                return std::optional<Expression>{};
+            }
+            if (function == Function::Rising || function == Function::Falling) {
+                const auto *order = number(arguments[1]);
+                if (!order) return std::optional<Expression>{};
+                if (!order->is_finite() || !order->is_integer() || (order->is_negative() && !order->is_zero()))
+                    return Failure{ErrorCode::Domain, "factorial order must be a nonnegative integer"};
+                const auto &base = arguments[0];
+                auto &context = execution.context();
+                const auto finite = take(semantics::query(base, semantics::Property::Finite, context));
+                if (finite.verdict() == semantics::Verdict::Disproven)
+                    return Failure{ErrorCode::Domain, "factorial base must be finite"};
+                if (finite.verdict() != semantics::Verdict::Proven || !finite.conditions().empty())
+                    return std::optional<Expression>{};
+                if (order->is_zero()) return std::optional<Expression>(take(integer(1, context)));
+                const auto product = [&](auto &self, std::size_t first, std::size_t count) -> Expression {
+                    Recursion recursion(execution);
+                    if (!recursion) throw recursion.error();
+                    take(execution.step());
+                    if (count == 1) {
+                        if (!first) return base;
+                        const auto offset = take(numbers::from_unsigned(first, context));
+                        return take(binary(function == Function::Rising ? Kind::Add : Kind::Subtract,
+                            base, offset, execution));
+                    }
+                    const auto half = count / 2;
+                    return take(binary(Kind::Multiply, self(self, first, half),
+                        self(self, first + half, count - half), execution));
+                };
+                return std::optional<Expression>(product(product, 0, take(gamma_shift_count(*order, execution))));
+            }
+            if (function == Function::Binomial) {
+                if (!take(numeric_parts(arguments[0], execution)).real ||
+                    !take(numeric_parts(arguments[1], execution)).real) return std::optional<Expression>{};
+                return std::optional<Expression>(take(numbers::combinations(
+                    arguments[0], arguments[1], execution.context())));
+            }
+            if (function == Function::BesselJ) {
+                const auto order = take(numeric_parts(arguments[0], execution));
+                if (!order.real) return std::optional<Expression>{};
+                if (!order.real->is_finite() || !order.real->is_integer() ||
+                    (order.imaginary && !order.imaginary->is_zero()))
+                    return Failure{ErrorCode::Domain, "Bessel J requires an integer order"};
+                const auto x = take(numeric_parts(arguments[1], execution));
+                if (!x.real || !x.real->is_zero() || (x.imaginary && !x.imaginary->is_zero()))
+                    return std::optional<Expression>{};
+                if (order.real->is_zero()) return std::optional<Expression>(take(integer(1, execution.context())));
+                const bool negative = x.real->is_negative() != order.real->is_negative() &&
+                    !take(order.real->trailing_zeros(execution));
+                return std::optional<Expression>(take(make_number(
+                    Number::exact(negative ? "-0" : "0", execution), execution)));
+            }
             if (function == Function::Max || function == Function::Min) {
                 if (!number(arguments[0])) return std::optional<Expression>{};
                 std::size_t selected = 0;

@@ -35,8 +35,9 @@ struct GridProblem {
 
 /* Inputs and outputs are immutable explicit vectors; grid values are an
  * x.size-by-y.size row-major matrix. Precision is mandatory and positive.
- * Finite real entries retain their stored Decimal payload; exact ratios and
- * closed numeric expressions materialize at p+16+digits(maximum axis count).
+ * Finite real entries retain their stored Decimal payload. Check ordering
+ * and bounds before lowering ratios. Coordinates use extra digits for close
+ * spacings beyond the p+16+digits(maximum axis count) working precision.
  * Numeric builds coefficients once per batch and rounds outputs at p.
  * Minimum nodes: Linear/PCHIP 2, Lagrange 1, CubicSpline 3, Akima 5;
  * Bilinear/Bicubic require 2/4 nodes per axis. Axes are strictly increasing

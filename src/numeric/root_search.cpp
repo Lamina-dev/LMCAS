@@ -2,13 +2,13 @@
 #include <lmcas/rules.hpp>
 #include <lmcas/complex_analysis.hpp>
 
-#include "differentiation_internal.hpp"
-#include "expression_internal.hpp"
-#include "integral_internal.hpp"
-#include "real_order.hpp"
-#include "profile.hpp"
+#include "calculus/differentiation_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "calculus/integration/integral_internal.hpp"
+#include "semantics/real_order.hpp"
+#include "core/profile.hpp"
 #include "rounding_internal.hpp"
-#include "scope.hpp"
+#include "semantics/scope.hpp"
 
 #include <algorithm>
 

@@ -1,6 +1,6 @@
 #include <lmcas/fft.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 
 #include <lmmc/numeric_fft.h>
 
@@ -61,7 +61,7 @@ Expression execute(Expression input, Direction direction, Algorithm algorithm,
         auto entry = take(input.child(i));
         auto parts = take(detail::numeric_parts(entry, lowering));
         if (!parts.real) {
-            entry = take(detail::evaluate_numeric(std::move(entry), work_precision, lowering));
+            entry = take(detail::round_result(std::move(entry), work_precision, lowering));
             parts = take(detail::numeric_parts(entry, lowering));
         }
         if (!parts.real || !parts.real->is_finite() || (parts.imaginary && !parts.imaginary->is_finite()))

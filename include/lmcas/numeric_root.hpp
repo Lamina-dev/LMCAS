@@ -8,7 +8,7 @@ namespace lmcas::numeric {
 enum class RootMethod { Bisection, Newton, Secant };
 enum class RootStop {
     ResidualTolerance, BracketTolerance, StepTolerance, IterationLimit,
-    DerivativeLimit, SecantLimit, RoundoffLimit, StepSizeLimit
+    DerivativeLimit, SecantLimit, RoundoffLimit, StepSizeLimit, Stagnation
 };
 enum class RootStepTolerance { Maximum, SumWithUnitScale };
 
@@ -22,6 +22,8 @@ struct RootControls {
     std::size_t maximum_iterations = Budget::unlimited;
     std::optional<Expression> minimum_step = std::nullopt;
     RootStepTolerance step_tolerance = RootStepTolerance::Maximum;
+    /** Scale residual_tolerance by |f(initial)| for Newton and secant. */
+    bool relative_residual = false;
 };
 
 struct RootProblem {
@@ -47,6 +49,10 @@ struct RootEstimate {
     std::size_t function_evaluations;
     std::size_t derivative_evaluations;
     std::uint32_t numeric_status;
+
+    bool converged() const noexcept {
+        return stop == RootStop::ResidualTolerance || stop == RootStop::BracketTolerance;
+    }
 };
 
 /* Precision is positive and explicit. Bisection requires an ordered bracket;
@@ -58,7 +64,7 @@ struct RootEstimate {
  * minimum_step stops Newton/secant after tolerance tests, without convergence.
  * Maximum uses max(absolute,relative*abs(x)); SumWithUnitScale uses
  * absolute+relative*max(1,abs(x)). A continuous bracketed function supplies the
- * existence premise. Step stopping describes iterate movement; the returned
+ * existence premise. Step tolerance alone is not convergence; the returned
  * residual supplies independent evidence. Scientific limits retain the last
  * completed point; execution errors return Failure.
  * numeric_status is the caller Context's cumulative snapshot. */

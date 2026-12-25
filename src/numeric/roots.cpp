@@ -1,9 +1,9 @@
 #include <lmcas/numeric_root.hpp>
 #include <lmcas/rules.hpp>
 
-#include "expression_internal.hpp"
-#include "differentiation_internal.hpp"
-#include "scope.hpp"
+#include "core/expression_internal.hpp"
+#include "calculus/differentiation_internal.hpp"
+#include "semantics/scope.hpp"
 
 namespace lmcas::numeric {
 namespace {
