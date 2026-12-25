@@ -1,13 +1,15 @@
 #include "integral_internal.hpp"
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
-#include "real_order.hpp"
+#include "calculus/limits/internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
+#include "semantics/real_order.hpp"
 
 #include <lmcas/inequalities.hpp>
 #include <lmcas/numbers.hpp>
 #include <lmcas/polynomial.hpp>
 #include <lmcas/rules.hpp>
+#include <lmcas/relations.hpp>
 #include <lmcas/sets.hpp>
 
 namespace lmcas::calculus::integral_detail {
@@ -263,6 +265,7 @@ private:
                 certified = true;
                 break;
             case Function::Gamma: case Function::LogGamma: case Function::Digamma:
+            case Function::E1:
             case Function::Ci:
                 certified = holds(argument, Property::Positive);
                 break;
@@ -273,8 +276,18 @@ private:
                 certified = holds(argument, Property::Positive) &&
                     holds(take(subtract(argument, take(integer(1, context())), context())), Property::Nonzero);
                 break;
-            case Function::LambertW:
-                certified = holds(argument, Property::Nonnegative);
+            case Function::Zeta:
+                certified = holds(take(subtract(argument, take(integer(1, context())), context())), Property::Nonzero);
+                break;
+            case Function::EllipticE: case Function::EllipticK:
+                certified = holds(take(subtract(take(integer(1, context())), argument, context())),
+                    *function == Function::EllipticE ? Property::Nonnegative : Property::Positive);
+                break;
+            case Function::LambertW: case Function::LambertWMinusOne:
+                certified = (*function == Function::LambertW || holds(argument, Property::Negative)) &&
+                    (holds(argument, Property::Nonnegative) || holds(take(add(argument,
+                        take(apply(Function::Exp, take(integer(-1, context())), context())), context())),
+                        Property::Nonnegative));
                 break;
             default: break;
             }
@@ -290,6 +303,46 @@ private:
     std::optional<Expression> interval_;
     std::vector<Condition> conditions_;
 };
+
+std::optional<Expression> predicate(const Condition &condition, Context &context) {
+    if (condition.property == Property::Truth) return condition.subject;
+    RelationOp op;
+    switch (condition.property) {
+    case Property::Nonzero: op = RelationOp::NotEqual; break;
+    case Property::Zero: op = RelationOp::Equal; break;
+    case Property::Positive: op = RelationOp::Greater; break;
+    case Property::Negative: op = RelationOp::Less; break;
+    case Property::Nonnegative: op = RelationOp::GreaterEqual; break;
+    case Property::Nonpositive: op = RelationOp::LessEqual; break;
+    default: return std::nullopt;
+    }
+    return take(relations::relation(op, condition.subject, take(integer(0, context)), context));
+}
+
+Verdict near(Condition condition, LimitPoint point, detail::Execution &execution) {
+    auto &context = execution.context();
+    const auto local = take(detail::fresh_variable(point.variable.symbol_name(),
+        {&condition.subject, &point.at}, execution));
+    condition = take(semantics::substitute(std::move(condition), take(rule(point.variable, local, context)), context));
+    point.variable = local;
+    detail::AssumptionScope coordinate(context, local, point.domain);
+    const auto proof = take(semantics::query(condition, context));
+    if (proof.conditions().empty() && proof.verdict() != Verdict::Undetermined) return proof.verdict();
+    const auto test = predicate(condition, context);
+    if (!test) return Verdict::Undetermined;
+    const auto side = [&](LimitDirection direction) {
+        point.direction = direction;
+        const auto verdict = take(detail::predicate_near(*test, point, context));
+        if (condition.truth || verdict == Verdict::Undetermined) return verdict;
+        return verdict == Verdict::Proven ? Verdict::Disproven : Verdict::Proven;
+    };
+    if (point.direction != LimitDirection::Both || point.domain != BindingDomain::Real)
+        return side(point.direction);
+    const auto left = side(LimitDirection::FromBelow);
+    const auto right = side(LimitDirection::FromAbove);
+    if (left == Verdict::Disproven || right == Verdict::Disproven) return Verdict::Disproven;
+    return left == right ? left : Verdict::Undetermined;
+}
 } // namespace
 
 Outcome<semantics::Proof> condition_on_interval(const Condition &condition,
@@ -302,3 +355,68 @@ Outcome<semantics::Proof> condition_on_interval(const Condition &condition,
 }
 
 } // namespace lmcas::calculus::integral_detail
+
+namespace lmcas::calculus {
+Outcome<std::optional<std::vector<semantics::Condition>>> bound_conditions(
+    const std::vector<semantics::Condition> &conditions,
+    const std::variant<IntegrationDomain, LimitPoint> &domain, Context &context) {
+    using namespace integral_detail;
+    using Pending = std::optional<std::vector<semantics::Condition>>;
+    return detail::guarded([&]() -> Outcome<Pending> {
+        try {
+            detail::Execution execution(context);
+            const auto &variable = std::visit([](const auto &d) -> const Expression & { return d.variable; }, domain);
+            if (variable.kind() != Kind::Symbol)
+                return Failure{ErrorCode::InvalidArgument, "expected a bound variable"};
+            Pending outer(std::in_place);
+            bool unresolved = false;
+            const auto require_open = [&](const semantics::Proof &proof) {
+                if (proof.verdict() == Verdict::Disproven)
+                    throw Failure{ErrorCode::Domain, "outside the integrand domain on an open interval"};
+                if (proof.verdict() == Verdict::Undetermined) unresolved = true;
+                else outer->insert(outer->end(), proof.conditions().begin(), proof.conditions().end());
+            };
+            for (const auto &condition : conditions) {
+                if (!take(semantics::detail::condition_occurs_free(condition, variable, execution))) {
+                    outer->push_back(condition);
+                    continue;
+                }
+                if (condition.scope) {
+                    unresolved = true;
+                    continue;
+                }
+                if (const auto *point = std::get_if<LimitPoint>(&domain)) {
+                    const auto verdict = near(condition, *point, execution);
+                    if (verdict == Verdict::Disproven)
+                        return Failure{ErrorCode::Domain, "outside the domain on the requested approach"};
+                    unresolved |= verdict != Verdict::Proven;
+                    continue;
+                }
+                const auto &interval = std::get<IntegrationDomain>(domain);
+                const auto proof = take(condition_on_open_interval(condition, interval, context));
+                if (proof.verdict() == Verdict::Proven) {
+                    require_open(proof);
+                    continue;
+                }
+                // A removable hole splits the domain. Integrability of the actual
+                // body, including any poles, is still checked by integrate().
+                const auto test = predicate(condition, context);
+                const auto parts = take(partition_real_integrand(test ? *test : condition.subject, interval, context));
+                if (!parts) {
+                    unresolved = true;
+                    continue;
+                }
+                if (parts->size() == 1) {
+                    require_open(proof);
+                    continue;
+                }
+                for (const auto &part : *parts)
+                    require_open(take(condition_on_open_interval(condition,
+                        {variable, part.lower, part.upper}, context)));
+            }
+            if (unresolved) return Pending{};
+            return outer;
+        } catch (const Failure &failure) { return failure; }
+    });
+}
+} // namespace lmcas::calculus

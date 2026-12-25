@@ -5,57 +5,61 @@
 #include <lmcas/rules.hpp>
 #include <utility>
 
-#include "polynomial_internal.hpp"
+#include "algebra/polynomial_internal.hpp"
+#include "calculus/conditional_work.hpp"
 
 namespace lmcas::calculus::primitive_detail {
 using algebra::polynomial_detail::Unsupported;
 using algebra::polynomial_detail::take;
 
+enum class IntegralGoal { Primitive, Elementary };
+enum class PrimitiveForm { Simplify, Preserve };
+
 struct PrimitiveParts {
     Expression primitive;
     Expression remainder;
-    bool real_formula = false;
+    bool certified = false; // D(primitive) + remainder = source on the declared chart.
+    PrimitiveForm form = PrimitiveForm::Simplify;
+
+    static bool zero(const Expression &value) {
+        const auto *number = detail::number(value);
+        return number && number->is_zero();
+    }
+    bool stalled() const { return zero(primitive) && !zero(remainder); }
+    void negate_remainder(detail::Execution &execution);
+    void scale_remainder(ExpressionKind operation, const Expression &coefficient,
+        bool right_constant, detail::Execution &execution);
+
+    template<class Sum, class Reduce>
+    void accumulate(PrimitiveParts term, ExpressionKind operation, detail::Execution &execution,
+        Sum sum, Reduce reduce) {
+        // An approximate zero still participates in the sum.
+        if (term.primitive.precision() || !zero(term.primitive)) {
+            if (operation == ExpressionKind::Add && !primitive.precision() && zero(primitive))
+                primitive = std::move(term.primitive);
+            else primitive = sum(std::move(primitive), std::move(term.primitive));
+        }
+        if (term.remainder.precision() || !zero(term.remainder)) {
+            if (!remainder.precision() && zero(remainder)) {
+                remainder = std::move(term.remainder);
+                if (operation == ExpressionKind::Subtract) negate_remainder(execution);
+            } else remainder = reduce(std::move(remainder), std::move(term.remainder));
+        }
+        certified = certified && term.certified;
+        if (term.form == PrimitiveForm::Preserve) form = PrimitiveForm::Preserve;
+    }
 };
 
-/* Exact local real calculus. Every simplification and proof shares the caller's
- * execution budget and the accumulated domain premises. */
-class RealPrimitiveWork {
+class RealPrimitiveWork : public ConditionalWork {
 public:
     explicit RealPrimitiveWork(Context &context, const RealPrimitiveWork *parent = nullptr);
-    Context &context() { return execution_.context(); }
-    detail::Execution &execution() { return execution_; }
-    const Expression &zero() const { return zero_; }
-    const Expression &one() const { return one_; }
-    const std::vector<semantics::Condition> &conditions() const { return conditions_; }
-    std::vector<semantics::Condition> release_conditions() { return std::move(conditions_); }
-    void step();
-    void require(const Expression &value, semantics::Property property);
-    void append(const semantics::Condition &condition);
-    void append_guarded(const semantics::Condition &condition, const Expression &guard);
-    void input(const Expression &value);
-    Expression stored_input(Expression value);
-    Expression stored_scalar(Expression value);
-    void variable(const Expression &value);
-    void measure_output(const Expression &value);
-    void measure_output(const semantics::Condition &condition);
-    void measure_conditions();
-    bool depends(const Expression &value, const Expression &variable);
-    bool equal(const Expression &left, const Expression &right);
-    bool primitive_identity(const Expression &left, const Expression &right);
-    bool is_zero(const Expression &value);
-    Expression normal(Expression value);
-    Expression expanded(Expression value);
-    Expression arithmetic(ExpressionKind kind, const Expression &left, const Expression &right);
-    Expression function(Function function, const Expression &value);
-    Expression negative(const Expression &value);
     Expression differentiate(const Expression &value, const Expression &variable);
-    Expression substitute(const Expression &value, const Expression &variable, const Expression &replacement);
-    Expression logarithm(const Expression &value);
     Expression primitive(const Expression &value, const Expression &variable);
     Expression direct_primitive(const Expression &value, const Expression &variable);
     std::optional<Expression> polynomial_product(const Expression &polynomial, const Expression &function,
                                                 const Expression &variable);
     PrimitiveParts primitive_parts(const Expression &value, const Expression &variable);
+    std::optional<PrimitiveParts> whole_primitive(const Expression &value, const Expression &variable);
     bool primitive_certificate(const PrimitiveParts &parts, const Expression &source,
         const Expression &variable, bool source_checked = false);
 
@@ -65,17 +69,13 @@ private:
         const Expression *value;
         const Expression *variable;
         const ActivePrimitive *parent;
+        const detail::AssumptionScope *scope;
+        mutable std::optional<std::pair<Expression, Expression>> derivative;
     };
     const ActivePrimitive *active_ = nullptr;
     bool allow_parts_ = true;
-    void require_nonzero(const Expression &value);
-    void domain(const Expression &value, bool real = true);
-    Expression result(semantics::Result value);
     std::optional<Expression> reciprocal_primitive(const Expression &value, const Expression &variable);
     PrimitiveParts integrate_parts(const Expression &value, const Expression &variable);
-    Expression primitive_normal(Expression value, bool zero_test = false);
-    Expression primitive_radicals(Expression value, bool zero_test = false);
-    void piecewise_domain(const Expression &value, bool real);
     std::optional<std::vector<Expression>> primitive_zeros(
         const Expression &value, const Expression &variable);
     bool primitive_removable(const semantics::Condition &condition, const Expression &primitive,
@@ -98,20 +98,23 @@ private:
     std::optional<Expression> special_quotient(const Expression &numerator, const Expression &denominator,
                                               const Expression &variable);
     std::optional<Expression> gaussian(const Expression &value, const Expression &variable);
-    detail::Execution execution_;
-    Expression zero_;
-    Expression one_;
-    std::vector<semantics::Condition> conditions_;
-    std::size_t output_nodes_ = 0;
 };
 
-Outcome<semantics::Result> antiderivative(Expression input, Context &context, bool &real_formula);
+struct EvaluatedPrimitive {
+    semantics::Result value;
+    bool real = false;
+};
+Outcome<EvaluatedPrimitive> evaluate_primitive(Expression input, Context &context);
+
+struct Harmonic { Expression factor, coefficient; };
+using Harmonics = std::vector<Harmonic>;
+Harmonics harmonic_terms(const Expression &value, ConditionalWork &work);
 
 std::optional<Expression> harmonic_reciprocal(
     RealPrimitiveWork &work, const Expression &denominator, const Expression &variable);
 
 bool primitive_trig_identity(
-    const Expression &left, const Expression &right, RealPrimitiveWork &work);
+    const Expression &left, const Expression &right, ConditionalWork &work);
 
 bool certify_radical_nonzero(RealPrimitiveWork &work, const Expression &value,
     const Expression &variable, std::vector<Expression> *norms = nullptr);

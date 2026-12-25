@@ -1,19 +1,21 @@
 #include <lmcas/algebra.hpp>
 #include <lmcas/calculus.hpp>
+#include <lmcas/numbers.hpp>
 #include <lmcas/polynomial.hpp>
 #include <lmcas/rules.hpp>
+#include <lmcas/scalar_tasks.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
-#include "limit_internal.hpp"
-#include "piecewise_internal.hpp"
-#include "rational_projection.hpp"
-#include "real_order.hpp"
-#include "real_primitive.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
+#include "calculus/limits/internal.hpp"
+#include "calculus/power_log.hpp"
+#include "algebra/rational_projection.hpp"
+#include "semantics/real_order.hpp"
 #include "integral_internal.hpp"
 #include <lmcas/piecewise.hpp>
 #include <lmcas/relations.hpp>
+#include <lmcas/sets.hpp>
 
 namespace lmcas::calculus {
 namespace {
@@ -28,16 +30,8 @@ using semantics::ResultKind;
 using semantics::Verdict;
 using Access = semantics::detail::SemanticAccess;
 
-struct Unresolved {};
-
-template<class T>
-T take(Outcome<T> result) {
-    if (!result) throw result.error();
-    return std::move(result).value();
-}
-void take(Outcome<void> result) {
-    if (!result) throw result.error();
-}
+using Unresolved = algebra::polynomial_detail::Unsupported;
+using algebra::polynomial_detail::take;
 
 struct Term {
     Expression exponent;
@@ -63,7 +57,19 @@ public:
         }
         {
             detail::AssumptionScope scope(context(), variable_);
+            if (body.kind() == Kind::Integral && take(body.child(0)).kind() == Kind::Piecewise) {
+                const IntegrationDomain domain{variable_, lower, upper};
+                if (auto related = take(integral_detail::integrate_by_relations(body, domain, context())))
+                    return oriented(*related, lower, upper);
+            }
             body = prepare_integrand(body, lower, upper);
+            const auto premise_count = conditions_.size();
+            if (auto chart = moment(body, lower, upper)) {
+                if (auto value = integrate_moment(*chart)) return result(std::move(*value));
+            }
+            conditions_.erase(conditions_.begin() + premise_count, conditions_.end());
+            if (auto value = mellin(body, lower, upper)) return result(std::move(*value));
+            conditions_.erase(conditions_.begin() + premise_count, conditions_.end());
             if (auto value = complete_elliptic(body, lower, upper)) return result(std::move(*value));
         }
         if (const auto *choice = first_piecewise(body)) {
@@ -164,8 +170,371 @@ public:
         return result(std::move(value));
     }
 
+    Result principal_value(const Expression &input) {
+        const auto lower = simplified(take(input.child(1))), upper = simplified(take(input.child(2)));
+        if (!detail::number(lower) || !detail::number(upper) || infinite(lower) || infinite(upper) ||
+            lower.precision() || upper.precision()) throw Unresolved{};
+        const auto order = compare(lower, upper);
+        if (!order) return run(input);
+        detail::AssumptionScope scope(context(), variable_);
+        using algebra::polynomial_detail::Coefficients;
+        constexpr auto field = algebra::CoefficientDomain::Rational;
+        algebra::polynomial_detail::RationalProjection projection(variable_, context());
+        auto fraction = projection.input(take(input.child(0)));
+        auto &work = projection.work();
+        for (const auto &premise : work.premises()) condition(premise);
+        auto &n = fraction.numerator, &d = fraction.denominator;
+        if (n.empty()) return result(zero_);
+        const auto quotient = [&](Coefficients p, const Coefficients &factor) {
+            auto division = work.division(std::move(p), factor, false, field);
+            if (!division.remainder.empty())
+                throw Failure{ErrorCode::InternalInvariant, "inexact principal part division"};
+            return std::move(division.quotient);
+        };
+        work.cancel_common(n, d, field);
+        auto value = zero_;
+        for (const auto &pole : work.roots(work.copy(d), solve::RootDomain::Real)) {
+            const auto &r = pole.value;
+            const auto left = endpoint_order(lower, r), right = endpoint_order(upper, r);
+            if (!left || !right) throw Failure{ErrorCode::Domain, "principal value has an endpoint pole"};
+            if (left == right) continue;
+            if (!detail::number(r)) throw Unresolved{};
+            const Coefficients factor{take(negate(r, context())), one_};
+            for (std::size_t k = 0; k < pole.multiplicity; ++k) d = quotient(std::move(d), factor);
+            const auto divisor = work.evaluated(d, r);
+            const auto a = take(subtract(lower, r, context())), b = take(subtract(upper, r, context()));
+            // Strip the Laurent coefficients at this pole only. A nonzero
+            // even inverse power cannot cancel against a different cut.
+            for (auto k = pole.multiplicity; k; --k) {
+                const auto c = take(divide(work.evaluated(n, r), divisor, context()));
+                if (!is_zero(c)) {
+                    if (!(k & 1U))
+                        throw Failure{ErrorCode::Domain, "even principal part prevents a Cauchy principal value"};
+                    n = work.combined(std::move(n), work.convolution({c}, d), true);
+                    Expression span = zero_;
+                    if (k == 1) {
+                        const auto ratio = take(negate(take(divide(b, a, context())), context()));
+                        span = simplified(take(apply(Function::Ln, ratio, context())));
+                    } else {
+                        const auto power = take(negate(take(numbers::from_unsigned(k - 1, context())), context()));
+                        span = arithmetic(Kind::Divide, arithmetic(Kind::Subtract,
+                            arithmetic(Kind::Power, b, power), arithmetic(Kind::Power, a, power)), power);
+                    }
+                    value = arithmetic(Kind::Add, value, arithmetic(Kind::Multiply, c, span));
+                }
+                n = quotient(std::move(n), factor);
+            }
+        }
+        if (!n.empty()) {
+            const auto body = take(divide(work.output(n), work.output(d), context()));
+            auto residual = take(calculus::integrate(take(integral(body, {variable_, lower, upper}, context())), context()));
+            if (residual.kind() == ResultKind::Unevaluated) throw Unresolved{};
+            for (const auto &premise : residual.conditions()) condition(premise);
+            value = arithmetic(Kind::Add, value, residual.expression());
+        }
+        return result(value);
+    }
+
+    solve::SolutionRegion convergence(const Expression &input, const Expression &parameter,
+                                      solve::Conditions &premises) {
+        if (parameter.kind() != Kind::Symbol || same(parameter, variable_))
+            throw Failure{ErrorCode::InvalidArgument, "integral parameter must be a distinct symbol"};
+        std::vector<solve::Inequality> tests;
+        std::optional<Expression> exceptional;
+        {
+            detail::AssumptionScope real(context(), parameter);
+            const auto lower = simplified(take(input.child(1))), upper = simplified(take(input.child(2)));
+            const auto body = take(input.child(0));
+            if (lower.precision() || upper.precision() || detail::ExpressionAccess::get(body)->has_approximation)
+                throw Unresolved{};
+            bound(lower);
+            bound(upper);
+            const auto premise_count = conditions_.size();
+            const auto chart = [&] {
+                detail::AssumptionScope coordinate(context(), variable_);
+                return moment(body, lower, upper);
+            }();
+            if (chart) {
+                chart_endpoints(*chart, [&](const detail::PowerLog &term, bool tail, bool) {
+                    test_order({term.coefficient, {moment_rate(term.power, tail),
+                        arithmetic(Kind::Subtract, minus_one_, term.log_power)}}, parameter, tests, exceptional);
+                });
+            } else {
+                conditions_.erase(conditions_.begin() + premise_count, conditions_.end());
+                const auto orders = integral_detail::endpoint_orders(body, {variable_, lower, upper}, conditions_, context());
+                for (const auto &order : orders) test_order(order, parameter, tests, exceptional);
+            }
+        }
+        take(solve::append_conditions(premises, std::move(conditions_), context()));
+        auto region = take(solve::inequality_region(tests, parameter, nullptr, premises, context()));
+        if (exceptional) {
+            auto common = take(sets::intersect(region.domain, *exceptional, context()));
+            if (!common) throw Unresolved{};
+            region.domain = std::move(*common);
+        }
+        return region;
+    }
+
 private:
     Context &context() { return execution_.context(); }
+
+    // With distance exp(-t), or radius exp(t) on a tail, the density is
+    // asymptotic to c*t^b*exp(-rate*t). At zero rate b must be below -1.
+    Expression moment_rate(const Expression &power, bool tail) {
+        auto rate = arithmetic(Kind::Add, power, one_);
+        return tail ? take(negate(std::move(rate), context())) : rate;
+    }
+
+    void test_order(const detail::IntegralOrder &term, const Expression &parameter,
+                    std::vector<solve::Inequality> &tests, std::optional<Expression> &exceptional) {
+        using Relation = solve::InequalityRelation;
+        const auto nonzero = proof(term.coefficient, Property::Nonzero);
+        if (nonzero == Verdict::Disproven) return;
+        std::vector<solve::Inequality> prefix;
+        std::optional<Expression> allowed;
+        const auto include = [&](const std::vector<solve::Inequality> &branch) {
+            auto answer = take(solve::inequalities(branch, parameter, context()));
+            if (!answer || !answer->conditions.empty()) throw Unresolved{};
+            if (!allowed) allowed = std::move(answer->intervals);
+            else {
+                auto combined = take(sets::unite(*allowed, std::move(answer->intervals), context()));
+                if (!combined) throw Unresolved{};
+                allowed = std::move(*combined);
+            }
+        };
+        // Only the zero locus of a rate reaches the next slower scale.
+        for (std::size_t i = 0; i < term.rates.size(); ++i) {
+            const auto &rate = term.rates[i];
+            if (proof(rate, Property::Positive) == Verdict::Proven) {
+                if (prefix.empty()) return;
+                include(prefix);
+                break;
+            }
+            const bool last = i + 1 == term.rates.size();
+            const auto next = last ? Verdict::Disproven : proof(term.rates[i + 1], Property::Positive);
+            const bool decided = last || next == Verdict::Proven ||
+                (next == Verdict::Disproven && (i + 2 == term.rates.size() ||
+                    proof(term.rates[i + 1], Property::Negative) == Verdict::Proven));
+            const auto relation = next == Verdict::Proven ? Relation::GreaterEqual : Relation::Greater;
+            if (decided && prefix.empty() && nonzero == Verdict::Proven) {
+                take(execution_.terms(tests.size() + 1));
+                tests.push_back({rate, relation});
+                return;
+            }
+            take(execution_.terms(prefix.size() + 1));
+            prefix.push_back({rate, relation});
+            include(prefix);
+            if (decided) break;
+            prefix.back().relation = Relation::GreaterEqual;
+            take(execution_.terms(prefix.size() + 1));
+            prefix.push_back({rate, Relation::LessEqual});
+        }
+        if (nonzero == Verdict::Undetermined)
+            include({{term.coefficient, Relation::GreaterEqual}, {term.coefficient, Relation::LessEqual}});
+        if (exceptional) {
+            auto common = take(sets::intersect(*exceptional, *allowed, context()));
+            if (!common) throw Unresolved{};
+            allowed = std::move(*common);
+        }
+        exceptional = std::move(allowed);
+    }
+
+    std::optional<detail::PowerLog> weight(const Expression &value, const Expression *coordinate = nullptr) {
+        auto term = detail::power_log(value, variable_, execution_, zero_, one_, false, coordinate);
+        if (!term) return {};
+        term->log_power = simplified(term->log_power);
+        const auto *n = detail::number(term->log_power);
+        if (!n || !n->is_finite() || !n->is_integer()) return {};
+        term->coefficient = simplified(term->coefficient);
+        if (proof(term->coefficient, Property::Real) != Verdict::Proven ||
+            (!coordinate && proof(term->coefficient, Property::Nonzero) != Verdict::Proven)) return {};
+        const auto real = proof(term->power, Property::Real);
+        if (real == Verdict::Disproven) return {};
+        if (real == Verdict::Undetermined) condition(term->power, Property::Real);
+        term->power = simplified(term->power);
+        return term;
+    }
+
+    struct Moment { detail::PowerLog term; Expression lower, upper; };
+
+    template<class F>
+    void chart_endpoints(const Moment &chart, F visit) {
+        if (is_zero(chart.lower)) visit(chart.term, false, true);
+        if (infinite(chart.upper)) visit(chart.term, true, false);
+        if (!detail::number(chart.term.log_power)->is_negative()) return;
+        const auto lo = ordering(chart.lower, one_), hi = ordering(chart.upper, one_);
+        if (!lo || !hi) throw Unresolved{};
+        // ln(u) has a simple zero at one; an interior pole has two
+        // independent sides, not a symmetric exclusion.
+        const detail::PowerLog pole{chart.term.coefficient, chart.term.log_power, zero_};
+        if (*lo < 0 && *hi >= 0) visit(pole, false, true);
+        if (*lo <= 0 && *hi > 0) visit(pole, false, false);
+    }
+
+    std::optional<Expression> moment_axis(const Expression &value) {
+        Recursion recursion(execution_);
+        if (!recursion) throw recursion.error();
+        take(execution_.step());
+        if (!take(detail::occurs_free(value, variable_, execution_))) return {};
+        if (value.kind() == Kind::Multiply || value.kind() == Kind::NaryMultiply ||
+            value.kind() == Kind::Divide || value.kind() == Kind::Negate) {
+            for (std::size_t i = 0; i < value.child_count(); ++i)
+                if (auto axis = moment_axis(take(value.child(i)))) return axis;
+            return {};
+        }
+        const auto base = value.kind() == Kind::Power ? take(value.child(0)) : value;
+        if (base.function() == Function::Ln || base.function() == Function::Sqrt) return take(base.child(0));
+        if (value.kind() == Kind::Power || same(value, variable_)) return base;
+        return {};
+    }
+
+    std::optional<Moment> moment(const Expression &body, const Expression &lower, const Expression &upper) {
+        if (body.precision() || lower.precision() || upper.precision() ||
+            take(detail::occurs_free(lower, variable_, execution_)) ||
+            take(detail::occurs_free(upper, variable_, execution_))) return {};
+        const auto axis = moment_axis(body);
+        if (!axis) return {};
+        auto term = weight(body, &*axis);
+        if (!term) return {};
+        auto a = lower, b = upper;
+        if (!same(*axis, variable_)) {
+            auto affine = take(algebra::coefficients(*axis, variable_, algebra::CoefficientDomain::Symbolic, context()));
+            if (!affine || !affine->conditions.empty() || affine->coefficients.size() != 2) return {};
+            const auto &offset = affine->coefficients[0], &slope = affine->coefficients[1];
+            const auto direction = sign(slope);
+            if (!direction || !*direction || proof(offset, Property::Real) != Verdict::Proven) return {};
+            const auto image = [&](const Expression &x) {
+                if (infinite(x)) return *direction > 0 ? x : take(negate(x, context()));
+                return arithmetic(Kind::Add, offset, arithmetic(Kind::Multiply, slope, x));
+            };
+            a = image(lower);
+            b = image(upper);
+            term->coefficient = arithmetic(Kind::Divide, term->coefficient, slope);
+        }
+        const auto order = ordering(a, b);
+        if (!order || !*order) return {};
+        if (*order > 0) {
+            std::swap(a, b);
+            term->coefficient = take(negate(term->coefficient, context()));
+        }
+        if (!is_zero(a) && sign(a) != 1) return {};
+        return Moment{std::move(*term), std::move(a), std::move(b)};
+    }
+
+    std::optional<Expression> integrate_moment(const Moment &chart) {
+        const auto &term = chart.term;
+        if (is_zero(term.log_power) && detail::number(term.power)) return {};
+        const auto r = moment_rate(term.power, false);
+        const auto order = arithmetic(Kind::Add, term.log_power, one_);
+        const bool negative = detail::number(term.log_power)->is_negative();
+        const bool origin = is_zero(chart.lower), tail = infinite(chart.upper);
+        if (is_zero(term.coefficient)) return zero_;
+        std::optional<Expression> divergence;
+        bool unknown = false;
+        chart_endpoints(chart, [&](const detail::PowerLog &local, bool at_infinity, bool below_one) {
+            const auto rate = moment_rate(local.power, at_infinity);
+            const auto property = compare(local.log_power, minus_one_) < 0 ? Property::Nonnegative : Property::Positive;
+            const auto verdict = proof(rate, property);
+            if (verdict == Verdict::Proven) return;
+            if (verdict == Verdict::Undetermined) {
+                unknown = true;
+                if (!negative && !(origin && tail)) condition(rate, property);
+                return;
+            }
+            const auto direction = sign(term.coefficient);
+            if (!direction || !*direction) throw Unresolved{};
+            const bool odd = !is_zero(term.log_power) && !take(numbers::trailing_zeros(
+                negative ? take(negate(term.log_power, context())) : term.log_power, context()));
+            const auto limit = take(infinity((*direction < 0) != (below_one && odd) ?
+                InfinitySign::Negative : InfinitySign::Positive, context()));
+            divergence = divergence ? arithmetic(Kind::Add, *divergence, limit) : limit;
+        });
+        if (unknown && (negative || (origin && tail))) return {};
+        if (divergence) return divergence;
+        if (negative && !is_zero(r)) return {};
+        const auto primitive = [&](const Expression &x, bool logarithmic) {
+            if (infinite(x) || is_zero(x)) return zero_;
+            const auto log = simplified(take(apply(Function::Ln, x, context())));
+            if (logarithmic) {
+                if (is_zero(order))
+                    return simplified(take(apply(Function::Ln, take(apply(Function::Abs, log, context())), context())));
+                return arithmetic(Kind::Divide, arithmetic(Kind::Power, log, order), order);
+            }
+            // Horner form of repeated integration by parts, with the
+            // factorial closed form when only the constant term survives.
+            if (is_zero(log)) {
+                auto n = take(numbers::factorial(term.log_power, context()));
+                if (!is_zero(term.log_power) && !take(numbers::trailing_zeros(term.log_power, context())))
+                    n = take(negate(n, context()));
+                return arithmetic(Kind::Divide, n, arithmetic(Kind::Power, r, order));
+            }
+            const auto n = take(numbers::to_uint64(term.log_power, context()));
+            if (!n || *n >= Budget::unlimited)
+                throw Failure{ErrorCode::ResourceLimit, "logarithmic moment order overflow"};
+            take(execution_.terms(static_cast<std::size_t>(*n) + 1));
+            auto sum = one_, coefficient = one_;
+            for (auto k = term.log_power; !is_zero(k); k = arithmetic(Kind::Subtract, k, one_)) {
+                take(execution_.step());
+                coefficient = arithmetic(Kind::Divide,
+                    take(negate(arithmetic(Kind::Multiply, k, coefficient), context())), r);
+                sum = arithmetic(Kind::Add, arithmetic(Kind::Multiply, sum, log), coefficient);
+            }
+            return arithmetic(Kind::Multiply, arithmetic(Kind::Divide, arithmetic(Kind::Power, x, r), r), sum);
+        };
+        const auto span = [&](bool logarithmic) {
+            return arithmetic(Kind::Multiply, term.coefficient,
+                arithmetic(Kind::Subtract, primitive(chart.upper, logarithmic), primitive(chart.lower, logarithmic)));
+        };
+        if (origin || tail) return span(is_zero(r));
+        const auto nonzero = proof(r, Property::Nonzero);
+        if (nonzero == Verdict::Disproven) return span(true);
+        if (nonzero == Verdict::Proven) return span(false);
+        const auto critical = take(relations::relation(RelationOp::Equal, r, zero_, context()));
+        return take(piecewise({{span(true), critical}}, span(false), context()));
+    }
+
+    std::optional<Expression> mellin(const Expression &body, const Expression &lower, const Expression &upper) {
+        if (body.precision() || lower.precision() || upper.precision()) return {};
+        const bool reversed = is_zero(upper) || infinite(lower);
+        const auto &a = reversed ? upper : lower, &b = reversed ? lower : upper;
+        const bool tail = infinite(b) && !detail::number(b)->is_negative();
+        const auto finish = [&](Expression value) {
+            return reversed ? take(negate(std::move(value), context())) : value;
+        };
+        const auto divergent = [&](const Expression &coefficient) {
+            const auto direction = sign(coefficient);
+            if (!direction || !*direction) throw Unresolved{};
+            return finish(take(infinity(*direction < 0 ? InfinitySign::Negative : InfinitySign::Positive, context())));
+        };
+        if (!is_zero(a) || !tail) return {};
+        const bool reciprocal = body.kind() == Kind::Power && same(take(body.child(1)), minus_one_);
+        if (!reciprocal && body.kind() != Kind::Divide) return {};
+        const auto denominator = take(body.child(reciprocal ? 0 : 1));
+        if (denominator.kind() != Kind::Add) return {};
+        auto numerator = weight(reciprocal ? one_ : take(body.child(0)));
+        auto low = weight(take(denominator.child(0))), high = weight(take(denominator.child(1)));
+        if (!numerator || !low || !high || !is_zero(numerator->log_power) ||
+            !is_zero(low->log_power) || !is_zero(high->log_power)) return {};
+        const auto order = ordering(low->power, high->power);
+        if (!order || !*order || sign(low->coefficient) != 1 || sign(high->coefficient) != 1) return {};
+        if (*order > 0) std::swap(low, high);
+        // For A+B*x^q, substitution t=B*x^q/A gives Euler's beta integral
+        // B(s/q,1-s/q). The two endpoints require 0 < s < q independently.
+        const auto q = arithmetic(Kind::Subtract, high->power, low->power);
+        const auto s = arithmetic(Kind::Add, arithmetic(Kind::Subtract, numerator->power, low->power), one_);
+        const auto gap = arithmetic(Kind::Subtract, q, s);
+        const auto left = proof(s, Property::Positive), right = proof(gap, Property::Positive);
+        if (left == Verdict::Disproven || right == Verdict::Disproven) return divergent(numerator->coefficient);
+        if (left == Verdict::Undetermined) condition(s, Property::Positive);
+        if (right == Verdict::Undetermined) condition(gap, Property::Positive);
+        const auto z = arithmetic(Kind::Divide, s, q), pi = take(scalar::pi(context()));
+        const auto sine = simplified(take(apply(Function::Sin, arithmetic(Kind::Multiply, pi, z), context())));
+        auto scale = arithmetic(Kind::Multiply, numerator->coefficient,
+            arithmetic(Kind::Power, low->coefficient, arithmetic(Kind::Subtract, z, one_)));
+        scale = arithmetic(Kind::Divide, scale, arithmetic(Kind::Power, high->coefficient, z));
+        return finish(arithmetic(Kind::Divide, arithmetic(Kind::Multiply, scale, pi),
+            arithmetic(Kind::Multiply, q, sine)));
+    }
     const Expression *circular_factor(const Expression &value) {
         take(execution_.step());
         Recursion recursion(execution_);
@@ -224,22 +593,24 @@ private:
         return arithmetic(Kind::Multiply, scale, complete);
     }
 
+    Result oriented(const Result &answer, const Expression &lower, const Expression &upper) {
+        for (const auto &premise : answer.conditions()) condition(premise);
+        const auto order = ordering(lower, upper);
+        if (!order) throw Unresolved{};
+        return result(*order > 0 ? take(negate(answer.expression(), context())) : answer.expression());
+    }
     Result continuous_primitive(const Expression &body, const Expression &lower, const Expression &upper) {
         const IntegrationDomain domain{variable_, lower, upper};
-        if (const auto related = take(integral_detail::integrate_by_relations(body, domain, context()))) {
-            for (const auto &premise : related->conditions()) condition(premise);
-            const auto order = ordering(lower, upper);
-            if (!order) throw Unresolved{};
-            return result(*order > 0 ? take(negate(related->expression(), context())) : related->expression());
-        }
+        auto value = zero_;
+        if (const auto related = take(integral_detail::integrate_by_relations(body, domain, context())))
+            return oriented(*related, lower, upper);
         const auto segments = take(integral_detail::partition_real_integrand(body, domain, context()));
         if (!segments) throw Unresolved{};
-        auto value = zero_;
         for (const auto &segment : *segments) {
             const IntegrationDomain local{variable_, segment.lower, segment.upper};
             auto integrated = take(integral_detail::integrate_real_segment(body, local, context()));
-            if (!integrated) integrated = take(integral_detail::integrate_by_change_of_variable(body, local, context()));
-            if (!integrated) integrated = take(integral_detail::integrate_by_relations(body, local, context()));
+            if (!integrated && segments->size() > 1)
+                integrated = take(integral_detail::integrate_by_relations(body, local, context()));
             if (!integrated) throw Unresolved{};
             for (const auto &premise : integrated->conditions()) condition(premise);
             value = arithmetic(Kind::Add, value, integrated->expression());
@@ -513,21 +884,7 @@ private:
         auto input = take(integral(integrand, {variable_, lower, upper}, context()));
         const auto integrated = take(integrate(std::move(input), context()));
         if (integrated.kind() == ResultKind::Unevaluated) throw Unresolved{};
-        for (const auto &premise : integrated.conditions()) {
-            bool found = false;
-            for (const auto &old : conditions_) {
-                take(execution_.step());
-                if (take(semantics::detail::condition_equal(old, premise, execution_, false))) {
-                    if (old.truth != premise.truth) throw Unresolved{};
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                take(execution_.terms(conditions_.size() + 1));
-                conditions_.push_back(premise);
-            }
-        }
+        for (const auto &premise : integrated.conditions()) condition(premise);
         return integrated.expression();
     }
 
@@ -743,21 +1100,45 @@ private:
     std::vector<Condition> conditions_;
     bool variable_holes_ = false;
 };
+const Expression &coordinate(const Expression &input, Execution &execution) {
+    take(detail::measure(input, execution));
+    if (input.kind() != Kind::Integral)
+        throw Failure{ErrorCode::InvalidArgument, "integration requires an Integral expression"};
+    const auto *variable = detail::binding_variable(input);
+    if (!variable || input.child_count() != 3)
+        throw Failure{ErrorCode::InvalidArgument, "invalid Integral expression"};
+    return *variable;
+}
 } // namespace
+
+Outcome<std::optional<Result>> principal_value(Expression input, Context &context) {
+    return algebra::polynomial_detail::recognized<Result>([&] {
+        Execution execution(context);
+        const auto &variable = coordinate(input, execution);
+        Recursion recursion(execution);
+        if (!recursion) throw recursion.error();
+        return Integration(context, variable).principal_value(input);
+    });
+}
+
+Outcome<std::optional<solve::SolutionRegion>> integral_convergence(
+    Expression input, Expression parameter, solve::Conditions &premises, Context &context) {
+    return algebra::polynomial_detail::recognized<solve::SolutionRegion>([&] {
+        Execution execution(context);
+        const auto &variable = coordinate(input, execution);
+        take(detail::measure(parameter, execution));
+        return Integration(context, variable).convergence(input, parameter, premises);
+    });
+}
 
 Outcome<Result> integrate(Expression input, Context &context) {
     return detail::guarded([&]() -> Outcome<Result> {
         try {
             Execution execution(context);
-            take(detail::measure(input, execution));
-            if (input.kind() != Kind::Integral)
-                return Failure{ErrorCode::InvalidArgument, "integration requires an Integral expression"};
-            const auto *variable = detail::binding_variable(input);
-            if (!variable || input.child_count() != 3)
-                return Failure{ErrorCode::InvalidArgument, "invalid Integral expression"};
+            const auto &variable = coordinate(input, execution);
             Recursion recursion(execution);
             if (!recursion) return recursion.error();
-            return Integration(context, *variable).run(input);
+            return Integration(context, variable).run(input);
         } catch (const Unresolved &) {
             return Access::result(ResultKind::Unevaluated, std::move(input), {});
         } catch (const Failure &failure) {

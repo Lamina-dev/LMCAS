@@ -1,24 +1,25 @@
-#include "real_primitive.hpp"
+#include "primitive.hpp"
+#include "core/profile.hpp"
 
 #include <lmcas/piecewise.hpp>
 #include <lmcas/relations.hpp>
 
 #include <algorithm>
 #include <limits>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace lmcas::calculus::primitive_detail {
 namespace {
 using Kind = ExpressionKind;
 using semantics::Property;
 
-Expression small(RealPrimitiveWork &work, int value) {
+Expression small(ConditionalWork &work, int value) {
     if (value == 0) return work.zero();
     if (value == 1) return work.one();
     return take(integer(value, work.context()));
 }
 
-Expression power(RealPrimitiveWork &work, const Expression &value, int exponent) {
+Expression power(ConditionalWork &work, const Expression &value, int exponent) {
     return work.arithmetic(Kind::Power, value, small(work, exponent));
 }
 
@@ -33,7 +34,7 @@ bool equal(RealPrimitiveWork &work, const Expression &left, const Expression &ri
     return true;
 }
 
-bool is_zero(RealPrimitiveWork &work, const Expression &value) {
+bool is_zero(ConditionalWork &work, const Expression &value) {
     if (const auto *number = detail::number(value)) return number->is_zero();
     detail::AssumptionScope scope(work.context(), work.conditions());
     const auto proof = take(semantics::query(value, Property::Zero, work.context()));
@@ -72,6 +73,10 @@ bool unary_supported(Function function) {
     case Function::Ln: case Function::Log10: case Function::Log1p:
     case Function::Asin: case Function::Acos: case Function::Atan:
     case Function::Asinh: case Function::Acosh: case Function::Atanh:
+    case Function::Si: case Function::Ci: case Function::Ei: case Function::E1: case Function::Li:
+    case Function::Erf: case Function::Erfc: case Function::Digamma:
+    case Function::LambertW: case Function::LambertWMinusOne:
+    case Function::EllipticE: case Function::EllipticK:
     case Function::Abs: case Function::Sqrt: return true;
     default: return false;
     }
@@ -96,6 +101,43 @@ Expression unary_primitive(RealPrimitiveWork &work, Function function, const Exp
     case Function::Sinh: return work.function(Function::Cosh, u);
     case Function::Cosh: return work.function(Function::Sinh, u);
     case Function::Tanh: return work.function(Function::Ln, work.function(Function::Cosh, u));
+    case Function::Erf: case Function::Erfc: {
+        const auto product = work.arithmetic(Kind::Multiply, u, work.function(function, u));
+        const auto pi = work.function(Function::Acos, work.negative(one));
+        const auto tail = work.arithmetic(Kind::Divide, work.function(Function::Exp,
+            work.negative(power(work, u, 2))), work.function(Function::Sqrt, pi));
+        return work.arithmetic(function == Function::Erf ? Kind::Add : Kind::Subtract, product, tail);
+    }
+    case Function::Digamma:
+        return work.logarithm(work.function(Function::Gamma, u));
+    case Function::LambertW: case Function::LambertWMinusOne: {
+        const auto w = work.function(function, u);
+        const auto polynomial = work.arithmetic(Kind::Add, one,
+            work.arithmetic(Kind::Subtract, power(work, w, 2), w));
+        return work.arithmetic(Kind::Multiply, polynomial, work.function(Function::Exp, w));
+    }
+    case Function::EllipticE: case Function::EllipticK: {
+        auto e = work.function(Function::EllipticE, u);
+        const auto k = work.arithmetic(Kind::Multiply, work.arithmetic(Kind::Subtract, one, u),
+            work.function(Function::EllipticK, u));
+        if (function == Function::EllipticE)
+            e = work.arithmetic(Kind::Multiply, work.arithmetic(Kind::Add, one, u), e);
+        auto integral = work.arithmetic(Kind::Multiply, small(work, 2), work.arithmetic(Kind::Subtract, e, k));
+        return function == Function::EllipticK ? integral : work.arithmetic(Kind::Divide, integral, small(work, 3));
+    }
+    case Function::Si: case Function::Ci: case Function::Ei: case Function::E1: case Function::Li: {
+        auto product = work.arithmetic(Kind::Multiply, u, work.function(function, u));
+        if (function == Function::Si)
+            return work.arithmetic(Kind::Add, product, work.function(Function::Cos, u));
+        if (function == Function::Ci)
+            return work.arithmetic(Kind::Subtract, product, work.function(Function::Sin, u));
+        if (function == Function::Li) {
+            return work.arithmetic(Kind::Subtract, product, work.function(Function::Ei,
+                work.arithmetic(Kind::Multiply, small(work, 2), work.function(Function::Ln, u))));
+        }
+        return work.arithmetic(Kind::Subtract, product,
+            work.function(Function::Exp, function == Function::Ei ? u : work.negative(u)));
+    }
     case Function::Abs:
         work.require(u, Property::Real);
         return work.arithmetic(Kind::Divide,
@@ -334,7 +376,7 @@ std::optional<Expression> exponential_product(RealPrimitiveWork &work, const Exp
     });
 }
 
-int trig_degree(RealPrimitiveWork &work, const Expression &exponent) {
+int trig_degree(ConditionalWork &work, const Expression &exponent) {
     const auto *number = detail::number(exponent);
     if (exponent.precision() || !number || !exponent.number_properties()->integer) return -1;
     if (take(number->compare(*detail::number(work.zero()), work.execution())) < 0 ||
@@ -447,16 +489,13 @@ std::optional<Expression> function_power(RealPrimitiveWork &work, const Expressi
     return work.arithmetic(Kind::Multiply, primitive, *scale);
 }
 
-struct Harmonic { Expression factor, coefficient; };
-using Harmonics = std::vector<Harmonic>;
-
-Expression harmonic_normal(RealPrimitiveWork &work, const Expression &value) {
+Expression harmonic_normal(ConditionalWork &work, const Expression &value) {
     const auto reduced = take(semantics::detail::polynomial_normal_form(value, work.context()));
     for (const auto &condition : reduced.conditions()) work.append(condition);
     return work.normal(reduced.expression());
 }
 
-void append_harmonic(RealPrimitiveWork &work, Harmonics &terms, Expression factor,
+void append_harmonic(ConditionalWork &work, Harmonics &terms, Expression factor,
     Expression coefficient, const Expression *variable = nullptr) {
     if (factor.function() == Function::Sin || factor.function() == Function::Cos) {
         const auto function = *factor.function();
@@ -485,7 +524,7 @@ void append_harmonic(RealPrimitiveWork &work, Harmonics &terms, Expression facto
     terms.push_back({std::move(factor), std::move(coefficient)});
 }
 
-bool has_harmonic(const Expression &value, RealPrimitiveWork &work) {
+bool has_harmonic(const Expression &value, ConditionalWork &work) {
     detail::Recursion recursion(work.execution());
     if (!recursion) throw recursion.error();
     work.step();
@@ -496,9 +535,7 @@ bool has_harmonic(const Expression &value, RealPrimitiveWork &work) {
     return false;
 }
 
-Harmonics harmonic_terms(const Expression &value, RealPrimitiveWork &work);
-
-Harmonics harmonic_product(const Harmonics &left, const Harmonics &right, RealPrimitiveWork &work) {
+Harmonics harmonic_product(const Harmonics &left, const Harmonics &right, ConditionalWork &work) {
     Harmonics result;
     for (const auto &a : left) for (const auto &b : right) {
         work.step();
@@ -519,7 +556,9 @@ Harmonics harmonic_product(const Harmonics &left, const Harmonics &right, RealPr
     return result;
 }
 
-Harmonics harmonic_terms(const Expression &value, RealPrimitiveWork &work) {
+} // namespace
+
+Harmonics harmonic_terms(const Expression &value, ConditionalWork &work) {
     detail::Recursion recursion(work.execution());
     if (!recursion) throw recursion.error();
     work.step();
@@ -572,7 +611,8 @@ Harmonics harmonic_terms(const Expression &value, RealPrimitiveWork &work) {
     return result;
 }
 
-Expression circular_rational(const Expression &value, RealPrimitiveWork &work) {
+namespace {
+Expression circular_rational(const Expression &value, ConditionalWork &work) {
     detail::Recursion recursion(work.execution());
     if (!recursion) throw recursion.error();
     work.step();
@@ -1103,7 +1143,7 @@ std::optional<Expression> harmonic_reciprocal(RealPrimitiveWork &work,
     return take(piecewise({{result, varying}}, take(divide(variable, denominator, context)), context));
 }
 
-bool primitive_trig_identity(const Expression &left, const Expression &right, RealPrimitiveWork &work) {
+bool primitive_trig_identity(const Expression &left, const Expression &right, ConditionalWork &work) {
     const auto relevant = [&](const auto &self, const Expression &value) -> bool {
         detail::Recursion recursion(work.execution());
         if (!recursion) throw recursion.error();
@@ -1118,7 +1158,7 @@ bool primitive_trig_identity(const Expression &left, const Expression &right, Re
     if (!relevant(relevant, left) && !relevant(relevant, right)) return false;
     detail::AssumptionScope scope(work.context(), work.conditions());
     semantics::detail::ScopedFacts facts(work.context());
-    RealPrimitiveWork trial(work.context(), &work);
+    ConditionalWork trial(work.context());
     try {
         for (const auto *value : {&left, &right}) {
             const auto defined = take(semantics::query(*value, Property::Defined, work.context()));
@@ -1157,6 +1197,7 @@ std::optional<Expression> elementary_primitive(RealPrimitiveWork &work, const Ex
 
 std::optional<Expression> RealPrimitiveWork::substitution(const Expression &factor,
     const Expression &multiplier, const Expression &variable) {
+    LMCAS_PROFILE_STRATEGY(Substitution, *this, factor, variable, allow_parts_, &multiplier);
     Expression base = factor;
     std::optional<Expression> exponent;
     if (factor.kind() == Kind::Call && factor.function()) {
@@ -1176,11 +1217,14 @@ std::optional<Expression> RealPrimitiveWork::substitution(const Expression &fact
     if (!scale) return std::nullopt;
     const auto primitive = exponent ? power_primitive(*this, base, *exponent) :
         unary_primitive(*this, *factor.function(), base);
-    return arithmetic(Kind::Multiply, *scale, primitive);
+    auto result = arithmetic(Kind::Multiply, *scale, primitive);
+    LMCAS_PROFILE_COUNT(SubstitutionHit);
+    return result;
 }
 
 std::optional<PrimitiveParts> parts_primitive(RealPrimitiveWork &work, const Expression &value,
     const Expression &variable, bool algebraic_remainder) {
+    LMCAS_PROFILE_STRATEGY(PartsPrimitive, work, value, variable, algebraic_remainder);
     if (value.precision() || value.binding_scope()) return std::nullopt;
     detail::AssumptionScope scope(work.context(), work.conditions());
     std::vector<Expression> factors;
@@ -1246,6 +1290,7 @@ std::optional<PrimitiveParts> parts_primitive(RealPrimitiveWork &work, const Exp
             if (algebraic_remainder && !is_zero(trial, parts_rank(trial, result.remainder, variable).hard))
                 return std::nullopt;
             for (const auto &condition : trial.conditions()) work.append(condition);
+            LMCAS_PROFILE_COUNT(PartsPrimitiveHit);
             return result;
         } catch (const Unsupported &) {
         } catch (const Failure &failure) {
@@ -1291,15 +1336,22 @@ bool parts_descends(RealPrimitiveWork &work, const Expression &source, const Exp
 
 std::optional<PrimitiveParts> compound_substitution(RealPrimitiveWork &work, const Expression &value,
     const Expression &variable) {
+    LMCAS_PROFILE_STRATEGY(CompoundSubstitution, work, value, variable, work.allow_parts_);
     detail::AssumptionScope scope(work.context(), work.conditions());
     std::vector<Expression> candidates;
-    std::unordered_set<const detail::Node *> seen;
+    std::unordered_multimap<std::uint64_t, Expression> seen;
     const auto collect = [&](const auto &self, const Expression &source) -> void {
         detail::Recursion recursion(work.execution());
         if (!recursion) throw recursion.error();
         work.step();
-        if (!(source.shape() == Shape{}) || !seen.insert(detail::ExpressionAccess::get(source)).second ||
-            source.binding_scope() || !work.depends(source, variable)) return;
+        if (!(source.shape() == Shape{}) || source.binding_scope()) return;
+        const auto hash = detail::ExpressionAccess::get(source)->hash;
+        const auto range = seen.equal_range(hash);
+        for (auto it = range.first; it != range.second; ++it)
+            if (take(detail::structural_equal(it->second, source, work.execution()))) return;
+        take(work.execution().terms(seen.size() + 1));
+        seen.emplace(hash, source);
+        if (!work.depends(source, variable)) return;
         if (!same_structure(source, value) && !same_structure(source, variable)) {
             take(work.execution().terms(candidates.size() + 1));
             candidates.push_back(source);
@@ -1382,6 +1434,7 @@ std::optional<PrimitiveParts> compound_substitution(RealPrimitiveWork &work, con
                     take(lmcas::substitute(parts.remainder, replacement, work.context())));
             selected.input(parts.primitive);
             for (const auto &condition : selected.conditions()) work.append(condition);
+            LMCAS_PROFILE_COUNT(CompoundSubstitutionHit);
             return parts;
         } catch (const Unsupported &) {
         } catch (const Failure &failure) {

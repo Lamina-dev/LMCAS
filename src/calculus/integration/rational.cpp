@@ -1,7 +1,8 @@
-#include "real_primitive.hpp"
-#include "rational_projection.hpp"
-#include "semantics_internal.hpp"
-#include "profile.hpp"
+#include "primitive.hpp"
+#include "hermite.hpp"
+#include "algebra/rational_projection.hpp"
+#include "semantics/internal.hpp"
+#include "core/profile.hpp"
 
 #include <lmcas/algebraization.hpp>
 #include <lmcas/factorization.hpp>
@@ -410,24 +411,6 @@ std::vector<Expression> denominator_hints(RealPrimitiveWork &work,
     return hints;
 }
 
-Coefficients inverse_modulo(PolynomialWork &polynomial, Coefficients value,
-    const Coefficients &modulus, CoefficientDomain domain) {
-    auto left = polynomial.copy(modulus);
-    auto right = polynomial.division(std::move(value), modulus, false, domain).remainder;
-    Coefficients a, b{polynomial.one()};
-    while (!right.empty()) {
-        auto divided = polynomial.division(std::move(left), right, false, domain);
-        left = std::move(right);
-        right = std::move(divided.remainder);
-        auto next = polynomial.combined(std::move(a),
-            polynomial.convolution(divided.quotient, b), true);
-        a = std::move(b);
-        b = polynomial.division(std::move(next), modulus, false, domain).remainder;
-    }
-    if (left.size() != 1) throw Unsupported{};
-    return polynomial.scale_divide(std::move(a), left.front(), domain);
-}
-
 PrimitiveParts rational_block(RealPrimitiveWork &work, PolynomialWork &polynomial,
     Coefficients numerator, const Coefficients &factor, const Expression &x,
     std::size_t multiplicity,
@@ -448,6 +431,13 @@ PrimitiveParts rational_block(RealPrimitiveWork &work, PolynomialWork &polynomia
                 work.arithmetic(Kind::Power, q, work.negative(count(work, multiplicity - 1))),
                 work.negative(count(work, multiplicity - 1)));
         integral = work.arithmetic(Kind::Multiply, scale, term);
+    }
+    if (!numerator.empty()) {
+        if (auto parts = hermite_block(work, polynomial, numerator, factor, x, multiplicity)) {
+            parts->primitive = primitive_sum(work, integral, parts->primitive);
+            parts->form = PrimitiveForm::Preserve;
+            return std::move(*parts);
+        }
     }
     auto remainder = numerator.empty() ? work.zero() :
         work.arithmetic(Kind::Divide, polynomial.output(numerator),
@@ -562,6 +552,16 @@ std::optional<Expression> reciprocal_quartic(RealPrimitiveWork &work,
     return result;
 }
 
+Expression pullback(RealPrimitiveWork &work, const PrimitiveParts &parts, const Expression &t,
+    const Expression &back) {
+    if (parts.form == PrimitiveForm::Simplify) return work.substitute(parts.primitive, t, back);
+    return coordinate_replace(work, parts.primitive,
+        [&](const Expression &item) -> std::optional<Expression> {
+            if (same_structure(item, t)) return back;
+            return {};
+        });
+}
+
 PrimitiveParts rational_parts(RealPrimitiveWork &work, const Expression &value, const Expression &x,
     CoefficientDomain domain = CoefficientDomain::Rational,
     const std::vector<Expression> &hints = {}, bool require_decay = false) {
@@ -621,19 +621,14 @@ PrimitiveParts rational_parts(RealPrimitiveWork &work, const Expression &value, 
             auto bound = take(semantics::substitute(condition, replacement, work.context()));
             work.append(bound);
         }
-        parts.primitive = work.substitute(parts.primitive, t, back);
+        parts.primitive = pullback(work, parts, t, back);
         parts.remainder = work.arithmetic(Kind::Multiply,
             work.arithmetic(Kind::Multiply, count(work, k),
                 work.arithmetic(Kind::Power, x, count(work, k - 1))),
             work.substitute(parts.remainder, t, back));
         return parts;
     }
-    if (fraction.numerator.size() > 1) {
-        const auto common = polynomial.gcd(polynomial.copy(fraction.numerator),
-            polynomial.copy(fraction.denominator), domain);
-        fraction.numerator = polynomial.division(std::move(fraction.numerator), common, false, domain).quotient;
-        fraction.denominator = polynomial.division(std::move(fraction.denominator), common, false, domain).quotient;
-    }
+    polynomial.cancel_common(fraction.numerator, fraction.denominator, domain);
     const auto leading = fraction.denominator.back();
     fraction.numerator = polynomial.scale_divide(std::move(fraction.numerator), leading, domain);
     fraction.denominator = polynomial.scale_divide(std::move(fraction.denominator), leading, domain);
@@ -673,7 +668,7 @@ PrimitiveParts rational_parts(RealPrimitiveWork &work, const Expression &value, 
     auto candidates = denominator_hints(work, value, x);
     polynomial.storage(polynomial.sum(candidates.size(), hints.size()));
     candidates.insert(candidates.end(), hints.begin(), hints.end());
-    if (domain == CoefficientDomain::Rational && fraction.denominator.size() == 5) {
+    if (domain == CoefficientDomain::Rational && fraction.denominator.size() <= 5) {
         const auto factors = take(algebra::factor_polynomial(denominator, x, work.context()));
         if (factors)
             for (const auto &factor : factors->factorization.factors) {
@@ -696,6 +691,9 @@ PrimitiveParts rational_parts(RealPrimitiveWork &work, const Expression &value, 
             if (!first.remainder.empty())
                 throw Failure{ErrorCode::InternalInvariant, "primitive hint does not divide denominator"};
         }
+        if (factor.size() > 3 && domain == CoefficientDomain::Rational &&
+            polynomial.gcd(polynomial.copy(factor), polynomial.differentiated(factor), domain).size() > 1)
+            continue;
         auto remaining = std::move(first.quotient);
         std::size_t multiplicity = 1;
         while (remaining.size() >= factor.size()) {
@@ -747,24 +745,10 @@ PrimitiveParts rational_parts(RealPrimitiveWork &work, const Expression &value, 
             reconstruction = polynomial.convolution(reconstruction, term.factor);
     if (!polynomial.combined(std::move(reconstruction), fraction.denominator, true).empty())
         throw Failure{ErrorCode::InternalInvariant, "primitive factor reconstruction failed"};
+    bool hermite = false;
     for (const auto &term : terms) {
-        Coefficients block{work.one()};
-        for (std::size_t n = 0; n < term.multiplicity; ++n)
-            block = polynomial.convolution(block, term.factor);
-        auto complement = polynomial.division(polynomial.copy(fraction.denominator), block, false, domain);
-        if (!complement.remainder.empty())
-            throw Failure{ErrorCode::InternalInvariant, "primitive block does not divide denominator"};
-        auto inverse = inverse_modulo(polynomial, std::move(complement.quotient), block, domain);
-        auto numerator = polynomial.division(polynomial.convolution(divided.remainder, inverse),
-            block, false, domain).remainder;
-        // Base-f expansion preserves the multiplicity without a dense coefficient system.
-        polynomial.storage(term.multiplicity);
-        std::vector<Coefficients> numerators(term.multiplicity);
-        for (std::size_t n = term.multiplicity; n; --n) {
-            auto part = polynomial.division(std::move(numerator), term.factor, false, domain);
-            numerators[n - 1] = std::move(part.remainder);
-            numerator = std::move(part.quotient);
-        }
+        auto numerators = polynomial.principal_part(divided.remainder, fraction.denominator,
+            term.factor, term.multiplicity, domain);
         std::optional<std::pair<std::size_t, Expression>> previous;
         std::optional<std::vector<Expression>> split;
         for (std::size_t n = 1; n <= term.multiplicity; ++n) {
@@ -789,12 +773,19 @@ PrimitiveParts rational_parts(RealPrimitiveWork &work, const Expression &value, 
                     auto reduced = rational_parts(work, parts.remainder, x, domain, *split);
                     parts.primitive = primitive_sum(work, parts.primitive, reduced.primitive);
                     parts.remainder = std::move(reduced.remainder);
+                    parts.certified = reduced.certified;
+                    parts.form = reduced.form;
                 }
             }
-            result.primitive = primitive_sum(work, result.primitive, parts.primitive);
-            result.remainder = work.arithmetic(Kind::Add, result.remainder, parts.remainder);
+            if (parts.certified) hermite = true;
+            result.accumulate(std::move(parts), Kind::Add, work.execution(),
+                [&](const Expression &a, const Expression &b) { return primitive_sum(work, a, b); },
+                [&](const Expression &a, const Expression &b) { return work.arithmetic(Kind::Add, a, b); });
         }
     }
+    // Exact partial fractions reconstruct the source. A trace can bypass a
+    // second derivative check only when every block has been integrated.
+    result.certified = hermite && work.is_zero(result.remainder);
     return finish();
 }
 
@@ -1322,7 +1313,11 @@ std::optional<PrimitiveParts> exponential_primitive(RealPrimitiveWork &work,
     const auto back = work.function(Function::Exp, work.arithmetic(Kind::Multiply, *frequency, variable));
     {
         detail::AssumptionScope chart(work.context(), inner.conditions());
-        parts.primitive = inner.arithmetic(Kind::Divide, inner.substitute(parts.primitive, t, back), *frequency);
+        parts.primitive = pullback(inner, parts, t, back);
+        if (!same_structure(*frequency, work.one()))
+            parts.primitive = parts.form == PrimitiveForm::Preserve ? take(detail::make_compound(Kind::Divide,
+                {parts.primitive, *frequency}, 0, 0, 0, work.execution())) :
+                inner.arithmetic(Kind::Divide, parts.primitive, *frequency);
         parts.remainder = inner.arithmetic(Kind::Multiply, back, inner.substitute(parts.remainder, t, back));
     }
     if (known(work, *frequency, Property::Nonzero)) return parts;

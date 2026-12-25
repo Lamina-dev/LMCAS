@@ -1,18 +1,21 @@
-#include "real_primitive.hpp"
-#include "differentiation_internal.hpp"
-#include "limit_internal.hpp"
-#include "rational_projection.hpp"
-#include "semantics_internal.hpp"
-#include "profile.hpp"
-#include "sparse_polynomial.hpp"
+#include "primitive.hpp"
+#include "algebraic.hpp"
+#include "calculus/differentiation_internal.hpp"
+#include "calculus/limits/internal.hpp"
+#include "algebra/rational_projection.hpp"
+#include "semantics/internal.hpp"
+#include "core/profile.hpp"
+#include "algebra/sparse_polynomial.hpp"
 #include <lmcas/algebraization.hpp>
 #include <lmcas/piecewise.hpp>
 #include <lmcas/relations.hpp>
 #include <unordered_map>
 #include <unordered_set>
 
-namespace lmcas::calculus::primitive_detail {
+namespace lmcas::calculus {
 namespace {
+using algebra::polynomial_detail::Unsupported;
+using algebra::polynomial_detail::take;
 using Kind = ExpressionKind;
 using semantics::Property;
 using semantics::Verdict;
@@ -74,13 +77,16 @@ Expression stored_value(const Expression &value, detail::Execution &execution) {
 }
 }
 
-RealPrimitiveWork::RealPrimitiveWork(Context &context, const RealPrimitiveWork *parent)
-    : active_(parent ? parent->active_ : nullptr), allow_parts_(parent ? parent->allow_parts_ : true),
-      execution_(context), zero_(take(integer(0, context))), one_(take(integer(1, context))) {}
+ConditionalWork::ConditionalWork(Context &context)
+    : execution_(context), zero_(take(integer(0, context))), one_(take(integer(1, context))) {}
 
-void RealPrimitiveWork::step() { take(execution_.step()); }
+primitive_detail::RealPrimitiveWork::RealPrimitiveWork(Context &context, const RealPrimitiveWork *parent)
+    : ConditionalWork(context), active_(parent ? parent->active_ : nullptr),
+      allow_parts_(parent ? parent->allow_parts_ : true) {}
 
-void RealPrimitiveWork::append(const semantics::Condition &condition) {
+void ConditionalWork::step() { take(execution_.step()); }
+
+void ConditionalWork::append(const semantics::Condition &condition) {
     step();
     if (contains_condition(conditions_, condition, execution_)) return;
     const auto *facts = semantics::detail::ScopedFacts::current(context());
@@ -99,31 +105,31 @@ void RealPrimitiveWork::append(const semantics::Condition &condition) {
     conditions_.push_back(condition);
 }
 
-void RealPrimitiveWork::require(const Expression &value, Property property) {
+void ConditionalWork::require(const Expression &value, Property property) {
     if (property == Property::Nonzero) require_nonzero(value);
     else append({value, property, true});
 }
 
-void RealPrimitiveWork::input(const Expression &value) {
+void ConditionalWork::input(const Expression &value) {
     take(detail::measure(value, execution_));
     domain(value);
 }
 
-Expression RealPrimitiveWork::stored_input(Expression value) {
+Expression ConditionalWork::stored_input(Expression value) {
     take(detail::measure(value, execution_));
     auto stored = stored_value(value, execution_);
     domain(stored);
     return stored;
 }
 
-Expression RealPrimitiveWork::stored_scalar(Expression value) {
+Expression ConditionalWork::stored_scalar(Expression value) {
     take(detail::measure(value, execution_));
     auto stored = stored_value(value, execution_);
     domain(stored, false);
     return stored;
 }
 
-void RealPrimitiveWork::append_guarded(const semantics::Condition &condition, const Expression &guard) {
+void ConditionalWork::append_guarded(const semantics::Condition &condition, const Expression &guard) {
     if (condition.scope) throw Unsupported{};
     std::optional<semantics::Condition> guarded;
     {
@@ -186,13 +192,13 @@ void RealPrimitiveWork::append_guarded(const semantics::Condition &condition, co
     append(*guarded);
 }
 
-void RealPrimitiveWork::piecewise_domain(const Expression &value, bool real) {
+void ConditionalWork::piecewise_domain(const Expression &value, bool real) {
     detail::AssumptionScope declared(context(), conditions_);
     auto guard = take(relations::relation(RelationOp::Equal, zero_, zero_, context()));
     std::vector<semantics::Condition> path;
     for (std::size_t i = 0; i + 1 < value.child_count(); i += 2) {
         const auto predicate = take(value.child(i + 1));
-        RealPrimitiveWork predicate_work(context(), this);
+        ConditionalWork predicate_work(context());
         semantics::Verdict truth = Verdict::Undetermined;
         {
             detail::AssumptionScope scope(context(), path);
@@ -205,7 +211,7 @@ void RealPrimitiveWork::piecewise_domain(const Expression &value, bool real) {
         if (truth != Verdict::Disproven) {
             auto branch_path = path;
             branch_path.push_back({predicate, Property::Truth});
-            RealPrimitiveWork branch(context(), this);
+            ConditionalWork branch(context());
             {
                 detail::AssumptionScope scope(context(), branch_path);
                 semantics::detail::ScopedFacts facts(context());
@@ -220,7 +226,7 @@ void RealPrimitiveWork::piecewise_domain(const Expression &value, bool real) {
             take(relations::logical_not(predicate, context())), context()));
     }
     if (value.child_count() % 2) {
-        RealPrimitiveWork branch(context(), this);
+        ConditionalWork branch(context());
         {
             detail::AssumptionScope scope(context(), path);
             semantics::detail::ScopedFacts facts(context());
@@ -232,7 +238,7 @@ void RealPrimitiveWork::piecewise_domain(const Expression &value, bool real) {
     }
 }
 
-void RealPrimitiveWork::require_nonzero(const Expression &value) {
+void ConditionalWork::require_nonzero(const Expression &value) {
     detail::Recursion recursion(execution_);
     if (!recursion) throw recursion.error();
     step();
@@ -255,7 +261,7 @@ void RealPrimitiveWork::require_nonzero(const Expression &value) {
     append({value, Property::Nonzero, true});
 }
 
-void RealPrimitiveWork::domain(const Expression &value, bool real) {
+void ConditionalWork::domain(const Expression &value, bool real) {
     std::unordered_map<const detail::Node *, bool> visited;
     const auto visit = [&](const auto &self, const Expression &value, bool real_value) -> void {
         detail::Recursion recursion(execution_);
@@ -309,6 +315,37 @@ void RealPrimitiveWork::domain(const Expression &value, bool real) {
             }
         }
         if (!binding && scalar_arithmetic) {
+            if (kind == Function::Ei || kind == Function::E1 || kind == Function::Ci) {
+                const auto argument = take(value.child(0));
+                if (real_value && kind != Function::Ei) require(argument, Property::Positive);
+                else require_nonzero(argument);
+                return;
+            }
+            if (real_value && kind == Function::Li) {
+                const auto argument = take(value.child(0));
+                require(argument, Property::Positive);
+                require_nonzero(function(Function::Ln, argument));
+                return;
+            }
+            if (real_value && (kind == Function::EllipticK || kind == Function::EllipticE)) {
+                require(arithmetic(Kind::Subtract, one_, take(value.child(0))),
+                    kind == Function::EllipticE ? Property::Nonnegative : Property::Positive);
+                return;
+            }
+            if (real_value && (kind == Function::LambertW || kind == Function::LambertWMinusOne)) {
+                const auto argument = take(value.child(0));
+                if (kind == Function::LambertWMinusOne) {
+                    require(negative(argument), Property::Positive);
+                    if (argument.kind() == Kind::Complex) require(value, Property::Real);
+                }
+                require(arithmetic(Kind::Add, argument, function(Function::Exp, negative(one_))),
+                    Property::Nonnegative);
+                return;
+            }
+            if (kind == Function::Zeta) {
+                require_nonzero(arithmetic(Kind::Subtract, take(value.child(0)), one_));
+                return;
+            }
             if (kind == Function::Ln) {
                 const auto argument = take(value.child(0));
                 if (real_value && argument.function() != Function::Abs)
@@ -351,6 +388,7 @@ void RealPrimitiveWork::domain(const Expression &value, bool real) {
                 case Function::Tan: case Function::Cot: case Function::Sec: case Function::Csc:
                 case Function::Sinh: case Function::Cosh: case Function::Tanh:
                 case Function::Exp: case Function::Expm1: case Function::Erf: case Function::Erfc:
+                case Function::Si:
                     return;
                 default: break;
                 }
@@ -362,35 +400,35 @@ void RealPrimitiveWork::domain(const Expression &value, bool real) {
     visit(visit, value, real);
 }
 
-void RealPrimitiveWork::variable(const Expression &value) {
+void ConditionalWork::variable(const Expression &value) {
     take(detail::measure(value, execution_));
     if (value.kind() != Kind::Symbol)
         throw Failure{ErrorCode::InvalidArgument, "real calculus variable must be a symbol"};
     require(value, Property::Real);
 }
 
-void RealPrimitiveWork::measure_output(const Expression &value) {
+void ConditionalWork::measure_output(const Expression &value) {
     step();
     const auto size = detail::ExpressionAccess::get(value)->occurrences;
     if (size > execution_.limits().max_output_nodes - output_nodes_)
         throw Failure{ErrorCode::ResourceLimit, "real primitive output budget exhausted"};
     output_nodes_ += size;
 }
-void RealPrimitiveWork::measure_output(const semantics::Condition &condition) {
+void ConditionalWork::measure_output(const semantics::Condition &condition) {
     take(semantics::detail::measure_condition(condition, execution_, output_nodes_));
 }
-void RealPrimitiveWork::measure_conditions() {
+void ConditionalWork::measure_conditions() {
     for (const auto &condition : conditions_) measure_output(condition);
 }
 
-bool RealPrimitiveWork::depends(const Expression &value, const Expression &variable) {
+bool ConditionalWork::depends(const Expression &value, const Expression &variable) {
     return take(detail::occurs_free(value, variable, execution_));
 }
-Expression RealPrimitiveWork::result(semantics::Result value) {
+Expression ConditionalWork::result(semantics::Result value) {
     for (const auto &condition : value.conditions()) append(condition);
     return value.expression();
 }
-Expression RealPrimitiveWork::normal(Expression value) {
+Expression ConditionalWork::normal(Expression value) {
     if (const auto *number = detail::number(value); number && number->is_finite() && !value.quantity()) {
         step();
         return value;
@@ -469,7 +507,7 @@ Expression RealPrimitiveWork::normal(Expression value) {
     if (detail::ExpressionAccess::get(folded) == detail::ExpressionAccess::get(simplified)) return simplified;
     return result(simplify(folded));
 }
-Expression RealPrimitiveWork::expanded(Expression value) {
+Expression ConditionalWork::expanded(Expression value) {
     auto expanded = [&] {
         detail::AssumptionScope scope(context(), conditions_);
         semantics::detail::ScopedFacts facts(context());
@@ -477,7 +515,7 @@ Expression RealPrimitiveWork::expanded(Expression value) {
     }();
     return normal(result(std::move(expanded)));
 }
-Expression RealPrimitiveWork::primitive_normal(Expression value, bool zero_test) {
+Expression ConditionalWork::primitive_normal(Expression value, bool zero_test) {
     if (detail::number(value)) return normal(std::move(value));
     std::vector<Rule> numeric;
     const auto needed = [&](const Expression &variable) {
@@ -573,7 +611,7 @@ Expression RealPrimitiveWork::primitive_normal(Expression value, bool zero_test)
     if (detail::number(value)) return value;
     if (zero_test) {
         detail::AssumptionScope scope(context(), conditions_);
-        RealPrimitiveWork trial(context(), this);
+        ConditionalWork trial(context());
         const auto fraction = take(semantics::detail::rational_form(value, context()));
         if (fraction) {
             for (const auto &condition : fraction->conditions) trial.append(condition);
@@ -840,7 +878,7 @@ Expression RealPrimitiveWork::primitive_normal(Expression value, bool zero_test)
     }
     return value;
 }
-Expression RealPrimitiveWork::primitive_radicals(Expression value, bool zero_test) {
+Expression ConditionalWork::primitive_radicals(Expression value, bool zero_test) {
     std::vector<Expression> roots;
     const auto collect = [&](const auto &self, const Expression &source) -> void {
         detail::Recursion recursion(execution_);
@@ -920,7 +958,7 @@ Expression RealPrimitiveWork::primitive_radicals(Expression value, bool zero_tes
     for (const auto &root : roots) {
         try {
             detail::AssumptionScope scope(context(), conditions_);
-            RealPrimitiveWork trial(context(), this);
+            ConditionalWork trial(context());
             using Linear = std::pair<Expression, Expression>;
             const auto zero = [](const Expression &coefficient) {
                 const auto *number = detail::number(coefficient);
@@ -1098,11 +1136,11 @@ Expression RealPrimitiveWork::primitive_radicals(Expression value, bool zero_tes
     }();
     return normal(result(reduced));
 }
-bool RealPrimitiveWork::primitive_identity(const Expression &left, const Expression &right) {
+bool ConditionalWork::primitive_identity(const Expression &left, const Expression &right) {
     const auto difference = primitive_normal(take(subtract(left, right, context())), true);
     if (const auto *number = detail::number(difference)) return number->is_zero();
     detail::AssumptionScope scope(context(), conditions_);
-    if (primitive_trig_identity(difference, zero_, *this)) return true;
+    if (primitive_detail::primitive_trig_identity(difference, zero_, *this)) return true;
     const auto proof = take(semantics::query(difference, Property::Zero, context()));
     if (proof.verdict() != Verdict::Undetermined)
         return proof.verdict() == Verdict::Proven && proof.conditions().empty();
@@ -1123,7 +1161,8 @@ bool RealPrimitiveWork::primitive_identity(const Expression &left, const Express
     const auto zero = take(semantics::query(factored.expression(), Property::Zero, context()));
     return zero.verdict() == Verdict::Proven && zero.conditions().empty();
 }
-std::optional<Expression> chain_scale(RealPrimitiveWork &work, const Expression &multiplier,
+
+std::optional<Expression> primitive_detail::chain_scale(RealPrimitiveWork &work, const Expression &multiplier,
     const Expression &change, const Expression &variable) {
     detail::AssumptionScope scope(work.context(), work.conditions());
     const auto certified = [&](const Expression &scale) -> std::optional<Expression> {
@@ -1227,7 +1266,8 @@ std::optional<Expression> chain_scale(RealPrimitiveWork &work, const Expression 
     } catch (const Unsupported &) {}
     return std::nullopt;
 }
-bool RealPrimitiveWork::equal(const Expression &left, const Expression &right) {
+
+bool ConditionalWork::equal(const Expression &left, const Expression &right) {
     auto proof = [&] {
         detail::AssumptionScope scope(context(), conditions_);
         return take(semantics::equivalent(left, right, context()));
@@ -1235,24 +1275,41 @@ bool RealPrimitiveWork::equal(const Expression &left, const Expression &right) {
     if (proof.verdict() != Verdict::Proven) {
         if (proof.verdict() != Verdict::Undetermined) return false;
         detail::AssumptionScope scope(context(), conditions_);
-        return primitive_trig_identity(left, right, *this);
+        return primitive_detail::primitive_trig_identity(left, right, *this);
     }
     for (const auto &condition : proof.conditions()) append(condition);
     return true;
 }
-bool RealPrimitiveWork::is_zero(const Expression &value) {
+bool ConditionalWork::is_zero(const Expression &value) {
     if (const auto *number = detail::number(value)) return number->is_zero();
     return equal(value, zero_);
 }
-Expression RealPrimitiveWork::arithmetic(Kind kind, const Expression &left, const Expression &right) {
+Expression ConditionalWork::arithmetic(Kind kind, const Expression &left, const Expression &right) {
     return normal(take(detail::binary(kind, left, right, execution_)));
 }
-Expression RealPrimitiveWork::function(Function function, const Expression &value) {
+Expression ConditionalWork::function(Function function, const Expression &value) {
     return normal(take(apply(function, value, context())));
 }
-Expression RealPrimitiveWork::negative(const Expression &value) { return normal(take(negate(value, context()))); }
-Expression RealPrimitiveWork::differentiate(const Expression &value, const Expression &variable) {
+Expression ConditionalWork::negative(const Expression &value) { return normal(take(negate(value, context()))); }
+Expression primitive_detail::RealPrimitiveWork::differentiate(const Expression &value, const Expression &variable) {
     if (take(detail::structural_equal(value, variable, execution_))) return one_;
+    // Sibling substitutions may share a derivative only before either adds local premises.
+    auto scope = detail::AssumptionScope::current(context());
+    while (scope && scope->conditions() && scope->conditions()->empty() && active_ && scope != active_->scope)
+        scope = scope->parent();
+    const bool share = active_ && conditions_.empty() && scope == active_->scope &&
+        take(detail::structural_equal(variable, *active_->variable, execution_));
+    if (share && active_->derivative && take(detail::structural_equal(value, active_->derivative->first, execution_)))
+        return active_->derivative->second;
+    auto change = differentiate_value(value, variable);
+    if (share && conditions_.empty()) active_->derivative.emplace(value, change);
+    return change;
+}
+Expression ConditionalWork::differentiate(const Expression &value, const Expression &variable) {
+    if (take(detail::structural_equal(value, variable, execution_))) return one_;
+    return differentiate_value(value, variable);
+}
+Expression ConditionalWork::differentiate_value(const Expression &value, const Expression &variable) {
     auto derivative = [&] {
         detail::AssumptionScope scope(context(), conditions_);
         semantics::detail::ScopedFacts facts(context());
@@ -1266,16 +1323,19 @@ Expression RealPrimitiveWork::differentiate(const Expression &value, const Expre
     if (derivative.kind() == semantics::ResultKind::Unevaluated) throw Unsupported{};
     return normal(result(std::move(derivative)));
 }
-Expression RealPrimitiveWork::substitute(const Expression &value, const Expression &variable,
-                                          const Expression &replacement) {
+Expression ConditionalWork::substitute(const Expression &value, const Expression &variable,
+                                      const Expression &replacement) {
     return normal(take(lmcas::substitute(value, take(rule(variable, replacement, context())), context())));
 }
-Expression RealPrimitiveWork::logarithm(const Expression &value) {
+Expression ConditionalWork::logarithm(const Expression &value) {
     require(value, Property::Real);
     require(value, Property::Nonzero);
     return function(Function::Ln, function(Function::Abs, value));
 }
 
+} // namespace lmcas::calculus
+
+namespace lmcas::calculus::primitive_detail {
 Expression RealPrimitiveWork::polynomial(const std::vector<Expression> &coefficients,
                                          const Expression &variable) {
     auto value = zero_;
@@ -1336,7 +1396,7 @@ std::optional<Expression> RealPrimitiveWork::polynomial_product(
                 variables, algebra::MonomialOrder::Lex, context());
             auto residual = sparse.input(polynomial);
             const auto change = sparse.input(slope);
-            if (change.empty() || sparse.zero(change.front().powers.front())) return {};
+            if (change.empty() || sparse.zero(change.front().powers, 0)) return {};
             algebra::sparse_detail::Polynomial factor;
             while (!residual.empty()) {
                 step();
@@ -1345,16 +1405,15 @@ std::optional<Expression> RealPrimitiveWork::polynomial_product(
                 auto coefficient = take(divide(
                     residual.front().coefficient, change.front().coefficient, context()));
                 for (const auto &term : change) {
-                    auto shifted = sparse.copy(term.powers);
-                    shifted.front() = take(add(shifted.front(), powers.front(), context()));
+                    auto shifted = sparse.shifted(term.powers, powers);
                     sparse.insert(residual, std::move(shifted),
                         take(negate(take(multiply(coefficient, term.coefficient, context())), context())));
                 }
-                if (!sparse.zero(powers.front())) {
+                if (!sparse.zero(powers, 0)) {
                     auto differentiated = sparse.copy(powers);
-                    differentiated.front() = take(subtract(differentiated.front(), one_, context()));
+                    sparse.set_power(differentiated, 0, take(subtract(sparse.power_at(powers, 0), one_, context())));
                     sparse.insert(residual, std::move(differentiated),
-                        take(negate(take(multiply(coefficient, powers.front(), context())), context())));
+                        take(negate(take(multiply(coefficient, sparse.power_at(powers, 0), context())), context())));
                 }
                 sparse.insert(factor, std::move(powers), std::move(coefficient));
             }
@@ -1531,14 +1590,28 @@ std::optional<Expression> RealPrimitiveWork::gaussian(
     return arithmetic(Kind::Multiply, scale, function(Function::Erf, argument));
 }
 
+void PrimitiveParts::negate_remainder(detail::Execution &execution) {
+    if (!zero(remainder))
+        remainder = take(detail::make_compound(Kind::Negate, std::move(remainder), 0, 0, 0, execution));
+}
+
+void PrimitiveParts::scale_remainder(Kind operation, const Expression &coefficient,
+    bool right_constant, detail::Execution &execution) {
+    if (zero(remainder)) return;
+    auto children = right_constant ? detail::Children(std::move(remainder), coefficient) :
+        detail::Children(coefficient, std::move(remainder));
+    remainder = take(detail::make_compound(operation, std::move(children), 0, 0, 0, execution));
+}
+
 PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const Expression &variable) {
+#ifdef LMCAS_KERNEL_PROFILE
+    LMCAS_PROFILE_STRATEGY(IntegrateParts, *this, raw, variable, allow_parts_);
+    const auto integrate = [&]() -> PrimitiveParts {
+#endif
     detail::Recursion recursion(execution_);
     if (!recursion) throw recursion.error();
     step();
-    const auto zero = [](const Expression &expression) {
-        const auto *number = detail::number(expression);
-        return number && number->is_zero();
-    };
+    const auto zero = PrimitiveParts::zero;
     switch (raw.kind()) {
     case Kind::Add: case Kind::Subtract: case Kind::NaryAdd: {
         if (!raw.child_count()) return {zero_, zero_};
@@ -1546,29 +1619,25 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
         const auto operation = raw.kind() == Kind::Subtract ? Kind::Subtract : Kind::Add;
         for (std::size_t i = 1; i < raw.child_count(); ++i) {
             auto right = integrate_parts(take(raw.child(i)), variable);
-            Expression remainder = zero_;
-            if (zero(right.remainder)) {
-                remainder = left.remainder;
-            } else if (zero(left.remainder)) {
-                remainder = operation == Kind::Subtract ?
-                    take(detail::make_compound(Kind::Negate, right.remainder, 0, 0, 0, execution_)) :
-                    right.remainder;
-            } else {
-                remainder = take(detail::make_compound(operation,
-                    {left.remainder, right.remainder}, 0, 0, 0, execution_));
-                const auto reduced = primitive_normal(remainder);
-                if (zero(reduced) || detail::ExpressionAccess::get(reduced)->occurrences <
-                        detail::ExpressionAccess::get(remainder)->occurrences)
-                    remainder = reduced;
-            }
-            left = {arithmetic(operation, left.primitive, right.primitive), std::move(remainder)};
+            left.accumulate(std::move(right), operation, execution_,
+                [&](const Expression &a, const Expression &b) { return arithmetic(operation, a, b); },
+                [&](Expression a, Expression b) {
+                    auto remainder = take(detail::make_compound(operation,
+                        {std::move(a), std::move(b)}, 0, 0, 0, execution_));
+                    auto reduced = primitive_normal(remainder);
+                    if (zero(reduced) || detail::ExpressionAccess::get(reduced)->occurrences <
+                            detail::ExpressionAccess::get(remainder)->occurrences)
+                        return reduced;
+                    return remainder;
+                });
         }
         return left;
     }
     case Kind::Negate: {
         auto parts = integrate_parts(take(raw.child(0)), variable);
-        return {negative(parts.primitive), zero(parts.remainder) ? zero_ :
-            take(detail::make_compound(Kind::Negate, parts.remainder, 0, 0, 0, execution_))};
+        parts.primitive = negative(parts.primitive);
+        parts.negate_remainder(execution_);
+        return parts;
     }
     case Kind::Multiply: case Kind::Divide: {
         const auto unit = [&](const Expression &value) {
@@ -1600,7 +1669,7 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
         if (!unit(factors.first)) {
             if (is_zero(factors.first)) return {zero_, zero_};
             auto parts = integrate_parts(factors.second, variable);
-            if (zero(parts.primitive) && !zero(parts.remainder)) return {zero_, raw};
+            if (parts.stalled()) return {zero_, raw};
             auto solved = split(split, parts.primitive);
             const bool left_ratio = factors.first.kind() == Kind::Divide;
             const bool right_ratio = solved.first.kind() == Kind::Divide;
@@ -1615,12 +1684,10 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
                 const auto scale = chain_scale(*this, numerator, denominator, variable);
                 coefficient = scale ? *scale : arithmetic(Kind::Divide, numerator, denominator);
             } else coefficient = arithmetic(Kind::Multiply, factors.first, solved.first);
-            auto primitive = unit(solved.second) ? coefficient : unit(coefficient) ? solved.second :
+            parts.primitive = unit(solved.second) ? coefficient : unit(coefficient) ? solved.second :
                 arithmetic(Kind::Multiply, coefficient, solved.second);
-            auto remainder = zero(parts.remainder) ? zero_ :
-                take(detail::make_compound(Kind::Multiply,
-                    {factors.first, parts.remainder}, 0, 0, 0, execution_));
-            return {std::move(primitive), std::move(remainder), parts.real_formula};
+            parts.scale_remainder(Kind::Multiply, factors.first, false, execution_);
+            return parts;
         }
         const auto left = take(raw.child(0)), right = take(raw.child(1));
         if (raw.kind() == Kind::Multiply) {
@@ -1650,7 +1717,7 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
         const ActivePrimitive *&slot;
         ActivePrimitive frame;
         ~Guard() { slot = frame.parent; }
-    } guard{active_, {&value, &variable, active_}};
+    } guard{active_, {&value, &variable, active_, detail::AssumptionScope::current(context()), {}}};
     active_ = &guard.frame;
     const auto attempt = [&](const auto &candidate) -> std::optional<PrimitiveParts> {
         detail::AssumptionScope scope(context(), conditions_);
@@ -1658,9 +1725,7 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
         try {
             auto parts = candidate(trial);
             if (!parts) return std::nullopt;
-            const auto *solved = detail::number(parts->primitive);
-            const auto *remainder = detail::number(parts->remainder);
-            if (solved && solved->is_zero() && (!remainder || !remainder->is_zero())) return std::nullopt;
+            if (parts->stalled()) return std::nullopt;
             for (const auto &condition : trial.conditions()) append(condition);
             return parts;
         } catch (const Unsupported &) {
@@ -1701,6 +1766,17 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
     if (auto parts = attempt([&](RealPrimitiveWork &trial) {
         return trigonometric_primitive(trial, value, variable);
     })) return std::move(*parts);
+    // Reduce a quotient before normalization distributes its numerator and
+    // integration by parts introduces separate elliptic charts. Keep partial
+    // reductions for the fallback after the elementary strategies.
+    if (raw.kind() == Kind::Divide)
+        if (auto parts = attempt([&](RealPrimitiveWork &trial) -> std::optional<PrimitiveParts> {
+            auto result = algebraic_integral(trial, raw, variable, IntegralGoal::Primitive);
+            if (!result) return {};
+            auto &parts = std::get<PrimitiveParts>(*result);
+            if (!zero(parts.remainder)) return {};
+            return std::move(parts);
+        })) return std::move(*parts);
     if (allow_parts_)
         if (auto parts = attempt([&](RealPrimitiveWork &trial) -> std::optional<PrimitiveParts> {
             auto parts = parts_primitive(trial, value, variable, true);
@@ -1800,7 +1876,8 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
         })) {
             // The polynomial coefficients and the sign of the quadratic
             // term certify completion of the square on the real domain.
-            parts->real_formula = true;
+            parts->certified = true;
+            parts->form = PrimitiveForm::Preserve;
             return std::move(*parts);
         }
         if (auto parts = complete([&](RealPrimitiveWork &trial) {
@@ -1819,9 +1896,7 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
     const auto distributed = expanded(value);
     if (!take(detail::structural_equal(distributed, value, execution_))) {
         auto parts = integrate_parts(distributed, variable);
-        const auto *solved = detail::number(parts.primitive);
-        const auto *remainder = detail::number(parts.remainder);
-        if (!solved || !solved->is_zero() || (remainder && remainder->is_zero())) return parts;
+        if (!parts.stalled()) return parts;
     }
     conditions_.erase(conditions_.begin() + count, conditions_.end());
     if (allow_parts_)
@@ -1829,6 +1904,12 @@ PrimitiveParts RealPrimitiveWork::integrate_parts(const Expression &raw, const E
             return parts_primitive(trial, value, variable);
         })) return std::move(*parts);
     return {zero_, raw};
+#ifdef LMCAS_KERNEL_PROFILE
+    };
+    auto result = integrate();
+    lmcas_profile_strategy.result(detail::profile::Event::IntegratePartsHit, result);
+    return result;
+#endif
 }
 
 std::optional<std::vector<Expression>> RealPrimitiveWork::primitive_zeros(
@@ -2741,8 +2822,13 @@ Expression RealPrimitiveWork::direct_primitive(const Expression &value, const Ex
 
 PrimitiveParts RealPrimitiveWork::primitive_parts(const Expression &value, const Expression &variable) {
     LMCAS_PROFILE_SCOPE(Primitive);
+#ifdef LMCAS_KERNEL_PROFILE
+    LMCAS_PROFILE_STRATEGY(PrimitiveParts, *this, value, variable, allow_parts_);
+    const auto integrate = [&]() -> PrimitiveParts {
+#endif
     this->variable(variable);
     take(detail::measure(value, execution_));
+    if (auto parts = whole_primitive(value, variable)) return std::move(*parts);
     if (!value.precision() && !value.quantity() && (value.kind() == Kind::Divide || value.kind() == Kind::Power)) {
         detail::AssumptionScope scope(context(), conditions_);
         RealPrimitiveWork chart(context(), this);
@@ -2755,7 +2841,7 @@ PrimitiveParts RealPrimitiveWork::primitive_parts(const Expression &value, const
         }
         if (primitive) {
             for (const auto &condition : chart.conditions()) append(condition);
-            return {std::move(*primitive), zero_, true};
+            return {std::move(*primitive), zero_, true, PrimitiveForm::Preserve};
         }
     }
     domain(value);
@@ -2764,14 +2850,11 @@ PrimitiveParts RealPrimitiveWork::primitive_parts(const Expression &value, const
     semantics::detail::ScopedFacts facts(context());
     RealPrimitiveWork trial(context(), this);
     auto parts = trial.integrate_parts(value, variable);
-    if (parts.real_formula) {
+    if (parts.certified) {
         for (const auto &condition : trial.conditions()) append(condition);
         return parts;
     }
-    const auto zero = [](const Expression &expression) {
-        const auto *number = detail::number(expression);
-        return number && number->is_zero();
-    };
+    const auto zero = PrimitiveParts::zero;
     if (!zero(parts.primitive) && !zero(parts.remainder)) {
         auto previous = value;
         const auto advance = [&](bool allow_parts) {
@@ -2798,11 +2881,16 @@ PrimitiveParts RealPrimitiveWork::primitive_parts(const Expression &value, const
             if (!advance(true)) break;
         }
     }
-    const auto *solved = detail::number(parts.primitive);
-    if (solved && solved->is_zero()) {
-        const auto *remainder = detail::number(parts.remainder);
-        if (!remainder || !remainder->is_zero()) return {zero_, value};
-    } else {
+    const auto algebraic = [&]() -> PrimitiveParts {
+        RealPrimitiveWork extension(context(), this);
+        if (auto result = algebraic_integral(extension, value, variable, IntegralGoal::Primitive)) {
+            for (const auto &condition : extension.conditions()) append(condition);
+            return std::get<PrimitiveParts>(std::move(*result));
+        }
+        return {zero_, value};
+    };
+    if (parts.stalled()) return algebraic();
+    if (!zero(parts.primitive)) {
         RealPrimitiveWork clean(context(), this);
         bool certified = false;
         try {
@@ -2815,10 +2903,16 @@ PrimitiveParts RealPrimitiveWork::primitive_parts(const Expression &value, const
             return parts;
         }
         if (trial.conditions().empty() || !trial.primitive_certificate(parts, value, variable, true))
-            return {zero_, value};
+            return algebraic();
     }
     for (const auto &condition : trial.conditions()) append(condition);
     return parts;
+#ifdef LMCAS_KERNEL_PROFILE
+    };
+    auto result = integrate();
+    lmcas_profile_strategy.result(detail::profile::Event::PrimitivePartsHit, result);
+    return result;
+#endif
 }
 
 Expression RealPrimitiveWork::primitive(const Expression &value, const Expression &variable) {
