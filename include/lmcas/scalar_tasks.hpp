@@ -40,7 +40,14 @@ LMCAS_KERNEL_API Outcome<std::optional<Expression>> polar(
     Expression radius, Expression angle, Context &context);
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> hypot(
     Expression left, Expression right, Context &context);
+
+/** Principal change of base. A finite positive base uses the registered Log
+ * operation; other bases retain the quotient of principal logarithms. */
+LMCAS_KERNEL_API Outcome<Expression> log(Expression value, Expression base, Context &context);
 LMCAS_KERNEL_API Outcome<Expression> log2(Expression value, Context &context);
+/** Round each arithmetic step, including the two logarithms and division
+ * in a change of base, at the given decimal precision. */
+LMCAS_KERNEL_API Outcome<Expression> approximate_step(Expression value, std::int64_t precision, Context &context);
 
 /* Absolute tolerance on extended-real operands. Epsilon must be finite and
  * nonnegative. Equal signed infinities compare equal; opposite infinities do not.

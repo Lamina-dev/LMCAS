@@ -16,9 +16,9 @@ LMCAS_KERNEL_API Outcome<Expression> membership(Expression element, Expression s
 
 /* Pointwise truth is distinct from formal non-equivalence. Logical truth and
  * domain queries visit the right operand only when the left is not decisive.
- * An unresolved domain or truth returns Undetermined, not false. Finite-set
- * membership uses structural keys independently of their numeric definedness,
- * unlike mathematical whole-set equality. */
+ * An unresolved domain or truth returns Undetermined, not false. A stored
+ * structural key is a member even for held expressions. Other finite-set
+ * matches require pointwise equality, as in whole-set equality. */
 LMCAS_KERNEL_API Outcome<semantics::Proof> truth(Expression proposition, Context &context);
 
 } // namespace lmcas::relations

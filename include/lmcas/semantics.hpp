@@ -49,6 +49,12 @@ LMCAS_KERNEL_API std::uint64_t structural_hash(const Condition &condition) noexc
 LMCAS_KERNEL_API Outcome<Condition> substitute(Condition condition, const Rule &replacement, Context &context);
 LMCAS_KERNEL_API Outcome<Condition> substitute(
     Condition condition, const std::vector<Rule> &replacements, Context &context);
+/* Discharge changed premises after substitution. False premises fail with
+ * Domain; unchanged and undecided premises remain restrictions. */
+LMCAS_KERNEL_API Outcome<std::vector<Condition>> specialize_conditions(
+    const std::vector<Condition> &conditions, const Rule &replacement, Context &context);
+LMCAS_KERNEL_API Outcome<std::vector<Condition>> specialize_conditions(
+    const std::vector<Condition> &conditions, const std::vector<Rule> &replacements, Context &context);
 
 namespace detail { struct SemanticAccess; }
 
@@ -77,12 +83,17 @@ public:
     const std::vector<Condition> &conditions() const noexcept { return conditions_; }
 private:
     friend struct detail::SemanticAccess;
+    friend Outcome<Result> retain_assumptions(const Expression &, Result, Context &);
     Result(ResultKind kind, Expression expression, std::vector<Condition> conditions)
         : kind_(kind), expression_(std::move(expression)), conditions_(std::move(conditions)) {}
     ResultKind kind_;
     Expression expression_;
     std::vector<Condition> conditions_;
 };
+
+/** Export a result before leaving a local snapshot. Retain the connected
+ * declared premises of the original request, excluding bound coordinates. */
+LMCAS_KERNEL_API Outcome<Result> retain_assumptions(const Expression &input, Result result, Context &context);
 
 /* Default symbols are defined finite complex scalars; SymbolDomain::Value
  * symbols are defined arbitrary values without a fixed shape or scalar domain.
@@ -96,6 +107,16 @@ LMCAS_KERNEL_API Outcome<Proof> query(const Expression &expression, Property pro
  * use one; without it they describe the declared subject's range. Pointwise
  * Finite does not imply Bounded, including when Finite is an explicit hypothesis. */
 LMCAS_KERNEL_API Outcome<Proof> query(const Condition &condition, Context &context);
+/** Check prerequisites in order against the active hypotheses, never adding
+ * them as facts. Return the first non-Proven verdict, or Proven for success. */
+LMCAS_KERNEL_API Outcome<Verdict> check_conditions(const std::vector<Condition> &conditions, Context &context);
+/** Resolve a proof for unconditional use. If any prerequisite (including its
+ * own prerequisites) is false or unknown, the conclusion is Undetermined. */
+LMCAS_KERNEL_API Outcome<Verdict> resolve(const Proof &proof, Context &context);
+/** Apply the prerequisites of an input value to a query about that value.
+ * Keep the query's own conditions when the input is valid; otherwise return
+ * Undetermined. Execution failures propagate independently of the verdict. */
+LMCAS_KERNEL_API Outcome<Proof> conditioned(Proof proof, const std::vector<Condition> &premises, Context &context);
 /* Proves the element domain of vectors, matrices and tensors, including held
  * arithmetic and matrix exponential results. Operand domains are not element
  * domains: closure rules and simplification establish the result domain.
@@ -108,6 +129,10 @@ LMCAS_KERNEL_API Outcome<Proof> elements_in_domain(Expression value, NumberDomai
  * arithmetic. Empty means no enclosure is proved. Symbolic endpoints remain
  * explicit; an enclosure is not by itself a uniform Bounded proof. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> bounds(const Expression &expression, Context &context);
+/** Collect exact finite scalar terms and factors without distributing products
+ * or introducing premises. Ordered approximations, bindings, quantities and
+ * non-scalar graphs are left intact. */
+LMCAS_KERNEL_API Outcome<Expression> normalize(Expression expression, Context &context);
 LMCAS_KERNEL_API Outcome<Result> simplify(const Expression &expression, Context &context);
 LMCAS_KERNEL_API Outcome<Result> formal_simplify(const Expression &expression, Context &context);
 /* Equality is on the stated common domain, not a claim that both operands
@@ -126,9 +151,10 @@ LMCAS_KERNEL_API Outcome<Periodicity> periodicity(
 
 } // namespace semantics
 
-/* create() extends the active hypotheses strictly. Immutable scope layers can
- * shadow inherited property families and dependent relation roots; contradictions
- * within one layer still fail with ConflictingRules. */
+/* create() strictly conjoins the active hypotheses. Across immutable layers,
+ * a typed declaration replaces its family only for the same explicit subject
+ * and functional interval. Propositions always conjoin; only variable binders
+ * hide hypotheses mentioning a coordinate. Contradictions fail with ConflictingRules. */
 class Assumptions {
 public:
     LMCAS_KERNEL_API static Outcome<std::shared_ptr<const Assumptions>> create(

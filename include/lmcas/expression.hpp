@@ -73,6 +73,8 @@ public:
     explicit operator bool() const noexcept { return static_cast<bool>(node_); }
 
     LMCAS_KERNEL_API ExpressionKind kind() const noexcept;
+    /** True if a binding or deferred numeric operation remains anywhere in this graph. */
+    LMCAS_KERNEL_API bool has_pending_operation() const noexcept;
     /* Empty when branch selection is needed to determine the shape. */
     LMCAS_KERNEL_API std::optional<Shape> shape() const noexcept;
     LMCAS_KERNEL_API std::int64_t precision() const noexcept;

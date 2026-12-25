@@ -6,12 +6,14 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include <utility>
 
 #include <lmcas/export.hpp>
 #include <lmcas/outcome.hpp>
 
 namespace lmcas {
 class Assumptions;
+namespace semantics::detail { class ScopedFacts; struct SemanticAccess; }
 namespace detail { class Execution; class AssumptionScope; class NodeBudgetScope; struct UnitAccess; struct UnitRegistry; }
 
 /* Defaults permit all representable counts. Callers may supply finite limits;
@@ -45,6 +47,14 @@ struct NumericalPolicy {
  * NumericalPolicy.precision selects numeric algorithm work; scalar arithmetic
  * derives local precision from its participating approximate operands. */
 class Context {
+    // Each explicit entry owns its fact chain, even when it reuses the same snapshot.
+    struct Environment {
+        std::shared_ptr<const Assumptions> assumptions;
+        const detail::AssumptionScope *scope = nullptr;
+        const semantics::detail::ScopedFacts *facts = nullptr;
+        bool matching_hypothesis = false;
+        bool querying_endpoint = false;
+    };
 public:
     LMCAS_KERNEL_API explicit Context(Budget budget = {}, NumericalPolicy numerical = {},
         std::shared_ptr<const Assumptions> assumptions = {}) noexcept;
@@ -55,7 +65,25 @@ public:
 
     const Budget &budget() const noexcept { return budget_; }
     const NumericalPolicy &numerical() const noexcept { return numerical_; }
-    const Assumptions *assumptions() const noexcept { return assumptions_.get(); }
+    const Assumptions *assumptions() const noexcept { return environment_->assumptions.get(); }
+
+    // Replacing a snapshot must also hide closures derived from the old roots.
+    class AssumptionOverride {
+    public:
+        AssumptionOverride(Context &context, std::shared_ptr<const Assumptions> snapshot) noexcept
+            : context_(context), previous_(context.environment_), environment_{std::move(snapshot)} {
+            context_.environment_ = &environment_;
+        }
+        ~AssumptionOverride() { context_.environment_ = previous_; }
+        AssumptionOverride(const AssumptionOverride &) = delete;
+        AssumptionOverride &operator=(const AssumptionOverride &) = delete;
+
+    private:
+        Context &context_;
+        Environment *previous_;
+        Environment environment_;
+    };
+
     std::size_t steps_used() const noexcept { return steps_; }
     std::uint32_t numeric_status() const noexcept { return numeric_status_; }
     void cancel() noexcept { cancelled_.store(true, std::memory_order_release); }
@@ -64,14 +92,15 @@ public:
 private:
     friend class detail::Execution;
     friend class detail::AssumptionScope;
+    friend struct semantics::detail::SemanticAccess;
     friend class detail::NodeBudgetScope;
     friend struct detail::UnitAccess;
     Budget budget_;
     NumericalPolicy numerical_;
     std::thread::id owner_;
-    std::shared_ptr<const Assumptions> assumptions_;
+    Environment root_;
+    Environment *environment_ = &root_;
     std::shared_ptr<detail::UnitRegistry> units_;
-    const detail::AssumptionScope *scope_ = nullptr;
     std::atomic<bool> cancelled_{false};
     std::size_t steps_ = 0;
     std::size_t depth_ = 0;

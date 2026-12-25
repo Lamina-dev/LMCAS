@@ -40,13 +40,33 @@ LMCAS_KERNEL_API std::uint64_t structural_hash(const SymbolicFunction &function)
 LMCAS_KERNEL_API Outcome<Expression> apply(const SymbolicFunction &function,
                                            std::vector<Expression> arguments, Context &context);
 
+/** Ei takes the principal value on real negative inputs; E1 and Ci use the
+ * principal logarithm. Li is the unshifted Ei(log(z)). For a complex argument
+ * on a cut, the sign of its imaginary zero selects the bank. EllipticE and
+ * EllipticK take the parameter m (the square of the modulus).
+ * BesselJ(n,z) is entire in z for a fixed integer n. Numerical evaluation
+ * uses real arguments. Factorial(n) and Binomial(n,k) take nonnegative
+ * integers; Binomial(n,k) is zero for k > n.
+ * Rising(x,n) and Falling(x,n) multiply x +/- j for 0 <= j < n,
+ * with finite x and nonnegative integer n. Empty products are one.
+ * JacobiP(n,a,b,x) is the degree-index n Jacobi polynomial, continued
+ * polynomially in both parameters, including negative integers.
+ * EllipticF(phi,m), EllipticEIncomplete(phi,m) and EllipticPi(n,phi,m)
+ * use radians and the real integration path from zero to phi.
+ * root_of(k,c0,...,c[n-1]) selects sheet k of z^n + sum(c[i]*z^i).
+ * The index is zero based. Specialization to rationals uses solve::polynomial
+ * order with repetitions. Derivatives follow the local simple-root germ,
+ * not a globally continuous ordering of the sheets. */
 enum class Function {
     Sin, Cos, Exp, Ln, Log10, Sqrt, Abs, Asin, Acos, Atan,
     Tan, Cot, Sec, Csc, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Expm1, Log1p,
     RealPart, ImagPart, Conjugate, Arg,
     Erf, Erfc, Ei, Si, Ci, Li, Gamma, LogGamma, Digamma, Beta,
     LambertW, LambertWMinusOne, Atan2, Max, Min, Sign, Floor, Ceil, Round, Log, Remainder,
-    Zeta, EllipticE, EllipticK,
+    Zeta, EllipticE, EllipticK, E1,
+    RootOf,
+    BesselJ, Factorial, Binomial, Rising, Falling,
+    EllipticF, EllipticEIncomplete, EllipticPi, JacobiP,
 };
 
 struct FunctionInfo {

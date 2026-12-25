@@ -21,11 +21,21 @@ namespace lmcas {
  * interval(lower,upper,lower_closed,upper_closed) uses flags 0 or 1.
  * interval_union(interval,...) flattens structural interval unions.
  * number_domain("Z"|"Q"|"R"|"C"|"Expr") constructs a domain set.
- * Registered unary calls: sin, cos, exp, ln, log10, sqrt, abs.
- * Identifiers match [A-Za-z_][A-Za-z_0-9]*. Undeclared calls return UnknownName.
+ * Identifiers match [A-Za-z_][A-Za-z_0-9]*. Bare pi, e, phi and I denote
+ * mathematical constants; i is an ordinary symbol. Use symbol("pi") to
+ * name a variable explicitly. A binder shadows constants only in its body.
+ * log(x) is ln(x); log(x,base) uses the public change-of-base convention.
+ * Registered calls also accept re, im, conj, Si, Ci, Ei, E1, lgamma and
+ * lambert_w_negative_one. pow, exp2, log2 and evalf(value,precision[,mode])
+ * use the math interface; evalf defaults to "final", not "step".
+ * Undeclared calls return UnknownName; invalid arities return InvalidArgument.
  * Display is presentation only; use encode/decode for persistence. */
 LMCAS_KERNEL_API Outcome<Expression> parse(std::string_view text, Context &context);
 LMCAS_KERNEL_API Outcome<std::string> display(const Expression &value, Context &context);
+
+/* WithPrecision marks each stored approximation with its decimal working precision. */
+enum class DisplayStyle { Plain, WithPrecision };
+LMCAS_KERNEL_API Outcome<std::string> display(const Expression &value, Context &context, DisplayStyle style);
 
 /* LMCAS-GRAPH/1; identifies a schema, not a product release.
  * frame := canonical_unsigned_decimal ':' bytes_of_that_length
