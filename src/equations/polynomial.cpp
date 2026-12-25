@@ -1,7 +1,7 @@
 #include <lmcas/solve.hpp>
 
-#include "algebraic_internal.hpp"
-#include "polynomial_internal.hpp"
+#include "algebra/algebraic_root.hpp"
+#include "algebra/polynomial_internal.hpp"
 
 namespace lmcas::algebra::polynomial_detail {
 namespace {
@@ -39,13 +39,16 @@ std::vector<Expression> component_roots(Coefficients coefficients, RootDomain do
 }
 } // namespace
 
-std::vector<solve::PolynomialRoot> PolynomialWork::roots(Coefficients values, RootDomain domain) {
+std::vector<solve::PolynomialRoot> PolynomialWork::roots(Coefficients values, RootDomain domain,
+                                                         bool monic_square_free) {
     std::vector<solve::PolynomialRoot> result;
-    square_free_factors(std::move(values), [&](Coefficients factor, std::size_t multiplicity) {
+    const auto append = [&](Coefficients factor, std::size_t multiplicity) {
         auto points = component_roots(std::move(factor), domain, *this);
         storage(sum(result.size(), points.size()));
         for (auto &point : points) result.push_back({std::move(point), multiplicity});
-    });
+    };
+    if (monic_square_free) append(std::move(values), 1);
+    else square_free_factors(std::move(values), append);
     return result;
 }
 } // namespace lmcas::algebra::polynomial_detail

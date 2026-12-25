@@ -1,15 +1,20 @@
 #include <lmcas/transcendental.hpp>
 #include <lmcas/transcendental_factor.hpp>
 #include <lmcas/functions.hpp>
+#include <lmcas/numbers.hpp>
 #include <lmcas/polynomial.hpp>
 #include <lmcas/relations.hpp>
 #include <lmcas/rules.hpp>
 #include <lmcas/sets.hpp>
 #include <lmcas/solve.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "parametric_roots.hpp"
+#include "core/expression_internal.hpp"
+#include "numeric/rounding_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
+
+#include <algorithm>
 
 namespace lmcas::solve {
 namespace {
@@ -45,7 +50,7 @@ public:
         try {
             exact_tree(source_);
             const auto equation = equality ?
-                arithmetic(Kind::Subtract, child(source_, 0), child(source_, 1)) : source_;
+                take(subtract(child(source_, 0), child(source_, 1), context())) : source_;
             result = solve(equation);
             finish(result, equation);
         } catch (const Unresolved &) { result = preimage(); }
@@ -128,9 +133,52 @@ private:
             take(relations::relation(RelationOp::Equal, source_, zero_, context()));
         return RealPreimage{variable_, std::move(predicate)};
     }
-    RealSolutions point(Expression value, std::vector<Condition> conditions = {}) {
+    RealSolutions point(Expression value, std::vector<Condition> conditions = {}, std::size_t order = 1) {
         if (!append(conditions, {value, Property::Real})) return NoRealSolutions{};
-        return RealSolutionFamilies{{{std::move(value), {}, std::move(conditions)}}};
+        return RealSolutionFamilies{{{std::move(value), {}, std::move(conditions), order}}};
+    }
+    RealSolutions scale_orders(RealSolutions result, std::size_t factor) {
+        if (factor == 1) return result;
+        if (auto *families = std::get_if<RealSolutionFamilies>(&result)) {
+            for (auto &root : families->values) {
+                if (factor && root.multiplicity > std::numeric_limits<std::size_t>::max() / factor)
+                    throw Failure{ErrorCode::NumericalRange, "root multiplicity overflow"};
+                root.multiplicity *= factor;
+            }
+        }
+        return result;
+    }
+    RealSolutions product(const Expression &a, const Expression &b) {
+        auto left = guarded(solve(a), {{b, Property::Finite}});
+        auto right = guarded(solve(b), {{a, Property::Finite}});
+        auto *first = std::get_if<RealSolutionFamilies>(&left);
+        auto *second = std::get_if<RealSolutionFamilies>(&right);
+        if (first && second) {
+            coalesce(*first);
+            coalesce(*second);
+            // Only independent factors add orders. Two inverse branches that
+            // describe the same point are not two factors of the equation.
+            for (auto &x : first->values) {
+                if (!x.integer_parameters.empty()) continue;
+                for (auto &y : second->values) {
+                    step();
+                    if (!y.integer_parameters.empty()) {
+                        x.multiplicity = 0;
+                        continue;
+                    }
+                    if (equal(x.value, y.value)) {
+                        if (x.multiplicity > std::numeric_limits<std::size_t>::max() - y.multiplicity)
+                            throw Failure{ErrorCode::NumericalRange, "root multiplicity overflow"};
+                        const bool unconditional = x.conditions.empty() && y.conditions.empty();
+                        x.multiplicity = y.multiplicity = unconditional && x.multiplicity && y.multiplicity ?
+                            x.multiplicity + y.multiplicity : 0;
+                    } else if (!proven(arithmetic(Kind::Subtract, x.value, y.value), Property::Nonzero)) {
+                        x.multiplicity = y.multiplicity = 0;
+                    }
+                }
+            }
+        }
+        return unite(std::move(left), std::move(right));
     }
     IntervalCase intervals(const std::vector<Inequality> &constraints) {
         auto result = take(inequalities(constraints, variable_, context()));
@@ -204,6 +252,10 @@ private:
                     // A held zero multiple retains all original rational poles.
                     subject = take(multiply(zero_, subject, context()));
                     break;
+                case Property::Zero:
+                    take(execution_.terms(constraints.size() + 1));
+                    constraints.push_back({subject, Relation::LessEqual});
+                    break;
                 case Property::Nonnegative: break;
                 case Property::Positive: relation = Relation::Greater; break;
                 default: throw Unresolved{};
@@ -237,6 +289,11 @@ private:
                     valid = false;
                     break;
                 }
+                // A family needs the original denominator in scope when checking
+                // definedness, before its integer index has been instantiated.
+                if (it->integer_parameters.empty() && (bound.value().property == Property::Nonzero ||
+                    bound.value().property == Property::Zero || bound.value().property == Property::Positive))
+                    bound.value().subject = normal(bound.value().subject);
                 if (!append(it->conditions, std::move(bound).value())) { valid = false; break; }
             }
             if (valid) ++it; else it = families->values.erase(it);
@@ -269,7 +326,7 @@ private:
             result.values.reserve(finite.roots.size());
             for (auto &root : finite.roots) {
                 step();
-                result.values.push_back({std::move(root.value), {}, finite.conditions});
+                result.values.push_back({std::move(root.value), {}, finite.conditions, root.multiplicity});
             }
             return result;
         }
@@ -286,20 +343,21 @@ private:
             if (nonzero == Verdict::Disproven) return AllRealSolutions{std::move(conditions)};
             throw Unresolved{};
         }
-        if (c.size() > 3 || !proven(c.back(), Property::Nonzero)) throw Unresolved{};
-        if (c.size() == 2) return point(arithmetic(Kind::Divide, negative(c[0]), c[1]), std::move(conditions));
-        for (const auto &coefficient : c) if (!proven(coefficient, Property::Real)) throw Unresolved{};
-        const auto discriminant = arithmetic(Kind::Subtract, arithmetic(Kind::Multiply, c[1], c[1]),
-            arithmetic(Kind::Multiply, small(4), arithmetic(Kind::Multiply, c[2], c[0])));
-        if (!append(conditions, {discriminant, Property::Nonnegative}))
-            return NoRealSolutions{std::move(conditions)};
-        detail::AssumptionScope scope(context(), conditions);
-        const auto root = function(Function::Sqrt, discriminant);
-        const auto denominator = arithmetic(Kind::Multiply, small(2), c[2]);
-        auto first = point(arithmetic(Kind::Divide, arithmetic(Kind::Add, negative(c[1]), root), denominator), conditions);
-        if (equal(root, zero_)) return first;
-        return unite(std::move(first), point(arithmetic(Kind::Divide,
-            arithmetic(Kind::Subtract, negative(c[1]), root), denominator), conditions));
+        if (c.size() == 2 && proven(c[1], Property::Nonzero))
+            return point(arithmetic(Kind::Divide, negative(c[0]), c[1]), std::move(conditions));
+        if (c.size() != 3) throw Unresolved{};
+        auto cases = take(parametric_detail::real_quadratic(c, conditions, context()));
+        if (!cases) throw Unresolved{};
+        RealSolutionFamilies result;
+        for (auto &item : *cases) {
+            if (item.all) throw Unresolved{};
+            for (auto &root : item.roots) {
+                take(execution_.terms(result.values.size() + 1));
+                result.values.push_back({std::move(root), {}, item.conditions, item.multiplicity});
+            }
+        }
+        if (result.values.empty()) return NoRealSolutions{std::move(conditions)};
+        return result;
     }
     RealSolutions trigonometric(Function fn, const Expression &inner, const Expression &target) {
         const auto polynomial = coefficients(inner, variable_);
@@ -380,18 +438,27 @@ private:
             if (!depends(b)) return invert(a, arithmetic(left.kind() == Kind::Add ? Kind::Subtract : Kind::Add, right, b));
             if (!depends(a)) return invert(b, left.kind() == Kind::Add ?
                 arithmetic(Kind::Subtract, right, a) : arithmetic(Kind::Subtract, a, right));
+            if (left.kind() == Kind::Add && same(right, zero_)) {
+                for (std::size_t i = 0; i < 2; ++i) {
+                    const auto exponential = child(left, i), other = child(left, 1 - i);
+                    if (exponential.function() == Function::Exp && equal(child(exponential, 0), other) &&
+                        proven(other, Property::Real))
+                        return invert(other, negative(function(Function::LambertW, one_)));
+                }
+            }
         }
         if (left.kind() == Kind::Multiply) {
             auto a = child(left, 0), b = child(left, 1);
             if (depends(a)) std::swap(a, b);
             if (!depends(a) && proven(a, Property::Finite) && proven(a, Property::Nonzero))
                 return invert(b, arithmetic(Kind::Divide, right, a));
+            if (auto result = lambert(left, right)) return std::move(*result);
         }
         if (left.kind() == Kind::Divide && !depends(child(left, 1)) &&
             proven(child(left, 1), Property::Finite) && proven(child(left, 1), Property::Nonzero))
             return invert(child(left, 0), arithmetic(Kind::Multiply, right, child(left, 1)));
         if (left.kind() == Kind::Power && proven(child(left, 1), Property::Divergent)) {
-            if (equal(right, one_)) return invert(child(left, 0), one_);
+            if (equal(right, one_)) return scale_orders(invert(child(left, 0), one_), 0);
             if (proven(right, Property::Finite) && proven(right, Property::Nonzero) &&
                 proven(arithmetic(Kind::Subtract, right, one_), Property::Nonzero)) return NoRealSolutions{};
             throw Unresolved{};
@@ -408,6 +475,13 @@ private:
                     function(Function::Ln, right), function(Function::Ln, child(left, 0))));
             }();
             return guarded(std::move(result), conditions);
+        }
+        if ((left.function() == Function::Log || left.function() == Function::Log10) &&
+            proven(right, Property::Real)) {
+            const auto base = left.function() == Function::Log ? child(left, 1) : small(10);
+            if (!depends(base) && proven(base, Property::Positive) &&
+                proven(arithmetic(Kind::Subtract, base, one_), Property::Nonzero))
+                return invert(child(left, 0), arithmetic(Kind::Power, base, right));
         }
         if (left.child_count() == 1 && left.function()) {
             const auto fn = *left.function();
@@ -446,6 +520,15 @@ private:
         auto result = solve(arithmetic(Kind::Subtract, inner, rhs));
         if (fn == Function::Abs && !equal(target, zero_))
             result = unite(std::move(result), solve(arithmetic(Kind::Add, inner, target)));
+        // Squaring a radical equation or splitting an absolute value preserves
+        // local order only off the branch point.
+        if (auto *families = std::get_if<RealSolutionFamilies>(&result)) {
+            for (auto &entry : families->values) {
+                if (!entry.multiplicity) continue;
+                const auto at = take(substitute(target, take(rule(variable_, entry.value, context())), context()));
+                if (!proven(at, Property::Nonzero)) entry.multiplicity = 0;
+            }
+        }
         return guarded(std::move(result), conditions);
     }
     std::optional<RealSolutions> isolate(const Expression &value, const Expression &target) {
@@ -477,33 +560,44 @@ private:
         }
         return {};
     }
-    std::optional<RealSolutions> lambert(const Expression &value) {
-        if (value.kind() == Kind::Add) {
-            for (std::size_t i = 0; i < 2; ++i) {
-                const auto exponential = child(value, i), other = child(value, 1 - i);
-                if (exponential.function() == Function::Exp && equal(child(exponential, 0), other) &&
-                    proven(other, Property::Real))
-                    return invert(other, negative(function(Function::LambertW, one_)));
-            }
-        }
-        Expression product = value, target = zero_;
-        if (value.kind() == Kind::Add || value.kind() == Kind::Subtract) {
-            const auto a = child(value, 0), b = child(value, 1);
-            if (!depends(b)) { product = a; target = value.kind() == Kind::Add ? negative(b) : b; }
-            else if (!depends(a)) { product = b; target = value.kind() == Kind::Add ? negative(a) : a; }
-        }
-        if (product.kind() != Kind::Multiply) return {};
+    std::optional<RealSolutions> lambert(const Expression &product, Expression target) {
         for (std::size_t i = 0; i < 2; ++i) {
-            const auto exponential = child(product, i), inner = child(product, 1 - i);
-            if (exponential.function() != Function::Exp || !equal(child(exponential, 0), inner) ||
-                !proven(inner, Property::Real) || !proven(target, Property::Real)) continue;
+            const auto exponential = child(product, i);
+            if (exponential.function() != Function::Exp) continue;
+            auto inner = child(product, 1 - i);
+            const auto exponent = child(exponential, 0);
+            if (!proven(inner, Property::Real) || !proven(target, Property::Real)) continue;
+            if (!equal(exponent, inner)) {
+                // For u = ax+b and v = cx+d, put t = (c/a)u so v-t is constant.
+                const auto u = affine(inner, variable_), v = affine(exponent, variable_);
+                if (!u || !v || !proven(exponent, Property::Real) ||
+                    !proven((*u)[1], Property::Nonzero) || !proven((*v)[1], Property::Nonzero)) continue;
+                const auto scale = arithmetic(Kind::Divide, (*v)[1], (*u)[1]);
+                const auto shift = arithmetic(Kind::Multiply, scale, (*u)[0]);
+                const auto adjust = function(Function::Exp, arithmetic(Kind::Subtract, shift, (*v)[0]));
+                target = arithmetic(Kind::Multiply, arithmetic(Kind::Multiply, scale, target), adjust);
+                inner = arithmetic(Kind::Add, arithmetic(Kind::Multiply, (*v)[1], variable_), shift);
+            }
+            const auto principal = function(Function::LambertW, target);
+            const auto minus_one = negative(one_);
+            // The two real inverse branches meet at the unique critical point
+            // of t*exp(t). Its second derivative there is nonzero.
+            if (same(principal, minus_one))
+                return scale_orders(invert(inner, minus_one), 2);
+            const auto offset = arithmetic(Kind::Add, principal, one_);
+            std::size_t order = proven(offset, Property::Positive) ? 1 : 0;
             std::vector<Condition> conditions;
-            const auto boundary = arithmetic(Kind::Add, target, function(Function::Exp, negative(one_)));
-            if (!append(conditions, {boundary, Property::Nonnegative})) return RealSolutions{NoRealSolutions{}};
+            if (!order) {
+                if (property(principal, Property::Real) == Verdict::Disproven) return RealSolutions{NoRealSolutions{}};
+                const auto boundary = arithmetic(Kind::Add, target, function(Function::Exp, minus_one));
+                if (equal(boundary, zero_)) return scale_orders(invert(inner, minus_one), 2);
+                if (proven(boundary, Property::Positive)) order = 1;
+                if (!append(conditions, {boundary, Property::Nonnegative})) return RealSolutions{NoRealSolutions{}};
+            }
             RealSolutions result = NoRealSolutions{};
             {
                 detail::AssumptionScope scope(context(), conditions);
-                result = invert(inner, function(Function::LambertW, target));
+                result = invert(inner, principal);
             }
             result = guarded(std::move(result), conditions);
             if (append(conditions, {target, Property::Nonnegative, false})) {
@@ -513,7 +607,7 @@ private:
                 }();
                 result = unite(std::move(result), guarded(std::move(second), conditions));
             }
-            return result;
+            return scale_orders(std::move(result), order);
         }
         return {};
     }
@@ -547,7 +641,14 @@ private:
             throw Unresolved{};
         }
         if (!on_domain(exponent, Property::Finite)) throw Unresolved{};
-        if (proven(exponent, Property::Positive)) return solve(base);
+        if (proven(exponent, Property::Positive)) {
+            std::size_t order = 0;
+            if (proven(exponent, Property::Integer)) {
+                const auto integer = take(numbers::to_uint64(exponent, context()));
+                if (integer && *integer <= std::numeric_limits<std::size_t>::max()) order = *integer;
+            }
+            return scale_orders(solve(base), order);
+        }
         if (proven(base, Property::Divergent)) {
             if (proven(base, Property::Positive)) return intervals({{exponent, Relation::Less}});
             if (!proven(base, Property::Negative)) throw Unresolved{};
@@ -561,21 +662,286 @@ private:
         if (!on_domain(base, Property::Finite)) return {};
         if (proven(base, Property::Nonzero)) return NoRealSolutions{};
         if (on_domain(exponent, Property::Real))
-            return guarded(solve(base), {{exponent, Property::Positive}});
+            return guarded(scale_orders(solve(base), 0), {{exponent, Property::Positive}});
         return {};
     }
+    struct Term { Expression coefficient, atom; };
+
+    bool collect(const Expression &value, const Expression &scale, std::vector<Term> &terms, Expression &constant) {
+        detail::Recursion recursion(execution_);
+        if (!recursion) throw recursion.error();
+        step();
+        const auto kind = value.kind();
+        if (kind == Kind::Add || kind == Kind::Subtract || kind == Kind::NaryAdd) {
+            for (std::size_t i = 0; i < value.child_count(); ++i)
+                if (!collect(child(value, i), i && kind == Kind::Subtract ? negative(scale) : scale,
+                             terms, constant)) return false;
+            return true;
+        }
+        if (kind == Kind::Negate) return collect(child(value, 0), negative(scale), terms, constant);
+        if (!depends(value)) {
+            constant = arithmetic(Kind::Add, constant, arithmetic(Kind::Multiply, scale, value));
+            return true;
+        }
+        if (kind == Kind::NaryMultiply) {
+            auto factor = scale;
+            std::optional<Expression> other;
+            for (std::size_t i = 0; i < value.child_count(); ++i) {
+                auto item = child(value, i);
+                if (const auto n = item.number_properties(); n && n->finite && !n->zero)
+                    factor = arithmetic(Kind::Multiply, factor, item);
+                else if (!other) other = std::move(item);
+                else return false;
+            }
+            return other && collect(*other, factor, terms, constant);
+        }
+        if (kind == Kind::Multiply || kind == Kind::Divide) {
+            auto factor = child(value, 1), other = child(value, 0);
+            if (kind == Kind::Multiply && !factor.number_properties()) std::swap(factor, other);
+            const auto n = factor.number_properties();
+            if (!n || !n->finite || n->zero) return false;
+            return collect(other, arithmetic(kind, scale, factor), terms, constant);
+        }
+        if (kind != Kind::Call && kind != Kind::Power) return false;
+        take(execution_.terms(terms.size() + 1));
+        terms.push_back({scale, value});
+        return true;
+    }
+
+    std::optional<RealSolutions> paired(const Term &a, const Term &b) {
+        const auto fn = a.atom.function(), other = b.atom.function();
+        if (!fn || !other) return {};
+        const bool sum = same(a.coefficient, b.coefficient);
+        if (!sum && !same(a.coefficient, negative(b.coefficient))) return {};
+        const auto u = child(a.atom, 0);
+        auto v = child(b.atom, 0);
+        if (*fn == Function::Tan && fn == other && proven(u, Property::Real) && proven(v, Property::Real)) {
+            auto phase = arithmetic(sum ? Kind::Add : Kind::Subtract, u, v);
+            return guarded(trigonometric(Function::Sin, phase, zero_), {
+                {function(Function::Cos, u), Property::Nonzero}, {function(Function::Cos, v), Property::Nonzero}});
+        }
+        if ((*fn != Function::Sin && *fn != Function::Cos) ||
+            (*other != Function::Sin && *other != Function::Cos)) return {};
+        if (!proven(u, Property::Real) || !proven(v, Property::Real)) return {};
+        if (fn != other) {
+            const auto half_pi = arithmetic(Kind::Divide, function(Function::Acos, negative(one_)), small(2));
+            v = arithmetic(Kind::Subtract, half_pi, v);
+        }
+        const auto half_sum = arithmetic(Kind::Divide, arithmetic(Kind::Add, u, v), small(2));
+        const auto half_difference = arithmetic(Kind::Divide, arithmetic(Kind::Subtract, u, v), small(2));
+        const auto first = sum ? *fn : *fn == Function::Sin ? Function::Cos : Function::Sin;
+        const auto second = sum ? Function::Cos : Function::Sin;
+        return unite(trigonometric(first, half_sum, zero_), trigonometric(second, half_difference, zero_));
+    }
+
+    RealSolutions steps(const Expression &value) {
+        if (auto cells = take(floor_partition(value, variable_, context()))) {
+            if (cells->size() == 1)
+                return cells->front().value.number_properties()->zero ?
+                    RealSolutions{AllRealSolutions{}} : RealSolutions{NoRealSolutions{}};
+            const auto parameter = take(detail::fresh_variable("k", {&source_, &variable_}, execution_));
+            const auto offset = arithmetic(Kind::Multiply, cells->back().upper, parameter);
+            RealSolutionFamilies roots;
+            for (const auto &cell : *cells) {
+                if (!cell.value.number_properties()->zero) continue;
+                if (!same(cell.lower, cell.upper)) throw Unresolved{};
+                roots.values.push_back({arithmetic(Kind::Add, offset, cell.lower), {parameter}, {}, 0});
+            }
+            if (roots.values.empty()) return NoRealSolutions{};
+            return roots;
+        }
+        auto region = intervals({{value, Relation::GreaterEqual}, {value, Relation::LessEqual}});
+        RealSolutionFamilies roots;
+        for (std::size_t i = 0; i < region.intervals.child_count(); ++i) {
+            const auto span = child(region.intervals, i);
+            if (!same(child(span, 0), child(span, 1))) return region;
+            roots.values.push_back({child(span, 0), {}, region.conditions, 0});
+        }
+        if (roots.values.empty()) return NoRealSolutions{std::move(region.conditions)};
+        return roots;
+    }
+
+    std::optional<RealSolutions> logarithms(const std::vector<Term> &terms, const Expression &constant) {
+        if (!proven(constant, Property::Real)) return {};
+        const bool natural = terms.front().atom.function() == Function::Ln;
+        const auto base = [&](const Expression &call) {
+            return call.function() == Function::Log ? child(call, 1) : small(10);
+        };
+        const auto radix = natural ? one_ : base(terms.front().atom);
+        if (!natural && (depends(radix) || !proven(radix, Property::Positive) ||
+            !proven(arithmetic(Kind::Subtract, radix, one_), Property::Nonzero))) return {};
+        auto numerator = zero_, denominator = one_;
+        const bool negative_sum = terms.front().coefficient.number_properties()->signbit;
+        bool mixed = false;
+        for (const auto &term : terms) {
+            const auto fn = term.atom.function();
+            if (natural ? fn != Function::Ln : ((fn != Function::Log && fn != Function::Log10) ||
+                !same(radix, base(term.atom)))) return {};
+            if (!on_domain(child(term.atom, 0), Property::Real)) return {};
+            mixed |= term.coefficient.number_properties()->signbit != negative_sum;
+            const auto parts = take(numbers::rational_parts(term.coefficient, context()));
+            numerator = take(numbers::gcd(numerator, parts.numerator, context()));
+            denominator = take(numbers::lcm(denominator, parts.denominator, context()));
+        }
+        auto unit = arithmetic(Kind::Divide, numerator, denominator);
+        if (negative_sum) unit = negative(unit);
+        auto lhs = one_, rhs = one_, phase = zero_;
+        std::vector<Condition> domain;
+        for (const auto &term : terms) {
+            const auto argument = child(term.atom, 0);
+            const auto weight = arithmetic(Kind::Divide, term.coefficient, unit);
+            domain.push_back({argument, mixed ? Property::Nonzero : Property::Positive});
+            // Principal logs of negative reals contribute i*pi. Exponentiating
+            // alone would accept every even multiple of that phase.
+            if (mixed) {
+                auto twice = arithmetic(Kind::Subtract, one_, function(Function::Sign, argument));
+                phase = arithmetic(Kind::Add, phase, arithmetic(Kind::Multiply, weight, twice));
+            }
+            const bool divisor = weight.number_properties()->signbit;
+            auto &side = divisor ? rhs : lhs;
+            const auto degree = divisor ? negative(weight) : weight;
+            side = arithmetic(Kind::Multiply, side, same(degree, one_) ? argument :
+                arithmetic(Kind::Power, argument, degree));
+        }
+        if (mixed) domain.push_back({phase, Property::Zero});
+        const auto exponent = arithmetic(Kind::Divide, negative(constant), unit);
+        const auto factor = natural ? function(Function::Exp, exponent) : arithmetic(Kind::Power, radix, exponent);
+        rhs = arithmetic(Kind::Multiply, rhs, factor);
+        return guarded(solve(arithmetic(Kind::Subtract, lhs, rhs)), domain);
+    }
+
+    std::optional<RealSolutions> exponential_sum(std::vector<Term> &terms, const Expression &constant) {
+        const bool natural = terms.front().atom.function() == Function::Exp;
+        const auto base = natural ? function(Function::Exp, one_) : child(terms.front().atom, 0);
+        if (!natural && (depends(base) || !proven(base, Property::Real) || !proven(base, Property::Positive) ||
+            !proven(arithmetic(Kind::Subtract, base, one_), Property::Nonzero))) return {};
+        auto numerator = zero_, denominator = one_, lowest = zero_;
+        for (auto &term : terms) {
+            if (natural ? term.atom.function() != Function::Exp :
+                term.atom.kind() != Kind::Power || !same(child(term.atom, 0), base)) return {};
+            auto phase = affine(child(term.atom, natural ? 0 : 1), variable_);
+            if (!phase) return {};
+            const auto offset = normal((*phase)[0]), slope = normal((*phase)[1]);
+            if (!slope.number_properties() || !slope.number_properties()->finite || !proven(offset, Property::Real))
+                return {};
+            if (!same(offset, zero_))
+                term.coefficient = arithmetic(Kind::Multiply, term.coefficient, arithmetic(Kind::Power, base, offset));
+            const auto ratio = take(numbers::rational_parts(slope, context()));
+            numerator = take(numbers::gcd(numerator, ratio.numerator, context()));
+            denominator = take(numbers::lcm(denominator, ratio.denominator, context()));
+            if (take(numeric_compare(slope, lowest, context())) < 0) lowest = slope;
+            term.atom = slope;
+        }
+        if (same(numerator, zero_)) return {};
+        // t = base^(step*x) is strictly positive. Clearing negative powers
+        // shifts every exponent, including that of the constant term.
+        const auto step = arithmetic(Kind::Divide, numerator, denominator);
+        const auto t = take(detail::fresh_variable("t", {&source_, &variable_}, execution_));
+        const auto monomial = [&](const Expression &coefficient, const Expression &slope) {
+            if (same(slope, lowest)) return coefficient;
+            const auto degree = arithmetic(Kind::Divide, arithmetic(Kind::Subtract, slope, lowest), step);
+            return take(multiply(coefficient, take(power(t, degree, context())), context()));
+        };
+        auto polynomial = monomial(constant, zero_);
+        for (const auto &term : terms)
+            polynomial = take(add(polynomial, monomial(term.coefficient, term.atom), context()));
+        auto roots = take(solve::polynomial(polynomial, t, RootDomain::Real, context()));
+        if (!roots) return {};
+        RealSolutions result = NoRealSolutions{};
+        if (auto *finite = std::get_if<FinitePolynomialSolutions>(&*roots)) {
+            for (const auto &root : finite->roots) {
+                if (!proven(root.value, Property::Positive)) {
+                    if (proven(root.value, Property::Nonpositive)) continue;
+                    return {};
+                }
+                auto log = natural ? std::optional<Expression>{function(Function::Ln, root.value)} :
+                    take(detail::exact_log_image(root.value, &base, execution_));
+                if (!log) log = arithmetic(Kind::Divide, function(Function::Ln, root.value), function(Function::Ln, base));
+                result = unite(std::move(result), point(arithmetic(Kind::Divide, *log, step), {}, root.multiplicity));
+            }
+        } else if (std::holds_alternative<AllPolynomialSolutions>(*roots)) result = AllRealSolutions{};
+        return guarded(std::move(result), solve::conditions(*roots));
+    }
+
+    std::optional<RealSolutions> circular_sum(const std::vector<Term> &terms, const Expression &constant) {
+        const auto t = take(detail::fresh_variable("t", {&source_, &variable_}, execution_));
+        const auto complement = take(subtract(one_, take(power(t, small(2), context())), context()));
+        for (const auto fn : {Function::Sin, Function::Cos}) {
+            auto polynomial = constant;
+            std::optional<Expression> phase;
+            bool mixed = false, direct = false;
+            for (const auto &term : terms) {
+                const bool raised = term.atom.kind() == Kind::Power;
+                const auto call = raised ? child(term.atom, 0) : term.atom;
+                if (call.function() != Function::Sin && call.function() != Function::Cos) return {};
+                if (!phase) phase = child(call, 0);
+                else if (!same(*phase, child(call, 0))) return {};
+                auto exponent = raised ? child(term.atom, 1) : one_;
+                if (!proven(exponent, Property::PositiveInteger) || depends(exponent)) return {};
+                if (call.function() != fn) {
+                    exponent = arithmetic(Kind::Divide, exponent, small(2));
+                    if (!proven(exponent, Property::Integer)) { mixed = false; break; }
+                    mixed = true;
+                } else direct = true;
+                const auto factor = take(power(call.function() == fn ? t : complement, exponent, context()));
+                polynomial = take(add(polynomial, take(multiply(term.coefficient, factor, context())), context()));
+            }
+            if (!mixed || !direct || !proven(*phase, Property::Real)) continue;
+            auto roots = take(solve::polynomial(polynomial, t, RootDomain::Real, context()));
+            if (!roots) return {};
+            RealSolutions result = NoRealSolutions{};
+            if (auto *finite = std::get_if<FinitePolynomialSolutions>(&*roots)) {
+                const auto linear = affine(*phase, variable_);
+                for (const auto &root : finite->roots) {
+                    auto inverse = trigonometric(fn, *phase, root.value);
+                    if (linear && proven((*linear)[1], Property::Nonzero)) {
+                        if (auto *families = std::get_if<RealSolutionFamilies>(&inverse)) {
+                            const bool extremum = equal(root.value, one_) || equal(root.value, negative(one_));
+                            for (auto &branch : families->values) branch.multiplicity = extremum ? 2 : 1;
+                        }
+                    }
+                    result = unite(std::move(result), scale_orders(std::move(inverse), root.multiplicity));
+                }
+            } else if (std::holds_alternative<AllPolynomialSolutions>(*roots)) result = AllRealSolutions{};
+            return guarded(std::move(result), solve::conditions(*roots));
+        }
+        return {};
+    }
+
+    std::optional<RealSolutions> solve_sum(const Expression &value) {
+        std::vector<Term> terms;
+        auto constant = zero_;
+        if (!collect(value, one_, terms, constant) || terms.empty()) return {};
+        const auto &first = terms.front().atom;
+        if (first.function() == Function::Floor || first.function() == Function::Ceil) return steps(value);
+        if (terms.size() < 2) return {};
+        if (terms.size() == 2 && same(constant, zero_))
+            if (auto result = paired(terms[0], terms[1])) return result;
+        if (first.function() == Function::Ln || first.function() == Function::Log ||
+            first.function() == Function::Log10) return logarithms(terms, constant);
+        if (first.function() == Function::Exp || (first.kind() == Kind::Power && !depends(child(first, 0))))
+            return exponential_sum(terms, constant);
+        return circular_sum(terms, constant);
+    }
+
     RealSolutions solve(Expression value) {
         detail::Recursion recursion(execution_);
         if (!recursion) throw recursion.error();
         step();
+        const auto original = value;
         value = normal(std::move(value));
         if (!depends(value)) {
+            if (depends(original) && !proven(original, Property::Defined)) {
+                if (auto result = solve_sum(original)) return std::move(*result);
+            }
             if (!proven(value, Property::Defined)) return polynomial(value);
             const auto nonzero = property(value, Property::Nonzero);
             if (nonzero == Verdict::Proven) return NoRealSolutions{};
             if (nonzero == Verdict::Disproven) return AllRealSolutions{};
             throw Unresolved{};
         }
+        if (value.function() == Function::Floor || value.function() == Function::Ceil)
+            return steps(value);
         if (value.kind() == Kind::Divide) return quotient(child(value, 0), child(value, 1));
         if (value.kind() == Kind::Negate) return solve(child(value, 0));
         if (value.kind() == Kind::Multiply) {
@@ -583,14 +949,18 @@ private:
             if (!depends(a) || !depends(b)) {
                 try { return polynomial(value); } catch (const Unresolved &) {}
             }
-            return unite(guarded(solve(a), {{b, Property::Finite}}), guarded(solve(b), {{a, Property::Finite}}));
+            return product(a, b);
         }
         if (value.kind() == Kind::Power)
             if (auto result = power_zeros(child(value, 0), child(value, 1))) return std::move(*result);
         try { return polynomial(value); } catch (const Unresolved &) {}
-        if (auto result = lambert(value)) return std::move(*result);
         try { return invert(value, zero_); } catch (const Unresolved &) {}
         if (auto result = isolate(value, zero_)) return std::move(*result);
+        if (original.kind() == Kind::Add || original.kind() == Kind::Subtract || original.kind() == Kind::NaryAdd) {
+            try {
+                if (auto result = solve_sum(original)) return std::move(*result);
+            } catch (const Unresolved &) {}
+        }
         auto substitution = take(algebra::substitution_polynomial(value, variable_, context()));
         if (!substitution || same(substitution->atom, value))
             return intervals({{value, Relation::GreaterEqual}, {value, Relation::LessEqual}});
@@ -600,7 +970,7 @@ private:
         RealSolutions result = NoRealSolutions{};
         if (const auto *finite = std::get_if<FinitePolynomialSolutions>(&*roots)) {
             for (const auto &root : finite->roots)
-                result = unite(std::move(result), invert(substitution->atom, root.value));
+                result = unite(std::move(result), scale_orders(invert(substitution->atom, root.value), root.multiplicity));
         } else if (std::holds_alternative<AllPolynomialSolutions>(*roots)) result = AllRealSolutions{};
         result = guarded(std::move(result), solve::conditions(*roots));
         return guarded(std::move(result), substitution->conditions);
@@ -612,9 +982,12 @@ private:
                 auto &b = families.values[j];
                 step();
                 bool merged = false;
-                if (a.conditions.empty() && b.conditions.empty()) {
-                    if (a.integer_parameters.empty() && b.integer_parameters.empty()) merged = equal(a.value, b.value);
-                    else if (a.integer_parameters.size() == 1 && b.integer_parameters.size() == 1) {
+                if (a.integer_parameters.empty() && b.integer_parameters.empty()) {
+                    merged = std::equal(a.conditions.begin(), a.conditions.end(), b.conditions.begin(), b.conditions.end(),
+                        [](const auto &x, const auto &y) { return semantics::same_structure(x, y); }) &&
+                        equal(a.value, b.value);
+                } else if (a.conditions.empty() && b.conditions.empty()) {
+                    if (a.integer_parameters.size() == 1 && b.integer_parameters.size() == 1) {
                         auto first = affine(a.value, a.integer_parameters[0]);
                         auto second = affine(b.value, b.integer_parameters[0]);
                         if (first && second && equal((*first)[1], (*second)[1])) {
@@ -631,7 +1004,11 @@ private:
                         }
                     }
                 }
-                if (merged) { families.values.erase(families.values.begin() + j); j = i + 1; }
+                if (merged) {
+                    if (a.multiplicity != b.multiplicity) a.multiplicity = 0;
+                    families.values.erase(families.values.begin() + j);
+                    j = i + 1;
+                }
                 else ++j;
             }
         }

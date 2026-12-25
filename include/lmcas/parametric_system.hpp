@@ -10,6 +10,12 @@ struct ParametricCase {
 };
 struct ParametricSystemSolutions { std::vector<ParametricCase> cases; };
 
+/** Substitute simultaneous coordinate assignments into each branch, retaining
+ * local guards. Returns false if a retained row has a free coordinate. */
+LMCAS_KERNEL_API Outcome<bool> restrict_cases(std::vector<ParametricCase> &cases,
+    const std::vector<Expression> &variables, const std::vector<semantics::Condition> &restrictions,
+    bool keep_empty, Context &context);
+
 /* Equations denote zero over complex scalars. Coordinates follow the distinct
  * Symbol unknowns; an unchanged unknown is a free coordinate. Conditions may
  * constrain parameters or free coordinates and retain original poles. Cases

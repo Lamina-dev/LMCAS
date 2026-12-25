@@ -11,6 +11,8 @@ struct RealSolutionFamily {
     Expression value;
     std::vector<Expression> integer_parameters;
     std::vector<semantics::Condition> conditions;
+    /* Order at an isolated point; zero means no order was certified. */
+    std::size_t multiplicity = 0;
 };
 struct RealSolutionFamilies { std::vector<RealSolutionFamily> values; };
 struct RealPreimage {

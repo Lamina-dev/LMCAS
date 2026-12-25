@@ -5,8 +5,8 @@
 #include <lmcas/multivariate_factor.hpp>
 #include <lmcas/rules.hpp>
 
-#include "polynomial_internal.hpp"
-#include "semantics_internal.hpp"
+#include "algebra/polynomial_internal.hpp"
+#include "semantics/internal.hpp"
 #include "parametric_roots.hpp"
 
 namespace lmcas::solve {
@@ -140,9 +140,9 @@ private:
         for (const auto &condition : result.conditions()) append(conditions, condition);
         return result.expression();
     }
-    Verdict nonzero(const Expression &value) {
-        auto proof = take(semantics::query(value, Property::Nonzero, context()));
-        if (proof.conditions().empty() && proof.verdict() != Verdict::Undetermined) return proof.verdict();
+    Verdict nonzero(Expression &value) {
+        const auto verdict = parametric_detail::nonzero_test(value, execution_);
+        if (verdict != Verdict::Undetermined) return verdict;
         auto identity = take(semantics::equivalent(value, zero_, context()));
         if (identity.verdict() == Verdict::Proven && identity.conditions().empty()) return Verdict::Disproven;
         return Verdict::Undetermined;
@@ -286,11 +286,16 @@ private:
         }
         std::size_t selected = matrix.size();
         std::optional<std::size_t> uncertain;
+        auto pivot = zero_;
         for (std::size_t r = row; r < matrix.size(); ++r) {
             matrix[r][column] = normal(matrix[r][column], conditions);
-            const auto verdict = nonzero(matrix[r][column]);
+            auto subject = matrix[r][column];
+            const auto verdict = nonzero(subject);
             if (verdict == Verdict::Proven) { selected = r; break; }
-            if (verdict == Verdict::Undetermined && !uncertain) uncertain = r;
+            if (verdict == Verdict::Undetermined && !uncertain) {
+                uncertain = r;
+                pivot = std::move(subject);
+            }
             if (verdict == Verdict::Disproven) matrix[r][column] = zero_;
         }
         if (selected == matrix.size()) {
@@ -301,7 +306,6 @@ private:
             selected = *uncertain;
             auto zero_matrix = matrix;
             auto zero_conditions = conditions;
-            const auto pivot = matrix[selected][column];
             zero_matrix[selected][column] = zero_;
             append(zero_conditions, {pivot, Property::Nonzero, false});
             linear(std::move(zero_matrix), row, column, pivots, std::move(zero_conditions), ranks);
@@ -309,7 +313,8 @@ private:
         }
         if (selected != row) std::swap(matrix[selected], matrix[row]);
         for (std::size_t r = row + 1; r < matrix.size(); ++r) {
-            if (nonzero(matrix[r][column]) == Verdict::Disproven) { matrix[r][column] = zero_; continue; }
+            auto subject = matrix[r][column];
+            if (nonzero(subject) == Verdict::Disproven) { matrix[r][column] = zero_; continue; }
             auto factor = normal(take(divide(matrix[r][column], matrix[row][column], context())), conditions);
             for (std::size_t c = column + 1; c < matrix[r].size(); ++c)
                 matrix[r][c] = normal(take(subtract(matrix[r][c],
@@ -358,6 +363,7 @@ private:
                      std::vector<Condition> conditions, std::size_t target, std::size_t position) {
         step();
         const auto axis = remaining[position];
+        detail::AssumptionScope scope(context(), conditions);
         auto replacement = take(rule(unknowns_[axis], root, context()));
         auto reduced = equations;
         // The selected equation is certified by the root construction.
@@ -365,6 +371,10 @@ private:
         for (std::size_t i = 0; i < reduced.size(); ++i)
             if (i != target) reduced[i] = take(substitute(reduced[i], replacement, context()));
         auto solved = point;
+        if (component_domain_ == RootDomain::Real)
+            for (std::size_t i = 0; i < solved.size(); ++i)
+                if (!same_structure(solved[i], unknowns_[i]) && take(detail::occurs_free(solved[i], unknowns_[axis], execution_)))
+                    solved[i] = normal(take(substitute(solved[i], replacement, context())), conditions);
         solved[axis] = root;
         auto next = remaining;
         next.erase(next.begin() + static_cast<std::ptrdiff_t>(position));
@@ -431,6 +441,15 @@ private:
             }
             for (auto &factor : factors) {
                 equation = std::move(factor);
+                // A new linear direction can collapse the other rows before factorization.
+                if (active.size() == 2 && equations.size() > 1) {
+                    auto reduced = take(algebra::groebner_basis(equations, variables,
+                        algebra::MonomialOrder::Lex, context()));
+                    if (reduced) {
+                        nonlinear(reduced->polynomials(), remaining, point, conditions);
+                        continue;
+                    }
+                }
                 nonlinear(equations, remaining, point, conditions);
             }
             return true;
@@ -441,7 +460,6 @@ private:
     void project(std::vector<Expression> equations, const std::vector<Expression> &variables,
                  std::vector<std::size_t> remaining, std::vector<Expression> point,
                  std::vector<Condition> conditions) {
-        if (split_factors(equations, variables, remaining, point, conditions)) return;
         // Keep one pivot and move the other coordinates in that equation
         // to the base. The degree-drop branches below cover exceptional fibres.
         std::optional<std::size_t> pivot, target;
@@ -452,14 +470,27 @@ private:
                 auto c = take(algebra::coefficients(equations[i], variables[p],
                     algebra::CoefficientDomain::Symbolic, context()));
                 if (!c || c->coefficients.size() < 2) continue;
+                // An affine row with a constant pivot is a graph, so substitute
+                // it before choosing free coordinates or splitting factors.
+                const auto &row = c->coefficients;
+                if (component_domain_ == RootDomain::Real && row.size() == 2 &&
+                    c->conditions.empty() && row[1].number_properties()) {
+                    const auto real = take(semantics::query(row[0], Property::Real, context()));
+                    if (real.conditions().empty() && real.verdict() == Verdict::Proven) {
+                        auto root = take(divide(take(negate(row[0], context())), row[1], context()));
+                        root_branch(root, equations, remaining, point, conditions, i, p);
+                        return;
+                    }
+                }
                 if (!pivot || c->coefficients.size() - 1 < degree) {
                     pivot = p;
                     target = i;
                     degree = c->coefficients.size() - 1;
                 }
             }
-            if (degree == 1) break;
+            if (degree == 1 && component_domain_ != RootDomain::Real) break;
         }
+        if (split_factors(equations, variables, remaining, point, conditions)) return;
         if (!pivot || degree > 2) throw Unsupported{};
         const auto count = remaining.size();
         for (std::size_t p = count; p-- > 0;)
@@ -467,6 +498,23 @@ private:
                 remaining.erase(remaining.begin() + static_cast<std::ptrdiff_t>(p));
         if (remaining.size() == count) throw Unsupported{};
         nonlinear(std::move(equations), std::move(remaining), std::move(point), std::move(conditions));
+    }
+
+    bool invert_row(const std::vector<Expression> &equations, const std::vector<std::size_t> &remaining,
+                    const std::vector<Expression> &point, const std::vector<Condition> &conditions,
+                    std::size_t target, std::size_t position) {
+        auto roots = take(transcendental(equations[target], unknowns_[remaining[position]], context()));
+        if (const auto *none = std::get_if<NoRealSolutions>(&roots)) return none->conditions.empty();
+        const auto *families = std::get_if<RealSolutionFamilies>(&roots);
+        if (!families) return false;
+        for (const auto &family : families->values)
+            if (!family.integer_parameters.empty()) return false;
+        for (const auto &family : families->values) {
+            auto guards = conditions;
+            for (const auto &condition : family.conditions) append(guards, condition);
+            root_branch(family.value, equations, remaining, point, std::move(guards), target, position);
+        }
+        return true;
     }
 
     void nonlinear(std::vector<Expression> equations, std::vector<std::size_t> remaining,
@@ -480,6 +528,8 @@ private:
         for (const auto axis : remaining) variables.push_back(unknowns_[axis]);
         for (auto &equation : equations) {
             equation = normal(std::move(equation), conditions);
+            if (component_domain_ == RootDomain::Real && equation.kind() == ExpressionKind::Multiply)
+                parametric_detail::nonzero_test(equation, execution_);
             if (depends(equation, variables)) continue;
             const auto verdict = nonzero(equation);
             if (verdict == Verdict::Proven) { emit(std::move(conditions), {}); return; }
@@ -493,6 +543,7 @@ private:
         }
         if (remaining.empty()) { emit(std::move(conditions), std::move(point)); return; }
         std::optional<std::size_t> target, position;
+        std::optional<std::pair<std::size_t, std::size_t>> inverse;
         std::optional<algebra::PolynomialCoefficients> selected;
         for (std::size_t p = remaining.size(); p-- > 0;) {
             bool appears = false;
@@ -503,7 +554,16 @@ private:
                 other.erase(other.begin() + static_cast<std::ptrdiff_t>(p));
                 if (depends(equations[i], other)) continue;
                 auto c = take(algebra::coefficients(equations[i], variables[p], algebra::CoefficientDomain::Symbolic, context()));
-                if (!c || c->coefficients.size() < 2) continue;
+                if (!c) {
+                    if (component_domain_ == RootDomain::Real) inverse = std::make_pair(i, p);
+                    continue;
+                }
+                if (c->coefficients.size() < 2) {
+                    for (const auto &condition : c->conditions) append(conditions, condition);
+                    equations[i] = c->coefficients.empty() ? zero_ : c->coefficients.front();
+                    nonlinear(std::move(equations), std::move(remaining), std::move(point), std::move(conditions));
+                    return;
+                }
                 if (!selected || c->coefficients.size() < selected->coefficients.size() ||
                     (c->coefficients.size() == selected->coefficients.size() &&
                      depends(equations[*target], parameters_) && !depends(equations[i], parameters_))) {
@@ -517,6 +577,8 @@ private:
             }
         }
         if (!selected) {
+            if (inverse && invert_row(equations, remaining, point, conditions, inverse->first, inverse->second)) return;
+            if (inverse && remaining.size() == 1) throw Unsupported{};
             // A lex basis of a zero-dimensional ideal has a univariate
             // eliminant. With no eliminant at the first step we need a base.
             if (lex && !component_domain_) component_domain_ = RootDomain::Complex;
@@ -550,7 +612,20 @@ private:
         for (const auto &condition : selected->conditions) append(conditions, condition);
         auto &c = selected->coefficients;
         const auto variable = variables[*position];
-        const auto leading = c.back();
+        if (component_domain_ == RootDomain::Real && c.size() == 3) {
+            auto cases = take(parametric_detail::real_quadratic(c, conditions, context()));
+            if (cases) {
+                for (auto &item : *cases) {
+                    if (item.all) {
+                        auto reduced = equations;
+                        reduced[*target] = zero_;
+                        nonlinear(std::move(reduced), remaining, point, std::move(item.conditions));
+                    } else root_branches(item.roots, equations, remaining, point, item.conditions, *target, *position);
+                }
+                return;
+            }
+        }
+        auto leading = c.back();
         const auto verdict = nonzero(leading);
         if (verdict != Verdict::Proven) {
             auto degenerate = equations;
@@ -573,18 +648,22 @@ private:
             else if (std::holds_alternative<AllPolynomialSolutions>(*exact)) throw Unsupported{};
         } else {
             if (c.size() > 4 || (c.size() == 4 && component_domain_ == RootDomain::Real)) throw Unsupported{};
-            if (component_domain_ == RootDomain::Real && c.size() == 3) {
-                const auto product = take(multiply(c[2], c[0], context()));
-                auto discriminant = normal(take(subtract(take(multiply(c[1], c[1], context())),
-                    take(multiply(take(integer(4, context())), product, context())), context())), conditions);
-                auto proof = take(semantics::query(discriminant, Property::Nonnegative, context()));
-                if (proof.conditions().empty() && proof.verdict() == Verdict::Disproven) return;
-                if (!proof.conditions().empty() || proof.verdict() == Verdict::Undetermined)
-                    append(conditions, {std::move(discriminant), Property::Nonnegative});
-            }
             auto cases = take(parametric_detail::radical_roots(c, conditions, context()));
-            for (const auto &item : cases)
-                root_branches(item.roots, equations, remaining, point, item.conditions, *target, *position);
+            for (const auto &item : cases) {
+                if (component_domain_ != RootDomain::Real) {
+                    root_branches(item.roots, equations, remaining, point, item.conditions, *target, *position);
+                    continue;
+                }
+                detail::AssumptionScope branch(context(), item.conditions);
+                for (const auto &root : item.roots) {
+                    auto proof = take(semantics::query(root, Property::Real, context()));
+                    if (proof.conditions().empty() && proof.verdict() == Verdict::Disproven) continue;
+                    auto guards = item.conditions;
+                    if (!proof.conditions().empty() || proof.verdict() == Verdict::Undetermined)
+                        append(guards, {root, Property::Real});
+                    root_branch(root, equations, remaining, point, std::move(guards), *target, *position);
+                }
+            }
             return;
         }
         root_branches(roots, equations, remaining, point, conditions, *target, *position);
