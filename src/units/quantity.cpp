@@ -1,8 +1,8 @@
 #include <lmcas/quantity.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 #include "quantity_internal.hpp"
-#include "piecewise_internal.hpp"
+#include "semantics/piecewise_internal.hpp"
 
 namespace lmcas {
 namespace {

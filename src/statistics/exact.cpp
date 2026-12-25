@@ -1,7 +1,8 @@
 #include <lmcas/statistics.hpp>
 #include <lmcas/numbers.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/tasks_internal.hpp"
 
 namespace lmcas::statistics {
 namespace {
@@ -259,3 +260,43 @@ Outcome<Expression> matrix(MatrixStatistic statistic, Expression values, Context
     });
 }
 } // namespace lmcas::statistics
+
+namespace lmcas::probability {
+namespace {
+using semantics::Property;
+using semantics::Result;
+using semantics::detail::take;
+
+Result moment(Expression value, std::initializer_list<semantics::Condition> requirements, Context &context) {
+    std::vector<semantics::Condition> guards;
+    for (const auto &condition : requirements) {
+        auto proof = take(semantics::query(condition, context));
+        if (proof.verdict() == semantics::Verdict::Disproven && proof.conditions().empty())
+            throw Failure{ErrorCode::Domain, "invalid distribution parameters"};
+        if (proof.verdict() != semantics::Verdict::Proven || !proof.conditions().empty())
+            guards.push_back(condition);
+    }
+    const auto kind = guards.empty() ? semantics::ResultKind::Value : semantics::ResultKind::Conditional;
+    return semantics::detail::SemanticAccess::result(kind, std::move(value), std::move(guards));
+}
+} // namespace
+
+Outcome<Result> uniform_order_mean(Expression lower, Expression upper, Expression count,
+    Expression rank, Context &context) {
+    return semantics::detail::checked([&]() -> Outcome<Result> {
+        auto width = take(subtract(upper, lower, context));
+        auto gap = same_structure(count, rank) ? take(integer(0, context)) : take(subtract(count, rank, context));
+        // The rank-th point spans rank of the count+1 exchangeable spacings.
+        auto spacing = take(divide(width, take(add(count, take(integer(1, context)), context)), context));
+        auto mean = take(add(lower, take(multiply(rank, spacing, context)), context));
+        return moment(std::move(mean), {{lower, Property::Real}, {upper, Property::Real},
+            {width, Property::Positive}, {rank, Property::PositiveInteger}, {gap, Property::Natural}}, context);
+    });
+}
+
+Outcome<Result> poisson_variance(Expression rate, Context &context) {
+    return semantics::detail::checked([&]() -> Outcome<Result> {
+        return moment(rate, {{rate, Property::Real}, {rate, Property::Nonnegative}}, context);
+    });
+}
+} // namespace lmcas::probability

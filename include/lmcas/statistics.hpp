@@ -1,6 +1,6 @@
 #pragma once
 
-#include <lmcas/expression.hpp>
+#include <lmcas/semantics.hpp>
 
 namespace lmcas::statistics {
 enum class Statistic {
@@ -49,6 +49,13 @@ LMCAS_KERNEL_API Outcome<Histogram> histogram(
 } // namespace lmcas::statistics
 
 namespace lmcas::probability {
+/** Mean of the rank-th smallest of count independent uniform samples.
+ * Ranks start at one. Unproved endpoint and integer constraints are retained. */
+LMCAS_KERNEL_API Outcome<semantics::Result> uniform_order_mean(Expression lower, Expression upper,
+    Expression count, Expression rank, Context &context);
+/** Variance for a finite nonnegative Poisson rate. */
+LMCAS_KERNEL_API Outcome<semantics::Result> poisson_variance(Expression rate, Context &context);
+
 enum class Distribution { Normal, StudentT, ChiSquared, F, Gamma, Beta, Binomial, Poisson };
 enum class Operation { Density, Cumulative, Quantile };
 struct Request {

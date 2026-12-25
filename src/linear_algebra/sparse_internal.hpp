@@ -2,7 +2,7 @@
 
 #include <lmcas/sparse.hpp>
 #include <lmcas/semantics.hpp>
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 
 namespace lmcas::detail {
 struct SparseData {
@@ -93,6 +93,8 @@ inline Matrix publish(SparseData result, Execution &execution) {
     storage(sum(result.row_offsets.size(), result.values.size()), execution);
     return detail::SparseAccess::make(std::make_shared<const SparseData>(std::move(result)));
 }
+/** CSR of the transpose is CSC of the input, with sorted row indices. */
+SparseData transposed(const SparseData &input, Execution &execution);
 inline const Expression *find(const SparseData &value, std::size_t row, std::size_t column, Execution &execution) {
     auto first = value.row_offsets[row], last = value.row_offsets[row + 1];
     while (first < last) {
@@ -106,8 +108,17 @@ inline const Expression *find(const SparseData &value, std::size_t row, std::siz
 class Work {
 public:
     explicit Work(Context &context) : execution(context), zero(take(integer(0, context))) { take(execution.step()); }
+    Verdict verdict(const semantics::Proof &proof) {
+        if (proof.conditions().empty()) return proof.verdict();
+        detail::Recursion recursion(execution);
+        if (!recursion) throw recursion.error();
+        for (const auto &condition : proof.conditions())
+            if (verdict(take(semantics::query(condition, execution.context()))) != Verdict::Proven)
+                return Verdict::Undetermined;
+        return proof.verdict();
+    }
     Verdict query(const Expression &value, Property property) {
-        return take(semantics::query(value, property, execution.context())).verdict();
+        return verdict(take(semantics::query(value, property, execution.context())));
     }
     void require(const Expression &value, Property property, FailureReason reason = FailureReason::None) {
         const auto verdict = query(value, property);
@@ -117,7 +128,8 @@ public:
     Expression exact(Expression value) {
         scalar(value, execution);
         if (!value.shape()) throw Unresolved{};
-        require(value, Property::Real);
+        const auto *number = detail::number(value);
+        if (!number || !number->is_finite()) require(value, Property::Real);
         auto result = take(detail::exact_stored_entry(std::move(value), precision, execution));
         if (!result) throw Unresolved{};
         return std::move(*result);
@@ -145,26 +157,31 @@ public:
         return detail::number(result) ? std::move(result) : simplified(std::move(result));
     }
     Verdict nonzero(const Expression &value) {
-        const auto verdict = query(value, Property::Nonzero);
-        if (verdict != Verdict::Undetermined) return verdict;
-        return take(semantics::equivalent(value, zero, execution.context())).verdict() == Verdict::Proven ?
+        if (const auto *number = detail::number(value))
+            return number->is_zero() ? Verdict::Disproven : Verdict::Proven;
+        const auto answer = query(value, Property::Nonzero);
+        if (answer != Verdict::Undetermined) return answer;
+        return verdict(take(semantics::equivalent(value, zero, execution.context()))) == Verdict::Proven ?
             Verdict::Disproven : Verdict::Undetermined;
     }
     Expression finish(Expression value) {
         return precision ? take(detail::round_result(std::move(value), precision, execution)) : std::move(value);
     }
     Matrix finish(SparseData result) {
-        for (auto &entry : result.values) entry = finish(std::move(entry));
+        if (precision) for (auto &entry : result.values) entry = finish(std::move(entry));
         return publish(std::move(result), execution);
     }
-    Expression finish(std::vector<Expression> values) {
-        for (auto &entry : values) entry = finish(std::move(entry));
-        return take(vector(std::move(values), execution.context()));
+    Expression finish(std::vector<Expression> values, std::size_t rows, const Shape &shape) {
+        if (precision) for (auto &entry : values) entry = finish(std::move(entry));
+        return shape.kind == ShapeKind::Vector ? take(vector(std::move(values), execution.context())) :
+            take(matrix(rows, shape.cols, std::move(values), execution.context()));
     }
     Execution execution;
     Expression zero;
     std::int64_t precision = 0;
 };
+std::vector<Expression> right_product(const SparseData &left, const std::vector<Expression> &right,
+    std::size_t width, bool transpose, Work &work);
 template<class T, class F> Outcome<T> structural(Context &context, F &&call) {
     return detail::guarded([&]() -> Outcome<T> {
         try { Execution execution(context); take(execution.step()); return call(execution); }

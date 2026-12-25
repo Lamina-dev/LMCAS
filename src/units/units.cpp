@@ -1,6 +1,6 @@
 #include <lmcas/units.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 #include "units_internal.hpp"
 
 namespace lmcas::units {

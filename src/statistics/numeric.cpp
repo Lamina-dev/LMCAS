@@ -1,6 +1,6 @@
 #include <lmcas/statistics.hpp>
 
-#include "expression_internal.hpp"
+#include "core/number_input.hpp"
 #include <lmmc/decimal_integer.h>
 #include <lmmc/numeric_distribution.h>
 #include <lmmc/numeric_statistics.h>
@@ -9,6 +9,7 @@ namespace lmcas {
 namespace {
 using detail::Execution;
 using detail::NumberNumericAccess;
+using detail::NumericInput;
 
 template<class T> T take(Outcome<T> result) {
     if (!result) throw result.error();
@@ -17,9 +18,9 @@ template<class T> T take(Outcome<T> result) {
 void take(Outcome<void> result) { if (!result) throw result.error(); }
 
 using Real = NumberNumericAccess::Real;
+constexpr auto domain_message = "statistics requires finite real numeric values";
 Real lower(Expression value, std::int64_t precision, Execution &execution) {
-    return NumberNumericAccess::lower(std::move(value), precision, execution,
-        "statistics requires finite real numeric values");
+    return NumberNumericAccess::lower(std::move(value), precision, execution, domain_message);
 }
 std::size_t vector_size(const Expression &value, Execution &execution) {
     take(detail::measure(value, execution));
@@ -27,20 +28,6 @@ std::size_t vector_size(const Expression &value, Execution &execution) {
         throw Failure{ErrorCode::InvalidArgument, "statistics requires an explicit vector"};
     return value.child_count();
 }
-struct Input {
-    std::vector<Real> owned;
-    std::vector<lmmc_numeric_real_view_t> views;
-    Input() = default;
-    Input(const Expression &value, std::int64_t precision, Execution &execution) {
-        const auto count = value.child_count();
-        take(execution.nodes(count));
-        owned.reserve(count); views.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            owned.push_back(lower(take(value.child(i)), precision, execution));
-            views.push_back(owned.back().view());
-        }
-    }
-};
 Expression imported(const lmmc_decimal_t *value, std::int64_t precision, Execution &execution) {
     return take(detail::make_number(NumberNumericAccess::import(value, precision, execution), execution));
 }
@@ -133,13 +120,14 @@ Outcome<Expression> summarize(const Sample &sample, std::int64_t precision, Cont
                 throw Failure{ErrorCode::InvalidArgument, "paired samples require equal-sized vectors"};
             if (selected == LMMC_NUMERIC_STAT_QUANTILE && !sample.probability)
                 throw Failure{ErrorCode::InvalidArgument, "quantile requires a probability"};
-            Input x(sample.values, precision, execution), y;
-            if (paired) y = Input(*sample.paired, precision, execution);
+            NumericInput x(sample.values, precision, execution, domain_message);
+            std::optional<NumericInput> y;
+            if (paired) y.emplace(*sample.paired, precision, execution, domain_message);
             Real probability;
             if (selected == LMMC_NUMERIC_STAT_QUANTILE)
                 probability = lower(*sample.probability, precision, execution);
-            return imported(lmmc_numeric_statistic_q(selected, x.views.data(), y.views.data(), count,
-                probability.view(), &call.context), precision, call, execution);
+            return imported(lmmc_numeric_statistic_q(selected, x.data(), y ? y->data() : nullptr,
+                count, probability.view(), &call.context), precision, call, execution);
         } catch (const Failure &error) { return error; }
     });
 }
@@ -160,8 +148,8 @@ Outcome<Expression> matrix(MatrixStatistic kind, Expression observations,
                 throw Failure{ErrorCode::ResourceLimit, "statistics matrix exceeds storage limits"};
             const auto count = kind == MatrixStatistic::ColumnMean ? shape.cols : shape.cols * shape.cols;
             take(execution.nodes(count));
-            Input input(observations, precision, execution);
-            auto output = array(lmmc_numeric_statistics_matrix_q(selected, input.views.data(),
+            NumericInput input(observations, precision, execution, domain_message);
+            auto output = array(lmmc_numeric_statistics_matrix_q(selected, input.data(),
                 shape.rows, shape.cols, &call.context), count, call);
             auto values = elements(output, count, precision, execution);
             if (kind == MatrixStatistic::ColumnMean) return vector(std::move(values), context);
@@ -180,8 +168,8 @@ Outcome<Histogram> histogram(Expression observations, std::size_t bins,
             if (bins > (std::numeric_limits<std::size_t>::max() - 1) / 2)
                 throw Failure{ErrorCode::ResourceLimit, "histogram exceeds storage limits"};
             take(execution.nodes(2 * bins + 1));
-            Input input(observations, precision, execution);
-            auto output = array(lmmc_numeric_histogram_q(input.views.data(), count, bins, &call.context),
+            NumericInput input(observations, precision, execution, domain_message);
+            auto output = array(lmmc_numeric_histogram_q(input.data(), count, bins, &call.context),
                                 2 * bins + 1, call);
             auto edges = take(vector(elements(output, bins + 1, precision, execution), context));
             std::vector<std::size_t> counts;

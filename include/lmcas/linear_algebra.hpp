@@ -30,6 +30,14 @@ LMCAS_KERNEL_API Outcome<Expression> diagonal(Expression entries, Context &conte
  * negative exponents require invertibility. Intermediate powers are never rounded. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> integer_power(
     Expression matrix, std::int64_t exponent, Context &context);
+/** A^n for a scalar n proved to be a nonnegative integer. Symbolic powers
+ * use the exact spectrum; a zero eigenvalue retains the n=0 case. */
+LMCAS_KERNEL_API Outcome<std::optional<Expression>> natural_power(
+    Expression matrix, Expression exponent, Context &context);
+/** exp(t A) for a square matrix and finite scalar t. Unresolved spectral
+ * collisions give no result, never an implicit distinct-root assumption. */
+LMCAS_KERNEL_API Outcome<std::optional<Expression>> exponential(
+    Expression matrix, Expression t, Context &context);
 enum class Elementwise { Add, Subtract, Multiply, Divide, Power };
 /* Equal vector/matrix shapes or scalar broadcasting on either side. Operand order
  * is retained; defined scalar operations determine the domain, including powers.
@@ -55,8 +63,31 @@ struct RankCase {
  * A single unconditional case gives the ordinary stored-value rank. */
 LMCAS_KERNEL_API Outcome<std::optional<std::vector<RankCase>>> rank_cases(Expression matrix, Context &context);
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> rref(Expression matrix, Context &context);
+struct RowReduction {
+    Expression matrix;
+    std::vector<std::size_t> pivot_columns;
+};
+/** Reduced row echelon form and its zero-based pivot columns. Pivot
+ * selection uses the unrounded stored entries. */
+LMCAS_KERNEL_API Outcome<std::optional<RowReduction>> rref_with_pivots(Expression matrix, Context &context);
 /* Basis vectors are columns; full column rank produces an n-by-zero matrix. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> nullspace(Expression matrix, Context &context);
+struct SmithForm {
+    Expression diagonal;
+    Expression left;
+    Expression right;
+};
+/** D = U A V over the integers. U and V are unimodular; the positive
+ * diagonal entries of D form a divisibility chain followed by zeros.
+ * Integral stored values are used exactly and the factors are never rounded. */
+LMCAS_KERNEL_API Outcome<std::optional<SmithForm>> smith(Expression matrix, Context &context);
+struct HermiteForm {
+    Expression echelon;
+    Expression left;
+};
+/** Row Hermite form H = U A. U is unimodular. Pivots are positive,
+ * entries above a pivot lie in [0,pivot), and zero rows come last. */
+LMCAS_KERNEL_API Outcome<std::optional<HermiteForm>> hermite(Expression matrix, Context &context);
 /* Trace uses diagonal precision. Trace, Kronecker products and norms accept
  * defined entries; extended-real entries follow the corresponding scalar operations. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> trace(Expression matrix, Context &context);
@@ -109,6 +140,18 @@ struct JordanForm {
  * unit superdiagonals in J=form. Blocks follow first occurrence of each
  * eigenvalue, longest first. Undecided collisions or pivots give no result. */
 LMCAS_KERNEL_API Outcome<std::optional<JordanForm>> jordan(Expression matrix, Context &context);
+/** Whether the square matrix is diagonalizable over the complex numbers.
+ * Undecided eigenvalue collisions or eigenspace dimensions give no result. */
+LMCAS_KERNEL_API Outcome<std::optional<bool>> diagonalizable(Expression matrix, Context &context);
+struct PrincipalComponent {
+    Expression directions;
+    Expression variance_ratio;
+};
+/** Leading principal component of a real symmetric covariance matrix with
+ * positive trace. On ties the columns span the full leading eigenspace;
+ * the variance ratio is for any one unit direction in that space. */
+LMCAS_KERNEL_API Outcome<std::optional<PrincipalComponent>> leading_principal_component(
+    Expression covariance, Context &context);
 enum class QuadraticClassification {
     PositiveDefinite, NegativeDefinite, PositiveSemidefinite, NegativeSemidefinite, Indefinite
 };
@@ -117,6 +160,16 @@ enum class QuadraticClassification {
  * The nonempty zero form is PositiveSemidefinite; the empty form is undecided. */
 LMCAS_KERNEL_API Outcome<std::optional<QuadraticClassification>> classify_quadratic_form(
     Expression matrix, Context &context);
+struct PositiveDefinitenessRegions {
+    Expression definite;
+    Expression singular_semidefinite;
+    std::vector<semantics::Condition> conditions;
+};
+/** Parameter intervals where a real symmetric matrix is positive definite
+ * or singular positive semidefinite. The parameter ranges over the reals;
+ * unsupported coefficient inequalities give no result. */
+LMCAS_KERNEL_API Outcome<std::optional<PositiveDefinitenessRegions>> positive_definiteness_regions(
+    Expression matrix, Expression parameter, Context &context);
 /* Vectors are columns. Proven dependent columns are removed. Generic real
  * branches retain all input-domain and positive squared-norm premises. */
 LMCAS_KERNEL_API Outcome<std::optional<semantics::Result>> gram_schmidt(
@@ -141,14 +194,19 @@ LMCAS_KERNEL_API Outcome<std::optional<LinearSolution>> solve(Expression coeffic
  * solve_right(B, A) solves X A = B. Singular A is Domain. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> solve_left(Expression coefficients, Expression rhs, Context &context);
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> solve_right(Expression rhs, Expression coefficients, Context &context);
+/** Solve A X = B (or X A = B when right), using I when B is omitted.
+ * Retains unresolved entry domains and det(A) != 0 as premises. A proved
+ * singular coefficient matrix is a domain error, not a conditional result. */
+LMCAS_KERNEL_API Outcome<std::optional<semantics::Result>> solve_square(
+    Expression coefficients, std::optional<Expression> rhs, bool right, Context &context);
 /* Vector or matrix rhs; the result retains its kind and number of columns.
  * Only the active triangle participates; unit mode never reads stored diagonals.
  * A proved zero nonunit diagonal is Domain, an unproved pivot is undecided. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> solve_triangular(
     Expression coefficients, Expression rhs, bool upper, bool unit_diagonal, Context &context);
-/* Full-column-rank m-by-n coefficients (m>=n), vector or matrix rhs.
- * Solves A* A X=A* B exactly before final rounding. Rank deficiency is Domain;
- * no rank truncation or minimum-norm extension is implied. */
+/* Minimum-norm least-squares solution for any m-by-n A, including deficient
+ * and empty matrices. Each column satisfies A* (A X - B) = 0 and is orthogonal
+ * to ker(A) before final rounding. Retains the RHS kind and column count. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> least_squares(
     Expression coefficients, Expression rhs, Context &context);
 /* Factors follow the producer contracts P A=L U, Q R=A, and A=L L^T.
@@ -166,6 +224,10 @@ LMCAS_KERNEL_API Outcome<std::optional<Expression>> cholesky_solve(
  * Coefficients are computed exactly, then rounded individually at the final boundary. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> characteristic_polynomial(Expression matrix, Expression variable,
                                                                             Context &context);
+/** Monic least-degree polynomial annihilating the stored matrix. The
+ * indeterminate must be a symbol independent of the entries. */
+LMCAS_KERNEL_API Outcome<std::optional<Expression>> minimal_polynomial(
+    Expression matrix, Expression variable, Context &context);
 /* Angles and scale factors must be finite real scalars. */
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> rotation(Expression angle, Context &context);
 LMCAS_KERNEL_API Outcome<std::optional<Expression>> reflection(Expression angle, Context &context);

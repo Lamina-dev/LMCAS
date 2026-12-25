@@ -1,4 +1,5 @@
 #include "sparse_internal.hpp"
+#include <lmcas/relations.hpp>
 
 namespace lmcas::sparse {
 using namespace detail_sparse;
@@ -13,14 +14,20 @@ Outcome<std::optional<Matrix>> from_triplets(std::size_t rows, std::size_t colum
         auto &execution = work.execution;
         auto result = blank(rows, columns, execution);
         storage(sum(result.row_offsets.size(), entries.size()), execution);
+        bool sorted = true;
+        std::size_t previous_row = 0, previous_column = 0;
         for (const auto &entry : entries) {
             take(execution.step());
             if (entry.row >= rows || entry.column >= columns)
                 throw Failure{ErrorCode::InvalidArgument, "sparse coordinate out of range"};
             scalar(entry.value, execution);
             if (!entry.value.shape()) throw Unresolved{};
+            if (entry.row < previous_row || (entry.row == previous_row && entry.column < previous_column))
+                sorted = false;
+            previous_row = entry.row;
+            previous_column = entry.column;
         }
-        std::stable_sort(entries.begin(), entries.end(), [&](const Triplet &a, const Triplet &b) {
+        if (!sorted) std::stable_sort(entries.begin(), entries.end(), [&](const Triplet &a, const Triplet &b) {
             take(execution.step());
             return a.row < b.row || (a.row == b.row && a.column < b.column);
         });
@@ -39,11 +46,7 @@ Outcome<std::optional<Matrix>> from_triplets(std::size_t rows, std::size_t colum
                 for (auto j = i + 1; j < end; ++j) {
                     auto next = take(detail::exact_stored_entry(entries[j].value, precision, execution));
                     if (!next) throw Unresolved{};
-                    value = take(detail::binary(Kind::Add, std::move(value), std::move(*next), execution));
-                    if (!detail::number(value)) {
-                        auto simplified = take(semantics::simplify(value, context));
-                        if (simplified.kind() == semantics::ResultKind::Value) value = simplified.expression();
-                    }
+                    value = work.arithmetic(Kind::Add, std::move(value), std::move(*next));
                 }
                 if (precision) value = take(detail::round_result(std::move(value), precision, execution));
             }
@@ -144,27 +147,50 @@ Outcome<std::vector<Triplet>> triplets(const Matrix &value, Context &context) {
         return entries;
     });
 }
+SparseData detail_sparse::transposed(const SparseData &input, Execution &execution) {
+    auto result = blank(input.columns, input.rows, execution);
+    storage(sum(result.row_offsets.size(), input.values.size()), execution);
+    // The shifted starts become the final end offsets during the scatter.
+    for (auto column : input.column_indices) { take(execution.step()); ++result.row_offsets[column + 1]; }
+    std::size_t start = 0;
+    for (std::size_t row = 0; row < result.rows; ++row) {
+        take(execution.step());
+        const auto count = result.row_offsets[row + 1];
+        result.row_offsets[row + 1] = start;
+        start += count;
+    }
+    result.column_indices.resize(input.values.size());
+    result.values.resize(input.values.size(), take(integer(0, execution.context())));
+    for (std::size_t row = 0; row < input.rows; ++row)
+        for (auto i = input.row_offsets[row]; i < input.row_offsets[row + 1]; ++i) {
+            take(execution.step());
+            const auto at = result.row_offsets[input.column_indices[i] + 1]++;
+            result.column_indices[at] = row;
+            result.values[at] = input.values[i];
+        }
+    return result;
+}
 Outcome<Matrix> transpose(const Matrix &value, Context &context) {
     return structural<Matrix>(context, [&](Execution &execution) {
-        const auto &input = data(value, execution);
-        auto result = blank(input.columns, input.rows, execution);
-        storage(sum(result.row_offsets.size(), input.values.size()), execution);
-        for (auto column : input.column_indices) { take(execution.step()); ++result.row_offsets[column + 1]; }
-        for (std::size_t row = 0; row < result.rows; ++row) {
-            take(execution.step());
-            result.row_offsets[row + 1] += result.row_offsets[row];
-        }
-        auto next = result.row_offsets;
-        result.column_indices.resize(input.values.size());
-        result.values.resize(input.values.size(), take(integer(0, context)));
-        for (std::size_t row = 0; row < input.rows; ++row)
-            for (auto i = input.row_offsets[row]; i < input.row_offsets[row + 1]; ++i) {
-                take(execution.step());
-                const auto at = next[input.column_indices[i]]++;
-                result.column_indices[at] = row;
-                result.values[at] = input.values[i];
+        return publish(transposed(data(value, execution), execution), execution);
+    });
+}
+Outcome<std::optional<std::size_t>> nonzero_count(const Matrix &value, Context &context) {
+    return arithmetic<std::size_t>(context, [&](Work &work) {
+        const auto &input = data(value, work.execution);
+        std::size_t count = 0;
+        for (const auto &entry : input.values) {
+            take(work.execution.step());
+            if (const auto *number = detail::number(entry)) {
+                count += !number->is_zero();
+                continue;
             }
-        return publish(std::move(result), execution);
+            auto relation = take(relations::relation(RelationOp::NotEqual, entry, work.zero, context));
+            const auto answer = work.verdict(take(relations::truth(std::move(relation), context)));
+            if (answer == Verdict::Undetermined) throw Unresolved{};
+            count += answer == Verdict::Proven;
+        }
+        return count;
     });
 }
 

@@ -1,6 +1,23 @@
 #include <lmcas/tensor.hpp>
 #include <lmcas/semantics.hpp>
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
+
+namespace lmcas::detail {
+Outcome<std::size_t> tensor_size(const std::vector<std::size_t> &dimensions) noexcept {
+    if (dimensions.empty()) return Failure{ErrorCode::InvalidArgument, "tensor requires at least one dimension"};
+    std::size_t size = 1;
+    bool empty = false;
+    for (auto dimension : dimensions) {
+        // Permutations can place every nonzero extent in the same stride.
+        if (!dimension) { empty = true; continue; }
+        if (dimension > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) ||
+            size > std::numeric_limits<std::size_t>::max() / dimension)
+            return Failure{ErrorCode::InvalidArgument, "invalid tensor dimensions"};
+        size *= dimension;
+    }
+    return empty ? 0 : size;
+}
+} // namespace lmcas::detail
 
 namespace lmcas::tensor {
 namespace {
@@ -16,27 +33,12 @@ void take(Outcome<void> result) { if (!result) throw result.error(); }
 std::size_t count(const std::vector<std::size_t> &dimensions, Execution &execution) {
     take(execution.step(dimensions.size()));
     take(execution.terms(dimensions.size()));
-    if (dimensions.empty()) throw Failure{ErrorCode::InvalidArgument, "tensor requires positive dimensions"};
-    std::size_t size = 1;
-    for (auto dimension : dimensions) {
-        if (!dimension || size > std::numeric_limits<std::size_t>::max() / dimension)
-            throw Failure{ErrorCode::InvalidArgument, "invalid tensor dimensions"};
-        size *= dimension;
-    }
+    const auto size = take(detail::tensor_size(dimensions));
     take(execution.terms(size));
     if (size == std::numeric_limits<std::size_t>::max())
         throw Failure{ErrorCode::ResourceLimit, "tensor size overflow"};
     take(execution.nodes(size + 1));
     return size;
-}
-const std::vector<std::size_t> &shape(const Expression &value, Execution &execution) {
-    take(execution.step());
-    take(detail::measure(value, execution));
-    if (value.kind() != Kind::Tensor)
-        throw Failure{ErrorCode::InvalidArgument, "operation requires an explicit tensor"};
-    const auto &dimensions = *value.shape()->dimensions;
-    take(execution.terms(dimensions.size()));
-    return dimensions;
 }
 std::vector<std::size_t> strides(const std::vector<std::size_t> &dimensions) {
     std::vector<std::size_t> result(dimensions.size());
@@ -48,6 +50,7 @@ std::vector<std::size_t> strides(const std::vector<std::size_t> &dimensions) {
     return result;
 }
 bool contiguous(const detail::ChildView &source) {
+    if (!source.count) return true;
     std::size_t stride = 1;
     for (std::size_t i = source.strides.size(); i-- > 0;) {
         if ((*source.dimensions)[i] != 1 && source.strides[i] != stride) return false;
@@ -77,6 +80,22 @@ Expression view(detail::ChildView layout, Execution &execution, Kind kind = Kind
     return take(detail::make_compound(kind,
         detail::Children(std::make_shared<const detail::ChildView>(std::move(layout))), 0, 0, 0, execution,
         kind == Kind::Tensor ? detail::CompoundMetadata(dimensions) : detail::CompoundMetadata(Function::Sin)));
+}
+const std::vector<std::size_t> &shape(Expression &value, Execution &execution) {
+    take(execution.step());
+    take(detail::measure(value, execution));
+    if (value.kind() == Kind::Matrix) {
+        const auto matrix = *value.shape();
+        auto dimensions = std::make_shared<const std::vector<std::size_t>>(
+            std::initializer_list<std::size_t>{matrix.rows, matrix.cols});
+        const auto size = count(*dimensions, execution);
+        value = view({std::move(value), std::move(dimensions), {matrix.cols, 1}, 0, size}, execution);
+    }
+    if (value.kind() != Kind::Tensor)
+        throw Failure{ErrorCode::InvalidArgument, "operation requires an explicit tensor"};
+    const auto &dimensions = *value.shape()->dimensions;
+    take(execution.terms(dimensions.size()));
+    return dimensions;
 }
 Expression output(std::vector<Expression> entries, std::vector<std::size_t> dimensions, Execution &execution) {
     if (count(dimensions, execution) != entries.size())
@@ -152,27 +171,108 @@ std::size_t offset(std::size_t index, const std::vector<std::size_t> &dimensions
     }
     return result;
 }
-Expression reduce(Expression value, int operation, Work &work) {
-    shape(value, work.execution);
-    auto entries = work.entries(value);
-    if (operation == 1) {
-        auto square = take(detail::exact_product_sum(entries.data(), 1, entries.data(), 1, entries.size(), work.execution));
-        return work.finish(work.simplified(take(apply(Function::Sqrt, std::move(square), work.execution.context()))));
+Expression empty_reduction(Reduction operation, Work &work) {
+    if (operation == Reduction::Minimum || operation == Reduction::Maximum)
+        throw Failure{ErrorCode::Domain, "empty tensor has no extremum"};
+    return take(integer(0, work.execution.context()));
+}
+template<class Index>
+Expression reduce_fiber(const Expression &value, Reduction operation, std::size_t terms,
+                        Index index, std::vector<Expression> &scratch, Work &work) {
+    const auto entry = [&](std::size_t i) { return work.exact(take(value.child(index(i)))); };
+    if (operation == Reduction::Norm) {
+        scratch.clear();
+        scratch.reserve(terms);
+        for (std::size_t i = 0; i < terms; ++i) scratch.push_back(entry(i));
+        auto square = take(detail::exact_product_sum(scratch.data(), 1, scratch.data(), 1, terms, work.execution));
+        return work.simplified(take(apply(Function::Sqrt, std::move(square), work.execution.context())));
     }
-    auto result = entries[0];
-    for (std::size_t i = 1; i < entries.size(); ++i) {
+    auto result = entry(0);
+    for (std::size_t i = 1; i < terms; ++i) {
         take(work.execution.step());
-        if (operation == 0) result = work.arithmetic(Kind::Add, std::move(result), entries[i]);
-        else {
-            auto order = numeric_compare(entries[i], result, work.execution.context());
-            if (!order) {
-                if (order.error().code == ErrorCode::InvalidArgument) throw Unresolved{};
-                throw order.error();
-            }
-            if ((operation == 2 && order.value() < 0) || (operation == 3 && order.value() > 0)) result = entries[i];
+        auto next = entry(i);
+        if (operation == Reduction::Sum) {
+            result = work.arithmetic(Kind::Add, std::move(result), std::move(next));
+            continue;
         }
+        auto order = numeric_compare(next, result, work.execution.context());
+        if (!order) {
+            if (order.error().code == ErrorCode::InvalidArgument) throw Unresolved{};
+            throw order.error();
+        }
+        if (operation == Reduction::Minimum ? order.value() < 0 : order.value() > 0)
+            result = std::move(next);
     }
-    return work.finish(std::move(result));
+    return result;
+}
+Expression reduce_all(Expression value, Reduction operation, Work &work) {
+    shape(value, work.execution);
+    take(work.execution.terms(value.child_count()));
+    if (!value.child_count()) return empty_reduction(operation, work);
+    std::vector<Expression> scratch;
+    return work.finish(reduce_fiber(value, operation, value.child_count(),
+        [](std::size_t i) { return i; }, scratch, work));
+}
+Expression reduce_axes(Expression value, Reduction operation, const std::size_t *axes,
+                       std::size_t n, bool keepdims, Work &work) {
+    if (operation < Reduction::Sum || operation > Reduction::Norm)
+        throw Failure{ErrorCode::InvalidArgument, "invalid tensor reduction"};
+    if (!n && value && value.kind() == Kind::Matrix) {
+        take(detail::measure(value, work.execution));
+        return value;
+    }
+    const auto &input = shape(value, work.execution);
+    if (!n) return value;
+    take(work.execution.step(n));
+    std::vector<bool> reduced(input.size(), false);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (axes[i] >= input.size()) throw Failure{ErrorCode::InvalidArgument, "tensor reduction axis out of range"};
+        if (reduced[axes[i]]) throw Failure{ErrorCode::InvalidArgument, "duplicate tensor reduction axis"};
+        reduced[axes[i]] = true;
+    }
+    if (n == input.size()) {
+        auto result = reduce_all(std::move(value), operation, work);
+        if (!keepdims) return result;
+        return output({std::move(result)}, std::vector<std::size_t>(n, 1), work.execution);
+    }
+    take(work.execution.terms(value.child_count()));
+    take(work.execution.step(input.size()));
+    const auto steps = strides(input);
+    std::vector<std::size_t> dimensions, outer, fiber, inner;
+    dimensions.reserve(keepdims ? input.size() : input.size() - n);
+    outer.reserve(dimensions.capacity());
+    fiber.reserve(n);
+    inner.reserve(n);
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (reduced[i]) {
+            fiber.push_back(input[i]);
+            inner.push_back(steps[i]);
+            if (!keepdims) continue;
+        }
+        dimensions.push_back(reduced[i] ? 1 : input[i]);
+        outer.push_back(steps[i]);
+    }
+    const auto size = count(dimensions, work.execution);
+    const auto terms = size ? value.child_count() / size : 0;
+    std::vector<Expression> entries, scratch;
+    if (size && !terms) {
+        take(work.execution.step(size));
+        entries.assign(size, empty_reduction(operation, work));
+    } else entries.reserve(size);
+    for (std::size_t i = 0; i < size && terms; ++i) {
+        take(work.execution.step(dimensions.size() + 1));
+        const auto start = offset(i, dimensions, outer);
+        entries.push_back(reduce_fiber(value, operation, terms, [&](std::size_t j) {
+            if (n == 1) return start + j * inner[0];
+            take(work.execution.step(n));
+            return start + offset(j, fiber, inner);
+        }, scratch, work));
+    }
+    if (!keepdims && dimensions.size() == 2) {
+        for (auto &entry : entries) entry = work.finish(std::move(entry));
+        return take(matrix(dimensions[0], dimensions[1], std::move(entries), work.execution.context()));
+    }
+    return work.finish(std::move(entries), std::move(dimensions));
 }
 } // namespace
 
@@ -269,7 +369,7 @@ Outcome<Expression> slice(Expression value, const std::vector<std::size_t> &begi
         auto source = layout(std::move(value));
         std::vector<std::size_t> result(begin.size());
         for (std::size_t i = 0; i < begin.size(); ++i) {
-            if (begin[i] >= end[i] || end[i] > (*source.dimensions)[i])
+            if (begin[i] > end[i] || end[i] > (*source.dimensions)[i])
                 throw Failure{ErrorCode::InvalidArgument, "invalid tensor slice range"};
             source.offset += begin[i] * source.strides[i];
             result[i] = end[i] - begin[i];
@@ -306,6 +406,9 @@ Outcome<std::optional<Expression>> contract(Expression left, Expression right,
         if (dimensions.empty()) { dimensions.push_back(1); fa.push_back(0); fb.push_back(0); }
         const auto size = count(dimensions, work.execution);
         const auto terms = contracted.empty() ? 1 : count(contracted, work.execution);
+        if (!size) return output({}, std::move(dimensions), work.execution);
+        if (!terms) return output(std::vector<Expression>(size, take(integer(0, context))),
+            std::move(dimensions), work.execution);
         auto av = work.entries(left), bv = work.entries(right);
         std::vector<Expression> output, x, y;
         output.reserve(size);
@@ -333,12 +436,15 @@ Outcome<std::optional<Expression>> mode_product(Expression value, Expression mat
     return arithmetic(context, [&](Work &work) {
         auto dimensions = shape(value, work.execution);
         take(detail::measure(matrix, work.execution));
-        if (axis >= dimensions.size() || matrix.kind() != Kind::Matrix || matrix.shape()->cols != dimensions[axis] || !matrix.shape()->rows)
+        if (axis >= dimensions.size() || matrix.kind() != Kind::Matrix || matrix.shape()->cols != dimensions[axis])
             throw Failure{ErrorCode::InvalidArgument, "incompatible tensor mode product"};
         const auto terms = dimensions[axis];
         auto input_strides = strides(dimensions);
         dimensions[axis] = matrix.shape()->rows;
         const auto size = count(dimensions, work.execution);
+        if (!size) return output({}, std::move(dimensions), work.execution);
+        if (!terms) return output(std::vector<Expression>(size, take(integer(0, context))),
+            std::move(dimensions), work.execution);
         auto values = work.entries(value), coefficients = work.entries(matrix);
         const auto mode_stride = input_strides[axis];
         input_strides[axis] = 0;
@@ -357,9 +463,6 @@ Outcome<std::optional<Expression>> mode_product(Expression value, Expression mat
 }
 Outcome<std::optional<Expression>> elementwise(Expression left, Expression right, Elementwise operation, Context &context) {
     return arithmetic(context, [&](Work &work) {
-        auto dimensions = shape(left, work.execution);
-        if (shape(right, work.execution) != dimensions)
-            throw Failure{ErrorCode::InvalidArgument, "tensor elementwise shape mismatch"};
         Kind kind;
         switch (operation) {
         case Elementwise::Add: kind = Kind::Add; break;
@@ -369,9 +472,52 @@ Outcome<std::optional<Expression>> elementwise(Expression left, Expression right
         case Elementwise::Power: kind = Kind::Power; break;
         default: throw Failure{ErrorCode::InvalidArgument, "invalid tensor elementwise operation"};
         }
-        auto a = work.entries(left), b = work.entries(right);
-        for (std::size_t i = 0; i < a.size(); ++i) a[i] = work.arithmetic(kind, std::move(a[i]), std::move(b[i]));
-        return work.finish(std::move(a), std::move(dimensions));
+        if (left && right && (left.shape() == Shape{} || right.shape() == Shape{})) {
+            const bool scalar_left = left.shape() == Shape{};
+            auto &array = scalar_left ? right : left;
+            auto scalar = work.exact(scalar_left ? std::move(left) : std::move(right));
+            if (array.shape() == Shape{})
+                return work.finish(work.arithmetic(kind, std::move(scalar), work.exact(std::move(array))));
+            auto dimensions = shape(array, work.execution);
+            auto entries = work.entries(array);
+            for (auto &entry : entries)
+                entry = scalar_left ? work.arithmetic(kind, scalar, std::move(entry)) :
+                                      work.arithmetic(kind, std::move(entry), scalar);
+            return work.finish(std::move(entries), std::move(dimensions));
+        }
+        const auto &a = shape(left, work.execution), &b = shape(right, work.execution);
+        if (a == b) {
+            auto x = work.entries(left), y = work.entries(right);
+            for (std::size_t i = 0; i < x.size(); ++i)
+                x[i] = work.arithmetic(kind, std::move(x[i]), std::move(y[i]));
+            return work.finish(std::move(x), a);
+        }
+        const auto rank = std::max(a.size(), b.size());
+        take(work.execution.step(rank));
+        std::vector<std::size_t> dimensions(rank), as(rank), bs(rank);
+        std::size_t sa = 1, sb = 1;
+        for (std::size_t k = 0; k < rank; ++k) {
+            const auto i = rank - 1 - k;
+            const auto x = k < a.size() ? a[a.size() - 1 - k] : 1;
+            const auto y = k < b.size() ? b[b.size() - 1 - k] : 1;
+            if (x != y && x != 1 && y != 1)
+                throw Failure{ErrorCode::InvalidArgument, "tensor elementwise shape mismatch"};
+            dimensions[i] = x == 1 ? y : x;
+            if (x != 1) as[i] = sa;
+            if (y != 1) bs[i] = sb;
+            sa *= x;
+            sb *= y;
+        }
+        const auto size = count(dimensions, work.execution);
+        if (!size) return output({}, std::move(dimensions), work.execution);
+        auto x = work.entries(left), y = work.entries(right);
+        std::vector<Expression> entries;
+        entries.reserve(size);
+        for (std::size_t i = 0; i < size; ++i) {
+            take(work.execution.step(rank + 1));
+            entries.push_back(work.arithmetic(kind, x[offset(i, dimensions, as)], y[offset(i, dimensions, bs)]));
+        }
+        return work.finish(std::move(entries), std::move(dimensions));
     });
 }
 Outcome<std::optional<Expression>> scale(Expression value, Expression factor, Context &context) {
@@ -384,43 +530,30 @@ Outcome<std::optional<Expression>> scale(Expression value, Expression factor, Co
     });
 }
 Outcome<std::optional<Expression>> norm(Expression value, Context &context) {
-    return arithmetic(context, [&](Work &work) { return reduce(std::move(value), 1, work); });
+    return arithmetic(context, [&](Work &work) { return reduce_all(std::move(value), Reduction::Norm, work); });
 }
 Outcome<std::optional<Expression>> sum(Expression value, Context &context) {
-    return arithmetic(context, [&](Work &work) { return reduce(std::move(value), 0, work); });
+    return arithmetic(context, [&](Work &work) { return reduce_all(std::move(value), Reduction::Sum, work); });
 }
 Outcome<std::optional<Expression>> minimum(Expression value, Context &context) {
-    return arithmetic(context, [&](Work &work) { return reduce(std::move(value), 2, work); });
+    return arithmetic(context, [&](Work &work) { return reduce_all(std::move(value), Reduction::Minimum, work); });
 }
 Outcome<std::optional<Expression>> maximum(Expression value, Context &context) {
-    return arithmetic(context, [&](Work &work) { return reduce(std::move(value), 3, work); });
+    return arithmetic(context, [&](Work &work) { return reduce_all(std::move(value), Reduction::Maximum, work); });
+}
+Outcome<std::optional<Expression>> reduce(Expression value, Reduction operation,
+    const std::vector<std::size_t> &axes, bool keepdims, Context &context) {
+    return arithmetic(context, [&](Work &work) {
+        return reduce_axes(std::move(value), operation, axes.data(), axes.size(), keepdims, work);
+    });
 }
 Outcome<std::optional<Expression>> sum_axis(Expression value, std::size_t axis, Context &context) {
     return arithmetic(context, [&](Work &work) {
-        auto dimensions = shape(value, work.execution);
-        if (axis >= dimensions.size()) throw Failure{ErrorCode::InvalidArgument, "tensor reduction axis out of range"};
-        auto steps = strides(dimensions);
-        const auto terms = dimensions[axis], stride = steps[axis];
-        dimensions.erase(dimensions.begin() + static_cast<std::ptrdiff_t>(axis));
-        steps.erase(steps.begin() + static_cast<std::ptrdiff_t>(axis));
-        if (dimensions.empty()) { dimensions.push_back(1); steps.push_back(0); }
-        const auto size = count(dimensions, work.execution);
-        auto entries = work.entries(value);
-        std::vector<Expression> output;
-        output.reserve(size);
-        for (std::size_t i = 0; i < size; ++i) {
-            take(work.execution.step(dimensions.size() + 1));
-            const auto start = offset(i, dimensions, steps);
-            auto result = entries[start];
-            for (std::size_t j = 1; j < terms; ++j)
-                result = work.arithmetic(Kind::Add, std::move(result), entries[start + j * stride]);
-            output.push_back(std::move(result));
-        }
-        if (dimensions.size() == 2) {
-            for (auto &entry : output) entry = work.finish(std::move(entry));
-            return take(matrix(dimensions[0], dimensions[1], std::move(output), context));
-        }
-        return work.finish(std::move(output), std::move(dimensions));
+        return reduce_axes(std::move(value), Reduction::Sum, &axis, 1, false, work);
     });
+}
+Outcome<std::optional<Expression>> sum_axis(Expression value, const std::vector<std::size_t> &axes,
+    bool keepdims, Context &context) {
+    return reduce(std::move(value), Reduction::Sum, axes, keepdims, context);
 }
 } // namespace lmcas::tensor

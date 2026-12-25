@@ -4,8 +4,21 @@
 
 namespace lmcas::sparse {
 
-enum class IterativeMethod { CG, BiCGStab, GMRES, MINRES, LSQR };
+enum class IterativeMethod { CG, BiCGStab, GMRES, MINRES, LSQR, LSMR };
+enum class IterativeTermination { Residual, Stationary, IterationLimit, Stagnation, Breakdown, PrecisionLimit };
 enum class Preconditioner { None, Jacobi, ILU0, ILUT };
+
+inline const char *termination_name(IterativeTermination reason) noexcept {
+    switch (reason) {
+    case IterativeTermination::Residual: return "residual";
+    case IterativeTermination::Stationary: return "stationary";
+    case IterativeTermination::IterationLimit: return "iteration_limit";
+    case IterativeTermination::Stagnation: return "stagnation";
+    case IterativeTermination::Breakdown: return "breakdown";
+    case IterativeTermination::PrecisionLimit: return "precision_limit";
+    }
+    return "unknown";
+}
 
 struct IterativeOptions {
     Expression absolute_tolerance;
@@ -48,13 +61,21 @@ struct IterativeResult {
     Expression initial_residual_norm;
     Expression final_residual_norm;
     std::uint32_t numeric_status;
+    IterativeTermination termination;
+    Expression solution_norm;
+    std::optional<Expression> normal_residual_norm;
+    std::optional<Expression> operator_norm_estimate;
+    std::optional<Expression> condition_estimate;
 };
 
-/* CG requires a symmetric positive-definite operator; MINRES requires symmetry.
- * Matrix-free and LSQR requests use None. Explicit MINRES accepts None or positive
- * Jacobi. Other explicit methods accept all four preconditioners. Iteration/basis
- * exhaustion returns the last candidate with converged=false. Residual diagnostics
- * describe the returned target-rounded solution and have numerical accuracy.
+/** CG requires a symmetric positive-definite operator; MINRES requires symmetry.
+ * Matrix-free, LSQR and LSMR requests use None. Explicit MINRES also accepts
+ * positive Jacobi. Other explicit methods accept all four preconditioners.
+ * LSQR and LSMR accept rectangular operators with a transpose and seek the
+ * minimum-norm least-squares correction to the initial guess (zero by default).
+ * Only these methods return ||A^T(b-Ax)|| and, after a step, projected Frobenius
+ * norm and condition estimates, not rank certificates. Norms and convergence
+ * refer to the returned rounded solution. Only Residual and Stationary converge.
  * Callback/domain/resource failures use Outcome; successful values own their data. */
 LMCAS_KERNEL_API Outcome<IterativeResult> iterative_solve(const Matrix &matrix,
     const IterativeProblem &problem, std::int64_t precision, Context &context);

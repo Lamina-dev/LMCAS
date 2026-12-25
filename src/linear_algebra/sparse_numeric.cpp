@@ -1,6 +1,6 @@
 #include <lmcas/sparse_iterative.hpp>
 
-#include "expression_internal.hpp"
+#include "core/number_input.hpp"
 #include "sparse_internal.hpp"
 #include <lmmc/numeric_iterative.h>
 
@@ -9,6 +9,7 @@ namespace {
 using detail::Execution;
 using detail::Number;
 using detail::NumberNumericAccess;
+using detail::NumericInput;
 
 template<class T> T take(Outcome<T> result) {
     if (!result) throw result.error();
@@ -16,38 +17,23 @@ template<class T> T take(Outcome<T> result) {
 }
 void take(Outcome<void> result) { if (!result) throw result.error(); }
 
+constexpr auto domain_message = "iterative solve requires finite real values";
 Expression real(Expression value, std::int64_t precision, Execution &execution) {
     take(detail::measure(value, execution));
-    if (!detail::number(value)) value = take(detail::evaluate_numeric(std::move(value), precision, execution));
+    if (!detail::number(value)) value = take(detail::round_result(std::move(value), precision, execution));
     const auto *scalar = take(detail::numeric_real(value, execution));
     if (!scalar || !detail::number(*scalar) || !detail::number(*scalar)->is_finite())
-        throw Failure{ErrorCode::Domain, "iterative solve requires finite real values"};
+        throw Failure{ErrorCode::Domain, domain_message};
     return *scalar;
 }
 using Real = NumberNumericAccess::Real;
 Real lower(Expression value, std::int64_t precision, Execution &execution) {
-    value = real(std::move(value), precision, execution);
-    return NumberNumericAccess::lower(*detail::number(value), precision, execution);
+    return NumberNumericAccess::lower(std::move(value), precision, execution, domain_message);
 }
-struct Input {
-    std::vector<Real> owned;
-    std::vector<lmmc_numeric_real_view_t> views;
-    Input(std::size_t size, Execution &execution) {
-        take(execution.nodes(size));
-        owned.reserve(size); views.reserve(size);
-    }
-    void append(Expression value, std::int64_t precision, Execution &execution) {
-        owned.push_back(lower(std::move(value), precision, execution));
-        views.push_back(owned.back().view());
-    }
-};
-Input vector_input(const Expression &value, std::size_t size,
-                   std::int64_t precision, Execution &execution) {
+const Expression &vector_input(const Expression &value, std::size_t size) {
     if (!value || value.kind() != ExpressionKind::Vector || value.child_count() != size)
         throw Failure{ErrorCode::InvalidArgument, "iterative vector dimension mismatch"};
-    Input input(size, execution);
-    for (std::size_t i = 0; i < size; ++i) input.append(take(value.child(i)), precision, execution);
-    return input;
+    return value;
 }
 Expression imported(const lmmc_decimal_t *value, std::int64_t precision, Execution &execution) {
     return take(detail::make_number(NumberNumericAccess::import(value, precision, execution), execution));
@@ -60,8 +46,20 @@ lmmc_numeric_iterative_method_t method(IterativeMethod value) {
     case IterativeMethod::GMRES: return LMMC_NUMERIC_ITERATIVE_GMRES;
     case IterativeMethod::MINRES: return LMMC_NUMERIC_ITERATIVE_MINRES;
     case IterativeMethod::LSQR: return LMMC_NUMERIC_ITERATIVE_LSQR;
+    case IterativeMethod::LSMR: return LMMC_NUMERIC_ITERATIVE_LSMR;
     }
     throw Failure{ErrorCode::InvalidArgument, "unknown iterative method"};
+}
+IterativeTermination termination(lmmc_numeric_iterative_termination_t value) {
+    switch (value) {
+    case LMMC_NUMERIC_ITERATIVE_RESIDUAL: return IterativeTermination::Residual;
+    case LMMC_NUMERIC_ITERATIVE_STATIONARY: return IterativeTermination::Stationary;
+    case LMMC_NUMERIC_ITERATIVE_ITERATION_LIMIT: return IterativeTermination::IterationLimit;
+    case LMMC_NUMERIC_ITERATIVE_STAGNATION: return IterativeTermination::Stagnation;
+    case LMMC_NUMERIC_ITERATIVE_BREAKDOWN: return IterativeTermination::Breakdown;
+    case LMMC_NUMERIC_ITERATIVE_PRECISION_LIMIT: return IterativeTermination::PrecisionLimit;
+    }
+    throw Failure{ErrorCode::InternalInvariant, "unknown iterative termination"};
 }
 lmmc_numeric_preconditioner_kind_t preconditioner(Preconditioner value) {
     switch (value) {
@@ -131,23 +129,28 @@ IterativeResult solve(const lmmc_numeric_sparse_view_t *matrix,
     detail::NumericCall &call) {
     const auto rows = matrix ? matrix->rows : operation->rows;
     const auto columns = matrix ? matrix->columns : operation->columns;
-    auto rhs = vector_input(problem.rhs, rows, precision, execution);
-    std::optional<Input> initial;
-    if (problem.initial_guess) initial.emplace(vector_input(*problem.initial_guess, columns, precision, execution));
+    NumericInput rhs(vector_input(problem.rhs, rows), precision, execution, domain_message);
+    std::optional<NumericInput> initial;
+    if (problem.initial_guess)
+        initial.emplace(vector_input(*problem.initial_guess, columns), precision, execution, domain_message);
     const auto &options = problem.options;
     auto absolute = lower(options.absolute_tolerance, precision, execution);
     auto relative = lower(options.relative_tolerance, precision, execution);
     std::optional<Real> drop;
     if (options.preconditioner == Preconditioner::ILUT)
         drop.emplace(lower(options.drop_tolerance, precision, execution));
-    lmmc_numeric_iterative_problem_t input{matrix, operation, rhs.views.data(),
-        initial ? initial->views.data() : nullptr,
+    lmmc_numeric_iterative_problem_t input{matrix, operation, rhs.data(),
+        initial ? initial->data() : nullptr,
         {method(problem.method), absolute.view(), relative.view(), options.maximum_iterations,
          options.restart, preconditioner(options.preconditioner), drop ? drop->view() : lmmc_numeric_real_view_t{},
          options.maximum_fill}};
     Storage storage{lmmc_numeric_iterative_q(&input, &call.context)};
-    if (callbacks && callbacks->failure) throw *callbacks->failure;
     const auto &result = storage.value;
+    if (callbacks && callbacks->failure) {
+        execution.status(result.status);
+        callbacks->failure->numeric_status |= result.status;
+        throw *callbacks->failure;
+    }
     call.check(result.code, result.status);
     take(execution.nodes(columns));
     std::vector<Expression> entries;
@@ -158,9 +161,16 @@ IterativeResult solve(const lmmc_numeric_sparse_view_t *matrix,
         detail::Children(std::move(entries)), columns, 1, 0, execution));
     auto initial_norm = imported(result.initial_residual_norm, precision, execution);
     auto final_norm = imported(result.final_residual_norm, precision, execution);
+    auto diagnostic = [&](const lmmc_decimal_t *value) -> std::optional<Expression> {
+        if (!value) return std::nullopt;
+        return imported(value, precision, execution);
+    };
+    IterativeResult answer{std::move(solution), result.converged != 0, result.iterations,
+        std::move(initial_norm), std::move(final_norm), result.status, termination(result.termination),
+        imported(result.solution_norm, precision, execution), diagnostic(result.normal_residual_norm),
+        diagnostic(result.operator_norm_estimate), diagnostic(result.condition_estimate)};
     take(execution.check());
-    return {std::move(solution), result.converged != 0, result.iterations,
-            std::move(initial_norm), std::move(final_norm), result.status};
+    return answer;
 }
 }
 
@@ -191,10 +201,9 @@ Outcome<IterativeResult> iterative_solve(const Matrix &matrix, const IterativePr
             detail::NumericCall call(precision, execution);
             const auto *data = detail::SparseAccess::get(matrix);
             if (!data) return Failure{ErrorCode::InvalidArgument, "sparse matrix owner is empty"};
-            Input values(data->values.size(), execution);
-            for (const auto &value : data->values) values.append(value, precision, execution);
+            NumericInput values(data->values, precision, execution, domain_message);
             const lmmc_numeric_sparse_view_t input{data->rows, data->columns, data->values.size(),
-                data->row_offsets.data(), data->column_indices.data(), values.views.data()};
+                data->row_offsets.data(), data->column_indices.data(), values.data()};
             return solve(&input, nullptr, nullptr, problem, precision, execution, call);
         } catch (const Failure &error) { return error; }
     });

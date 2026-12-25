@@ -1,5 +1,5 @@
 #include "sparse_internal.hpp"
-#include <map>
+#include <unordered_map>
 
 namespace lmcas::sparse {
 namespace {
@@ -54,26 +54,64 @@ Outcome<std::optional<Matrix>> multiply(const Matrix &left, const Matrix &right,
         if (a.columns != b.rows) throw Failure{ErrorCode::InvalidArgument, "sparse product shapes differ", 0, 0, FailureReason::DimensionMismatch};
         auto av = work.entries(a.values), bv = work.entries(b.values);
         auto result = blank(a.rows, b.columns, work.execution);
+        // Gustavson row scatter: index only touched columns, even for very wide results.
+        std::unordered_map<std::size_t, std::size_t> positions;
+        std::vector<std::pair<std::size_t, Expression>> terms;
         for (std::size_t row = 0; row < a.rows; ++row) {
             take(work.execution.step());
-            std::map<std::size_t, Expression, IndexLess> terms(IndexLess{&work.execution});
+            positions.clear();
+            terms.clear();
+            bool sorted = true;
             for (auto i = a.row_offsets[row]; i < a.row_offsets[row + 1]; ++i) {
                 const auto k = a.column_indices[i];
                 for (auto j = b.row_offsets[k]; j < b.row_offsets[k + 1]; ++j) {
                     take(work.execution.step());
+                    const auto column = b.column_indices[j];
+                    const auto [at, inserted] = positions.emplace(column, terms.size());
                     auto term = work.arithmetic(Kind::Multiply, av[i], bv[j]);
-                    auto found = terms.lower_bound(b.column_indices[j]);
-                    if (found == terms.end() || found->first != b.column_indices[j]) {
-                        storage(sum(result.values.size(), sum(terms.size(), 1)), work.execution);
-                        terms.emplace_hint(found, b.column_indices[j], std::move(term));
-                    } else found->second = work.arithmetic(Kind::Add, std::move(found->second), std::move(term));
+                    if (inserted) {
+                        storage(sum(result.row_offsets.size(), sum(result.values.size(), positions.size())), work.execution);
+                        if (!terms.empty() && terms.back().first > column) sorted = false;
+                        terms.emplace_back(column, std::move(term));
+                    } else {
+                        auto &total = terms[at->second].second;
+                        total = work.arithmetic(Kind::Add, std::move(total), std::move(term));
+                    }
                 }
             }
+            if (!sorted) std::sort(terms.begin(), terms.end(), [&](const auto &x, const auto &y) {
+                take(work.execution.step());
+                return x.first < y.first;
+            });
             for (auto &term : terms) append(result, term.first, std::move(term.second), work.execution);
             result.row_offsets[row + 1] = result.values.size();
         }
         return work.finish(std::move(result));
     });
+}
+std::vector<Expression> detail_sparse::right_product(const SparseData &left,
+    const std::vector<Expression> &right, std::size_t width, bool transpose, Work &work) {
+    const auto count = product(transpose ? left.columns : left.rows, width);
+    storage(count, work.execution);
+    take(work.execution.step(count));
+    std::vector<Expression> output(count, work.zero);
+    for (std::size_t row = 0; row < left.rows; ++row) {
+        for (auto i = left.row_offsets[row]; i < left.row_offsets[row + 1]; ++i) {
+            const auto factor = work.exact(left.values[i]);
+            if (const auto *number = detail::number(factor); number && number->is_zero()) continue;
+            const auto source = (transpose ? row : left.column_indices[i]) * width;
+            const auto target = (transpose ? left.column_indices[i] : row) * width;
+            for (std::size_t col = 0; col < width; ++col) {
+                take(work.execution.step());
+                auto &total = output[target + col];
+                auto term = work.arithmetic(Kind::Multiply, factor, right[source + col]);
+                const auto *prior = detail::number(total);
+                total = prior && prior->is_zero() ? std::move(term) :
+                    work.arithmetic(Kind::Add, std::move(total), std::move(term));
+            }
+        }
+    }
+    return output;
 }
 Outcome<std::optional<Expression>> multiply(const Matrix &left, Expression right, Context &context) {
     return arithmetic<Expression>(context, [&](Work &work) {
@@ -85,24 +123,7 @@ Outcome<std::optional<Expression>> multiply(const Matrix &left, Expression right
             throw Failure{ErrorCode::InvalidArgument, "sparse product shapes differ", 0, 0, FailureReason::DimensionMismatch};
         if (right.kind() != Kind::Vector && right.kind() != Kind::Matrix) throw Unresolved{};
         const auto cols = shape.kind == ShapeKind::Vector ? 1 : shape.cols;
-        auto av = work.entries(a.values), bv = work.entries(right);
-        const auto count = product(a.rows, cols);
-        storage(count, work.execution);
-        take(work.execution.step(count));
-        std::vector<Expression> output;
-        output.reserve(count);
-        for (std::size_t row = 0; row < a.rows; ++row)
-            for (std::size_t col = 0; col < cols; ++col) {
-                auto total = work.zero;
-                for (auto i = a.row_offsets[row]; i < a.row_offsets[row + 1]; ++i) {
-                    take(work.execution.step());
-                    total = work.arithmetic(Kind::Add, std::move(total),
-                        work.arithmetic(Kind::Multiply, av[i], bv[a.column_indices[i] * cols + col]));
-                }
-                output.push_back(work.finish(std::move(total)));
-            }
-        return shape.kind == ShapeKind::Vector ? take(vector(std::move(output), context)) :
-            take(matrix(a.rows, cols, std::move(output), context));
+        return work.finish(right_product(a, work.entries(right), cols, false, work), a.rows, shape);
     });
 }
 Outcome<std::optional<Expression>> norm(const Matrix &value, Context &context) {

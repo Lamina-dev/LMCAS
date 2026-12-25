@@ -1,6 +1,6 @@
 #include <lmcas/random.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 #include <lmmc/numeric_random.h>
 #include <lmmc/decimal_integer.h>
 #include <array>

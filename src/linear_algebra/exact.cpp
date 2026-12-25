@@ -1,13 +1,18 @@
 #include <lmcas/linear_algebra.hpp>
 #include <lmcas/algebra.hpp>
+#include <lmcas/inequalities.hpp>
+#include <lmcas/numbers.hpp>
+#include <lmcas/piecewise.hpp>
 #include <lmcas/polynomial.hpp>
+#include <lmcas/relations.hpp>
+#include <lmcas/sets.hpp>
 #include <lmcas/solve.hpp>
 
-#include "expression_internal.hpp"
-#include "parametric_roots.hpp"
-#include "semantics_internal.hpp"
-#include "real_order.hpp"
-#include "scope.hpp"
+#include "core/expression_internal.hpp"
+#include "equations/parametric_roots.hpp"
+#include "semantics/internal.hpp"
+#include "semantics/real_order.hpp"
+#include "semantics/scope.hpp"
 
 #include <array>
 
@@ -570,33 +575,47 @@ public:
             }
         }
     }
-    Expression pseudoinverse(const Entries &input) {
-        // A=C R is a full-rank factorization, so no spectral cutoff or roots are needed.
-        const auto reduced = eliminate(input, input.cols);
+    Entries full_rank_fit(const Entries &input, std::optional<Entries> rhs) {
+        if (input.rows == input.cols) return solve_columns(input, std::move(rhs));
+        auto transposed = adjoint(input);
+        if (input.rows < input.cols)
+            return product(transposed, solve_columns(product(input, transposed), std::move(rhs)));
+        auto gram = product(transposed, input);
+        return solve_columns(std::move(gram), rhs ? product(transposed, *rhs) : std::move(transposed));
+    }
+    // An omitted RHS denotes I, giving the Moore-Penrose inverse.
+    Entries minimum_norm(const Entries &input, std::optional<Entries> rhs = std::nullopt) {
+        auto reduced = eliminate(input, input.cols);
         const auto rank = reduced.pivots.size();
-        if (rank == 0) return finish(output(blank(input.cols, input.rows)));
-        auto columns = blank(input.rows, rank), rows = blank(rank, input.cols);
-        for (std::size_t col = 0; col < rank; ++col) {
-            step();
-            for (std::size_t row = 0; row < input.rows; ++row) {
+        if (rank == 0) return blank(input.cols, rhs ? rhs->cols : input.rows);
+        const bool inverse = !rhs;
+        Entries result{};
+        if (rank == input.rows || rank == input.cols) {
+            result = full_rank_fit(input, std::move(rhs));
+        } else {
+            // A=C R. Fit C Y to B, then solve R X=Y in range(R*), orthogonal to ker(A).
+            auto columns = blank(input.rows, rank);
+            for (std::size_t col = 0; col < rank; ++col) {
                 step();
-                columns.at(row, col) = input.at(row, reduced.pivots[col]);
+                for (std::size_t row = 0; row < input.rows; ++row) {
+                    step();
+                    columns.at(row, col) = input.at(row, reduced.pivots[col]);
+                }
             }
-            for (std::size_t j = 0; j < input.cols; ++j) {
-                step();
-                rows.at(col, j) = reduced.matrix.at(col, j);
-            }
+            auto &rows = reduced.matrix;
+            rows.rows = rank;
+            rows.values.erase(rows.values.begin() + rank * input.cols, rows.values.end());
+            certify_product(columns, rows, input);
+            result = full_rank_fit(rows, full_rank_fit(columns, std::move(rhs)));
         }
-        certify_product(columns, rows, input);
-        const auto columns_adjoint = adjoint(columns), rows_adjoint = adjoint(rows);
-        auto result = product(rows_adjoint, solve_columns(product(rows, rows_adjoint),
-            solve_columns(product(columns_adjoint, columns), columns_adjoint)));
-        const auto left = product(input, result), right = product(result, input);
-        certify_product(left, input, input);
-        certify_product(right, result, result);
-        certify_hermitian(left);
-        certify_hermitian(right);
-        return finish(output(std::move(result)));
+        if (inverse) {
+            const auto left = product(input, result), right = product(result, input);
+            certify_product(left, input, input);
+            certify_product(right, result, result);
+            certify_hermitian(left);
+            certify_hermitian(right);
+        }
+        return result;
     }
     std::optional<int> known_sign(const Expression &value) {
         step();
@@ -618,7 +637,7 @@ public:
         if (take(semantics::equivalent(value, zero_, context())).verdict() == Verdict::Proven) return 0;
         return std::nullopt;
     }
-    QuadraticClassification classify_quadratic_form(Entries input) {
+    void require_symmetric(const Entries &input) {
         const auto n = input.rows;
         if (n == 0) throw Unresolved{};
         bool unknown = false;
@@ -633,11 +652,47 @@ public:
             }
         }
         if (unknown) throw Unresolved{};
+    }
+    PositiveDefinitenessRegions positive_regions(const Entries &input, const Expression &parameter) {
+        require_symmetric(input);
+        // det(x I + A) has only real roots. Nonnegative coefficients exclude
+        // positive roots, and the constant term distinguishes a zero root.
+        using Relation = lmcas::solve::InequalityRelation;
+        auto coefficients = characteristic(input);
+        std::vector<lmcas::solve::Inequality> inequalities;
+        inequalities.reserve(input.rows);
+        for (std::size_t i = 1; i < coefficients.size(); ++i) {
+            step();
+            auto value = std::move(coefficients[i]);
+            if (i % 2) value = negative(std::move(value));
+            inequalities.push_back({std::move(value), Relation::GreaterEqual});
+        }
+        auto psd = take(lmcas::solve::inequalities(inequalities, parameter, context()));
+        if (!psd) throw Unresolved{};
+        auto nonsingular = take(lmcas::solve::rational_inequality(
+            inequalities.back().expression, parameter, Relation::Greater, context()));
+        if (!nonsingular) throw Unresolved{};
+        auto definite = take(sets::intersect(psd->intervals, nonsingular->intervals, context()));
+        if (!definite) throw Unresolved{};
+        auto singular = take(sets::difference(std::move(psd->intervals), *definite, context()));
+        if (!singular) throw Unresolved{};
+        for (auto &condition : psd->conditions) premise(std::move(condition));
+        for (auto &condition : nonsingular->conditions) premise(std::move(condition));
+        auto nodes = sum(detail::ExpressionAccess::get(*definite)->occurrences,
+                         detail::ExpressionAccess::get(*singular)->occurrences);
+        for (const auto &condition : conditions_)
+            take(semantics::detail::measure_condition(condition, execution_, nodes));
+        take(execution_.nodes(nodes));
+        return {std::move(*definite), std::move(*singular), std::move(conditions_)};
+    }
+    QuadraticClassification classify_quadratic_form(Entries input) {
+        require_symmetric(input);
+        const auto n = input.rows;
         bool positive = false, negative = false, singular = false;
         for (std::size_t start = 0; start < n; ++start) {
             step();
             std::size_t pivot = n;
-            unknown = false;
+            bool unknown = false;
             for (std::size_t row = start; row < n; ++row) {
                 const auto diagonal = sign(input.at(row, row));
                 if (!diagonal) {
@@ -826,6 +881,40 @@ public:
         return coefficients;
     }
 
+    Expression minimal_polynomial(const Expression &matrix, const Expression &variable) {
+        if (take(detail::occurs_free(matrix, variable, execution_)))
+            throw Failure{ErrorCode::InvalidArgument, "minimal polynomial variable occurs in matrix"};
+        const auto input = entries(matrix);
+        if (input.rows == 0) return one_;
+        // The first dependent column in [vec(I), vec(A), ...] supplies
+        // the monic relation. Cayley-Hamilton bounds its degree by n.
+        auto powers = blank(input.values.size(), sum(input.rows, 1));
+        for (std::size_t i = 0; i < input.rows; ++i) {
+            step();
+            powers.at(i * input.rows + i, 0) = one_;
+        }
+        std::optional<Entries> power;
+        for (std::size_t k = 1; k <= input.rows; ++k) {
+            step();
+            if (k != 1) power = product(power ? *power : input, input);
+            const auto &values = power ? power->values : input.values;
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                step();
+                powers.at(i, k) = values[i];
+            }
+        }
+        auto reduced = eliminate(std::move(powers), input.rows);
+        const auto degree = reduced.pivots.size();
+        auto result = one_;
+        for (std::size_t row = degree; row-- > 0;) {
+            step();
+            auto coefficient = finish(std::move(reduced.matrix.at(row, degree)));
+            result = take(subtract(take(lmcas::multiply(std::move(result), variable, context())),
+                                   std::move(coefficient), context()));
+        }
+        return result;
+    }
+
     std::vector<lmcas::solve::PolynomialRoot> spectrum(
         const Entries &input, std::optional<Expression> *separation = nullptr) {
         const auto n = input.rows;
@@ -905,6 +994,12 @@ public:
         if (!finite->conditions.empty()) throw Unresolved{};
         return std::move(finite->roots);
     }
+    std::vector<lmcas::solve::PolynomialRoot> resolved_spectrum(const Entries &input) {
+        std::optional<Expression> separation;
+        auto roots = spectrum(input, &separation);
+        if (separation) throw Unresolved{};
+        return roots;
+    }
     std::vector<Expression> eigenvalues(const Entries &input) {
         const auto n = input.rows;
         auto roots = spectrum(input);
@@ -930,6 +1025,147 @@ public:
             result.at(i, i) = one_;
         }
         return result;
+    }
+    void integral_entries(Entries &a) {
+        for (auto &entry : a.values) {
+            step();
+            if (!detail::number(entry)) entry = simplified(std::move(entry));
+            const auto *number = detail::number(entry);
+            if (!number || !number->is_integer()) throw Unresolved{};
+            take(number->check_exact(execution_));
+        }
+    }
+    HermiteForm hermite(Entries a) {
+        integral_entries(a);
+        auto left = identity(a.rows);
+        std::size_t row = 0;
+        for (std::size_t col = 0; col < a.cols && row < a.rows; ++col) {
+            auto &pivot = a.at(row, col);
+            const auto reduce = [&](std::size_t i, bool above) {
+                auto &entry = a.at(i, col);
+                step();
+                if (detail::number(entry)->is_zero()) return;
+                auto qr = take(numbers::divmod(entry, pivot, context()));
+                if (above && !detail::number(qr.remainder)->is_zero() && detail::number(qr.remainder)->is_negative())
+                    qr.quotient = arithmetic(Kind::Subtract, qr.quotient, one_);
+                if (detail::number(qr.quotient)->is_zero()) return;
+                for (auto *m : {&a, &left}) {
+                    for (std::size_t j = m == &a ? col : 0; j < m->cols; ++j) {
+                        step();
+                        const auto &y = m->at(row, j);
+                        if (detail::number(y)->is_zero()) continue;
+                        auto &x = m->at(i, j);
+                        x = arithmetic(Kind::Subtract, x, arithmetic(Kind::Multiply, qr.quotient, y));
+                    }
+                }
+            };
+            for (std::size_t i = row + 1; i < a.rows; ++i) {
+                step();
+                while (!detail::number(a.at(i, col))->is_zero()) {
+                    if (!detail::number(pivot)->is_zero()) reduce(i, false);
+                    if (detail::number(a.at(i, col))->is_zero()) break;
+                    for (auto *m : {&a, &left}) {
+                        take(execution_.step(m->cols));
+                        for (std::size_t j = 0; j < m->cols; ++j)
+                            std::swap(m->at(i, j), m->at(row, j));
+                    }
+                }
+            }
+            if (detail::number(pivot)->is_zero()) continue;
+            if (detail::number(pivot)->is_negative()) {
+                for (auto *m : {&a, &left}) {
+                    for (std::size_t j = 0; j < m->cols; ++j) {
+                        step();
+                        auto &x = m->at(row, j);
+                        if (!detail::number(x)->is_zero()) x = take(negate(x, context()));
+                    }
+                }
+            }
+            for (std::size_t i = 0; i < row; ++i) reduce(i, true);
+            ++row;
+        }
+        return {output(std::move(a)), output(std::move(left))};
+    }
+    SmithForm smith(Entries a) {
+        integral_entries(a);
+        auto left = identity(a.rows), right = identity(a.cols);
+        // Apply each elementary operation to A and its corresponding multiplier.
+        auto pair = [&](bool rows, std::size_t i, std::size_t j, auto operation) {
+            for (auto *m : {&a, rows ? &left : &right}) {
+                const auto size = rows ? m->cols : m->rows;
+                take(execution_.step(size));
+                for (std::size_t k = 0; k < size; ++k) {
+                    if (rows) operation(m->at(i, k), m->at(j, k));
+                    else operation(m->at(k, i), m->at(k, j));
+                }
+            }
+        };
+        auto exchange = [&](bool rows, std::size_t i, std::size_t j) {
+            if (i != j) pair(rows, i, j, [](Expression &x, Expression &y) { std::swap(x, y); });
+        };
+        for (std::size_t k = 0; k < std::min(a.rows, a.cols); ++k) {
+            auto &pivot = a.at(k, k);
+            for (std::size_t i = k; i < a.rows && detail::number(pivot)->is_zero(); ++i) {
+                for (std::size_t j = k; j < a.cols; ++j) {
+                    step();
+                    if (detail::number(a.at(i, j))->is_zero()) continue;
+                    exchange(true, i, k);
+                    exchange(false, j, k);
+                    break;
+                }
+            }
+            if (detail::number(pivot)->is_zero()) break;
+            auto clear = [&](bool rows) {
+                for (std::size_t i = k + 1; i < (rows ? a.rows : a.cols); ++i) {
+                    step();
+                    auto &entry = rows ? a.at(i, k) : a.at(k, i);
+                    if (detail::number(entry)->is_zero()) continue;
+                    auto qr = take(numbers::divmod(entry, pivot, context()));
+                    if (!detail::number(qr.quotient)->is_zero()) {
+                        pair(rows, i, k, [&](Expression &x, const Expression &y) {
+                            if (&x == &entry || detail::number(y)->is_zero()) return;
+                            x = arithmetic(Kind::Subtract, x, arithmetic(Kind::Multiply, qr.quotient, y));
+                        });
+                        entry = std::move(qr.remainder);
+                    }
+                    if (!detail::number(entry)->is_zero()) {
+                        exchange(rows, i, k);
+                        return false;
+                    }
+                }
+                return true;
+            };
+            for (;;) {
+                if (!clear(true) || !clear(false)) continue;
+                if (detail::number(pivot)->is_negative()) {
+                    pivot = take(negate(pivot, context()));
+                    for (std::size_t j = 0; j < left.cols; ++j) {
+                        step();
+                        left.at(k, j) = take(negate(left.at(k, j), context()));
+                    }
+                }
+                if (same_structure(pivot, one_)) break;
+                // If the pivot does not divide the trailing block, expose a
+                // nonmultiple in its row. The next Euclidean step lowers |pivot|.
+                bool divides = true;
+                for (std::size_t i = k + 1; i < a.rows && divides; ++i) {
+                    for (std::size_t j = k + 1; j < a.cols; ++j) {
+                        step();
+                        const auto &x = a.at(i, j);
+                        if (detail::number(x)->is_zero()) continue;
+                        auto qr = take(numbers::divmod(x, pivot, context()));
+                        if (detail::number(qr.remainder)->is_zero()) continue;
+                        pair(true, k, i, [&](Expression &u, const Expression &v) {
+                            if (!detail::number(v)->is_zero()) u = arithmetic(Kind::Add, u, v);
+                        });
+                        divides = false;
+                        break;
+                    }
+                }
+                if (divides) break;
+            }
+        }
+        return {output(std::move(a)), output(std::move(left)), output(std::move(right))};
     }
     Expression det(Entries a) {
         step();
@@ -1102,7 +1338,7 @@ public:
         return result;
     }
     Entries solve_columns(Entries input, std::optional<Entries> rhs = std::nullopt,
-        const Expression *untransposed = nullptr) {
+        const Expression *untransposed = nullptr, bool conditional = false) {
         const auto size = input.rows;
         const auto columns = rhs ? rhs->cols : size;
         auto augmented = blank(size, sum(size, columns));
@@ -1133,8 +1369,7 @@ public:
             }
             return solution;
         } catch (const Unresolved &) {
-            // Cayley-Hamilton divides only by the certified determinant, so
-            // a matrix can be inverted even when every individual pivot is unknown.
+            // Cayley-Hamilton needs only det(A) != 0, not a particular pivot chart.
             auto coefficients = characteristic(input);
             // Transposition preserves det(A); retain the caller's proof subject.
             const auto determinant = untransposed ? det(entries(*untransposed)) : size == 2 ? det(input) :
@@ -1142,7 +1377,11 @@ public:
             const auto proof = nonzero(determinant);
             if (proof == Verdict::Disproven)
                 throw Failure{ErrorCode::Domain, "singular coefficient matrix", 0, 0, FailureReason::SingularMatrix};
-            if (proof == Verdict::Undetermined) throw;
+            if (proof == Verdict::Undetermined) {
+                if (!conditional) throw;
+                premise({determinant, Property::Nonzero});
+            }
+            detail::AssumptionScope scope(context(), conditions_);
             auto right = rhs ? std::move(*rhs) : blank(size, size);
             if (!rhs)
                 for (std::size_t i = 0; i < size; ++i) right.at(i, i) = one_;
@@ -1163,6 +1402,29 @@ public:
             }
             return solution;
         }
+    }
+    Expression square_solution(const Expression &coefficients, const Expression *rhs,
+                               bool right, bool conditional) {
+        const auto a = shape(coefficients, true);
+        if (rhs) {
+            const auto b = shape(*rhs);
+            if (a.rows != (right ? b.cols : b.rows))
+                throw Failure{ErrorCode::InvalidArgument,
+                    right ? "right solve dimensions differ" : "left solve dimensions differ",
+                    0, 0, FailureReason::DimensionMismatch};
+        }
+        const auto input = [&](const Expression &matrix) {
+            auto values = conditional ? conditional_entries(matrix, Property::Finite) : entries(matrix);
+            if (right) return transpose(std::move(values));
+            return values;
+        };
+        auto matrix = input(coefficients);
+        std::optional<Entries> columns;
+        if (rhs) columns = input(*rhs);
+        detail::AssumptionScope scope(context(), conditions_);
+        auto result = solve_columns(std::move(matrix), std::move(columns), right ? &coefficients : nullptr, conditional);
+        if (right) result = transpose(std::move(result));
+        return finish(output(std::move(result)));
     }
     std::vector<std::size_t> free_columns(const Elimination &result, std::size_t columns) {
         count(columns - result.pivots.size(), 1);
@@ -1197,6 +1459,116 @@ public:
         }
         return shifted;
     }
+    void scale(Entries &matrix, const Expression &factor) {
+        for (auto &entry : matrix.values) {
+            step();
+            if (const auto *number = detail::number(entry); number && number->is_zero()) continue;
+            entry = arithmetic(Kind::Multiply, std::move(entry), factor);
+        }
+    }
+    void add_diagonal(Entries &matrix, const Expression &value) {
+        for (std::size_t i = 0; i < matrix.rows; ++i) {
+            step();
+            matrix.at(i, i) = arithmetic(Kind::Add, std::move(matrix.at(i, i)), value);
+        }
+    }
+    std::optional<Entries> conjugate_exponential(const Entries &input, const Expression &t,
+                                                const std::vector<lmcas::solve::PolynomialRoot> &roots) {
+        if (roots.size() != 2 || roots.back().value.kind() != Kind::Complex) return {};
+        const auto &z = roots.back().value;
+        auto conjugate = simplified(take(apply(Function::Conjugate, z, context())));
+        if (!same_structure(conjugate, roots.front().value)) return {};
+        const auto center = take(z.child(0)), frequency = absolute(take(z.child(1)));
+        if (nonzero(frequency) != Verdict::Proven) return {};
+        // For a conjugate pair a +/- ib, B=(A-aI)/b satisfies B^2=-I
+        // unless there are nontrivial Jordan blocks.
+        auto result = shift(input, center);
+        for (auto &entry : result.values) {
+            step();
+            entry = arithmetic(Kind::Divide, std::move(entry), frequency);
+        }
+        if (roots.front().multiplicity > 1 || roots.back().multiplicity > 1) {
+            auto square = product(result, result);
+            add_diagonal(square, one_);
+            for (const auto &entry : square.values)
+                if (nonzero(entry) != Verdict::Disproven) return {};
+        }
+        auto angle = arithmetic(Kind::Multiply, frequency, t);
+        auto envelope = simplified(take(apply(Function::Exp, arithmetic(Kind::Multiply, center, t), context())));
+        scale(result, arithmetic(Kind::Multiply, envelope, simplified(take(apply(Function::Sin, angle, context())))));
+        add_diagonal(result, arithmetic(Kind::Multiply, envelope, simplified(take(apply(Function::Cos, angle, context())))));
+        return result;
+    }
+    Entries matrix_function(const Entries &input, const Expression &argument, bool exponential) {
+        const auto n = input.rows;
+        if (n == 0) return identity(0);
+        const auto roots = resolved_spectrum(input);
+        if (exponential)
+            if (auto result = conjugate_exponential(input, argument, roots)) return std::move(*result);
+        std::vector<Expression> nodes, coefficients;
+        nodes.reserve(n);
+        coefficients.reserve(n);
+        // Hermite interpolation in Newton form. For coincident nodes
+        // the divided difference of order j is f^(j)(lambda)/j!.
+        for (const auto &root : roots) {
+            step();
+            const auto start = nodes.size();
+            const auto &lambda = root.value;
+            auto factor = one_;
+            const auto nz = exponential ? Verdict::Proven : nonzero(lambda);
+            const auto value = exponential ?
+                simplified(take(apply(Function::Exp, arithmetic(Kind::Multiply, argument, lambda), context()))) : one_;
+            for (std::size_t j = 0; j < root.multiplicity; ++j) {
+                step();
+                nodes.push_back(lambda);
+                const auto order = j == 0 ? zero_ : take(numbers::from_unsigned(j, context()));
+                if (j != 0 && nz != Verdict::Disproven) {
+                    auto numerator = argument;
+                    if (!exponential && j > 1)
+                        numerator = arithmetic(Kind::Subtract, argument, arithmetic(Kind::Subtract, order, one_));
+                    factor = arithmetic(Kind::Divide, arithmetic(Kind::Multiply, factor, numerator), order);
+                }
+                if (exponential) {
+                    coefficients.push_back(j == 0 ? value : arithmetic(Kind::Multiply, factor, value));
+                } else if (nz == Verdict::Disproven) {
+                    auto equal = take(relations::relation(RelationOp::Equal, argument, order, context()));
+                    coefficients.push_back(simplified(take(piecewise({{one_, std::move(equal)}}, zero_, context()))));
+                } else {
+                    auto remaining = j == 0 ? argument : arithmetic(Kind::Subtract, argument, order);
+                    auto term = arithmetic(Kind::Power, lambda, std::move(remaining));
+                    if (j != 0) term = arithmetic(Kind::Multiply, factor, std::move(term));
+                    if (nz == Verdict::Undetermined) {
+                        auto less = take(relations::relation(RelationOp::Less, argument, order, context()));
+                        auto equal = take(relations::relation(RelationOp::Equal, argument, order, context()));
+                        term = take(piecewise({{zero_, std::move(less)}, {one_, std::move(equal)}},
+                                              std::move(term), context()));
+                    }
+                    coefficients.push_back(std::move(term));
+                }
+                for (std::size_t i = start; i-- > 0;) {
+                    step();
+                    const auto &right = i + 1 == start ? coefficients.back() : coefficients[i + 1];
+                    coefficients[i] = arithmetic(Kind::Divide,
+                        arithmetic(Kind::Subtract, right, std::move(coefficients[i])),
+                        arithmetic(Kind::Subtract, lambda, nodes[i]));
+                }
+            }
+            // Entry i now represents the difference on nodes [i, end).
+            std::reverse(coefficients.begin() + start, coefficients.end());
+        }
+        if (nodes.size() != n) throw Failure{ErrorCode::InternalInvariant, "incomplete characteristic spectrum"};
+        if (n == 1) return {1, 1, std::move(coefficients)};
+        auto result = shift(input, nodes[1]);
+        scale(result, coefficients.front());
+        add_diagonal(result, coefficients[1]);
+        for (std::size_t k = 2; k < n; ++k) {
+            step();
+            result = product(shift(input, nodes[k]), result);
+            add_diagonal(result, coefficients[k]);
+        }
+        return result;
+    }
+
     std::pair<Elimination, bool> eigen_reduction(Entries shifted) {
         const auto n = shifted.rows;
         // Prefer a known off-diagonal pivot to division by a radical.
@@ -1293,6 +1665,42 @@ public:
         }
         return {std::move(vectors), std::move(free)};
     }
+    bool diagonalizable(const Entries &input) {
+        const auto roots = resolved_spectrum(input);
+        for (const auto &root : roots) {
+            step();
+            if (root.multiplicity == 1) continue;
+            auto reduced = eigen_reduction(shift(input, root.value)).first;
+            if (reduced.split_column) throw Unresolved{};
+            if (input.rows - reduced.pivots.size() != root.multiplicity) return false;
+        }
+        return true;
+    }
+    PrincipalComponent leading_component(const Entries &input) {
+        require_symmetric(input);
+        const auto roots = resolved_spectrum(input);
+        auto largest = zero_, total = zero_;
+        for (const auto &root : roots) {
+            step();
+            auto sign = take(detail::compare_real_values(root.value, zero_, execution_));
+            if (!sign) throw Unresolved{};
+            if (*sign < 0) throw Failure{ErrorCode::Domain, "covariance matrix has negative variance"};
+            if (*sign == 0) continue;
+            auto order = take(detail::compare_real_values(root.value, largest, execution_));
+            if (!order) throw Unresolved{};
+            if (*order > 0) largest = root.value;
+            total = arithmetic(Kind::Add, std::move(total), arithmetic(Kind::Multiply,
+                root.value, take(numbers::from_unsigned(root.multiplicity, context()))));
+        }
+        if (same_structure(largest, zero_)) throw Failure{ErrorCode::Domain, "zero total variance"};
+        auto basis = orthogonalize(jordan_kernel(shift(input, largest)).vectors, false, true);
+        normalize(basis);
+        auto directions = finish(std::move(basis.vectors), false);
+        auto ratio = finish(arithmetic(Kind::Divide, largest, total));
+        take(execution_.nodes(sum(detail::ExpressionAccess::get(directions)->occurrences,
+                                  detail::ExpressionAccess::get(ratio)->occurrences)));
+        return {std::move(directions), std::move(ratio)};
+    }
     void jordan_blocks(const Entries &input, const lmcas::solve::PolynomialRoot &root,
                        Entries &vectors, Entries &form, std::size_t end) {
         const auto n = input.rows;
@@ -1359,9 +1767,7 @@ public:
         }
     }
     JordanForm jordan(const Entries &input) {
-        std::optional<Expression> separation;
-        const auto roots = spectrum(input, &separation);
-        if (separation) throw Unresolved{};
+        const auto roots = resolved_spectrum(input);
         const auto n = input.rows;
         auto vectors = blank(n, n), form = blank(n, n);
         std::size_t end = 0;
@@ -1477,6 +1883,28 @@ Outcome<std::optional<Expression>> integer_power(Expression matrix, std::int64_t
         return work.finish(work.integer_power(work.entries(matrix), exponent), false);
     });
 }
+Outcome<std::optional<Expression>> natural_power(Expression matrix, Expression exponent, Context &context) {
+    return run<Expression>(context, [&](MatrixWork &work) {
+        const auto dimensions = work.shape(matrix, true);
+        work.scalar(exponent);
+        work.require(exponent, Property::Natural);
+        exponent = work.exact_entry(std::move(exponent));
+        if (const auto n = take(numbers::to_int64(exponent, context))) {
+            if (*n == 0) return work.output(work.identity(dimensions.rows));
+            return work.finish(work.integer_power(work.entries(matrix), *n), false);
+        }
+        return work.finish(work.matrix_function(work.entries(matrix), exponent, false), false);
+    });
+}
+Outcome<std::optional<Expression>> exponential(Expression matrix, Expression t, Context &context) {
+    return run<Expression>(context, [&](MatrixWork &work) {
+        work.shape(matrix, true);
+        work.scalar(t);
+        work.require(t, Property::Finite);
+        t = work.exact_entry(std::move(t));
+        return work.finish(work.matrix_function(work.entries(matrix), t, true), false);
+    });
+}
 Outcome<std::optional<Expression>> elementwise(
     Expression left, Expression right, Elementwise operation, Context &context) {
     return run<Expression>(context, [&](MatrixWork &work) {
@@ -1558,12 +1986,8 @@ Outcome<std::optional<Expression>> solve_triangular(
 Outcome<std::optional<Expression>> least_squares(Expression coefficients, Expression rhs, Context &context) {
     return run<Expression>(context, [&](MatrixWork &work) {
         const auto a = work.shape(coefficients), b = work.right_shape(rhs, a.rows);
-        if (a.rows < a.cols)
-            throw Failure{ErrorCode::InvalidArgument, "least squares requires at least as many rows as columns", 0, 0, FailureReason::DimensionMismatch};
-        const auto input = work.entries(coefficients), right = work.entries(rhs);
-        const auto transposed = work.adjoint(input);
-        auto gram = work.product(transposed, input), projected = work.product(transposed, right);
-        return work.finish(work.solve_columns(std::move(gram), std::move(projected)), b.kind == ShapeKind::Vector);
+        const auto input = work.entries(coefficients);
+        return work.finish(work.minimum_norm(input, work.entries(rhs)), b.kind == ShapeKind::Vector);
     });
 }
 Outcome<std::optional<Expression>> lu_solve(const LUFactorization &factor, Expression rhs, Context &context) {
@@ -1642,13 +2066,24 @@ Outcome<std::optional<Expression>> cholesky(Expression matrix, Context &context)
 Outcome<std::optional<Expression>> pseudoinverse(Expression matrix, Context &context) {
     return run<Expression>(context, [&](MatrixWork &work) {
         work.shape(matrix);
-        return work.pseudoinverse(work.entries(matrix));
+        return work.finish(work.minimum_norm(work.entries(matrix)), false);
     });
 }
 Outcome<std::optional<QuadraticClassification>> classify_quadratic_form(Expression matrix, Context &context) {
     return run<QuadraticClassification>(context, [&](MatrixWork &work) {
         work.shape(matrix, true);
         return work.classify_quadratic_form(work.entries(matrix, Property::Real));
+    });
+}
+Outcome<std::optional<PositiveDefinitenessRegions>> positive_definiteness_regions(
+    Expression matrix, Expression parameter, Context &context) {
+    return run<PositiveDefinitenessRegions>(context, [&](MatrixWork &work) {
+        work.shape(matrix, true);
+        work.scalar(parameter);
+        if (parameter.kind() != Kind::Symbol)
+            throw Failure{ErrorCode::InvalidArgument, "matrix parameter must be a symbol"};
+        detail::AssumptionScope scope(context, parameter, BindingDomain::Real);
+        return work.positive_regions(work.entries(matrix, Property::Real), parameter);
     });
 }
 Outcome<std::optional<semantics::Result>> gram_schmidt(Expression column_vectors, bool normalize, Context &context) {
@@ -1771,6 +2206,15 @@ Outcome<std::optional<Expression>> characteristic_polynomial(Expression matrix, 
         return result;
     });
 }
+Outcome<std::optional<Expression>> minimal_polynomial(Expression matrix, Expression variable, Context &context) {
+    return run<Expression>(context, [&](MatrixWork &work) {
+        work.shape(matrix, true);
+        work.scalar(variable);
+        if (variable.kind() != Kind::Symbol)
+            throw Failure{ErrorCode::InvalidArgument, "minimal polynomial variable must be a symbol"};
+        return work.minimal_polynomial(matrix, variable);
+    });
+}
 Outcome<std::optional<std::size_t>> rank(Expression matrix, Context &context) {
     return run<std::size_t>(context, [&](MatrixWork &work) {
         const auto shape = work.shape(matrix);
@@ -1783,11 +2227,18 @@ Outcome<std::optional<std::vector<RankCase>>> rank_cases(Expression matrix, Cont
         return work.rank_cases(work.conditional_entries(matrix, Property::Finite));
     });
 }
-Outcome<std::optional<Expression>> rref(Expression matrix, Context &context) {
-    return run<Expression>(context, [&](MatrixWork &work) {
+Outcome<std::optional<RowReduction>> rref_with_pivots(Expression matrix, Context &context) {
+    return run<RowReduction>(context, [&](MatrixWork &work) {
         const auto shape = work.shape(matrix);
-        return work.finish(work.output(work.eliminate(work.entries(matrix), shape.cols).matrix));
+        auto result = work.eliminate(work.entries(matrix), shape.cols);
+        return RowReduction{work.finish(std::move(result.matrix), false), std::move(result.pivots)};
     });
+}
+Outcome<std::optional<Expression>> rref(Expression matrix, Context &context) {
+    auto result = rref_with_pivots(std::move(matrix), context);
+    if (!result) return result.error();
+    if (!result.value()) return std::optional<Expression>{};
+    return std::optional<Expression>{std::move(result.value()->matrix)};
 }
 Outcome<std::optional<Expression>> nullspace(Expression matrix, Context &context) {
     return run<Expression>(context, [&](MatrixWork &work) {
@@ -1796,30 +2247,37 @@ Outcome<std::optional<Expression>> nullspace(Expression matrix, Context &context
         return work.finish(work.output(work.basis(result, shape.cols, work.free_columns(result, shape.cols))));
     });
 }
+Outcome<std::optional<HermiteForm>> hermite(Expression matrix, Context &context) {
+    return run<HermiteForm>(context, [&](MatrixWork &work) {
+        work.shape(matrix);
+        return work.hermite(work.entries(matrix, Property::Integer));
+    });
+}
+Outcome<std::optional<SmithForm>> smith(Expression matrix, Context &context) {
+    return run<SmithForm>(context, [&](MatrixWork &work) {
+        work.shape(matrix);
+        return work.smith(work.entries(matrix, Property::Integer));
+    });
+}
 Outcome<std::optional<Expression>> inverse(Expression matrix, Context &context) {
     return run<Expression>(context, [&](MatrixWork &work) {
-        work.shape(matrix, true);
-        return work.finish(work.output(work.solve_columns(work.entries(matrix))));
+        return work.square_solution(matrix, nullptr, false, false);
     });
 }
 Outcome<std::optional<Expression>> solve_left(Expression coefficients, Expression rhs, Context &context) {
     return run<Expression>(context, [&](MatrixWork &work) {
-        const auto a = work.shape(coefficients, true), b = work.shape(rhs);
-        if (a.rows != b.rows)
-            throw Failure{ErrorCode::InvalidArgument, "left solve dimensions differ", 0, 0, FailureReason::DimensionMismatch};
-        auto input = work.entries(coefficients), right = work.entries(rhs);
-        return work.finish(work.output(work.solve_columns(std::move(input), std::move(right))));
+        return work.square_solution(coefficients, &rhs, false, false);
     });
 }
 Outcome<std::optional<Expression>> solve_right(Expression rhs, Expression coefficients, Context &context) {
     return run<Expression>(context, [&](MatrixWork &work) {
-        const auto a = work.shape(coefficients, true), b = work.shape(rhs);
-        if (a.rows != b.cols)
-            throw Failure{ErrorCode::InvalidArgument, "right solve dimensions differ", 0, 0, FailureReason::DimensionMismatch};
-        auto input = work.transpose(work.entries(coefficients));
-        auto right = work.transpose(work.entries(rhs));
-        return work.finish(work.output(work.transpose(
-            work.solve_columns(std::move(input), std::move(right), &coefficients))));
+        return work.square_solution(coefficients, &rhs, true, false);
+    });
+}
+Outcome<std::optional<semantics::Result>> solve_square(
+    Expression coefficients, std::optional<Expression> rhs, bool right, Context &context) {
+    return run<semantics::Result>(context, [&](MatrixWork &work) {
+        return work.conditional(work.square_solution(coefficients, rhs ? &*rhs : nullptr, right, true));
     });
 }
 Outcome<std::optional<LinearSolution>> solve(Expression coefficients, Expression rhs, Context &context) {
@@ -1897,6 +2355,18 @@ Outcome<std::optional<std::vector<Eigenspace>>> eigenspaces(Expression matrix, C
     return run<std::vector<Eigenspace>>(context, [&](MatrixWork &work) {
         work.shape(matrix, true);
         return work.eigenspaces(work.entries(matrix));
+    });
+}
+Outcome<std::optional<bool>> diagonalizable(Expression matrix, Context &context) {
+    return run<bool>(context, [&](MatrixWork &work) {
+        work.shape(matrix, true);
+        return work.diagonalizable(work.entries(matrix));
+    });
+}
+Outcome<std::optional<PrincipalComponent>> leading_principal_component(Expression covariance, Context &context) {
+    return run<PrincipalComponent>(context, [&](MatrixWork &work) {
+        work.shape(covariance, true);
+        return work.leading_component(work.entries(covariance, Property::Real));
     });
 }
 Outcome<std::optional<JordanForm>> jordan(Expression matrix, Context &context) {
