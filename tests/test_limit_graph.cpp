@@ -4,7 +4,7 @@
 #include <lmcas/rules.hpp>
 #include <lmcas/text.hpp>
 
-#include "scope.hpp"
+#include "semantics/scope.hpp"
 
 #include <cstdio>
 #include <cstdlib>

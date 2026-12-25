@@ -201,6 +201,104 @@ bool payload_and_grids() {
     return true;
 }
 
+bool time_resolution() {
+    Context context(budget());
+    const auto zero = n("0", context), one = n("1", context), scale = n("1e25", context);
+    const auto width = take(divide(one, scale, context));
+    const auto end = take(add(one, width, context));
+    const auto step = take(divide(width, n("10", context), context));
+    ode::IVP request{one, {zero}, {one, end, end}, Method::RK4, {step, zero, zero, zero, 10},
+        [scale](const Expression &, const std::vector<Expression> &, Context &) -> Outcome<std::vector<Expression>> {
+            return std::vector<Expression>{scale};
+        }, {}, {}};
+    for (const auto precision : {15, 30}) {
+        const auto solution = take(ode::solve_ivp(request, precision, context));
+        CHECK(solution.stop == Stop::Complete && solution.accepted_steps == 10 && solution.rhs_evaluations == 40);
+        CHECK(solution.samples.size() == 3 && equal(solution.samples[0].state[0], zero, context));
+        CHECK(equal(solution.last.time, end, context) && solution.last.time.precision() == precision);
+        CHECK(equal(solution.last.state[0], one, context));
+    }
+    request.initial_time = end;
+    request.times = {one};
+    const auto backward = take(ode::solve_ivp(request, 15, context));
+    CHECK(backward.stop == Stop::Complete && backward.accepted_steps == 10);
+    CHECK(equal(backward.last.state[0], n("-1", context), context));
+    request.times = {one, end};
+    const auto reversed = ode::solve_ivp(request, 15, context);
+    CHECK(!reversed && reversed.error().code == ErrorCode::InvalidArgument);
+
+    const auto origin = n("1e14", context);
+    request.initial_time = origin;
+    request.times = {take(add(origin, n("10", context), context))};
+    request.controls.initial_step = n("0.7", context);
+    request.controls.maximum_steps = 15;
+    request.rhs = [origin](const Expression &time, const std::vector<Expression> &, Context &owner)
+        -> Outcome<std::vector<Expression>> {
+        return std::vector<Expression>{take(subtract(time, origin, owner))};
+    };
+    const auto shifted = take(ode::solve_ivp(request, 15, context));
+    CHECK(shifted.stop == Stop::Complete && shifted.accepted_steps == 15);
+    CHECK(near(shifted.last.state[0], n("50", context), "1e-11", context));
+    return true;
+}
+
+bool rational_steps() {
+    Context context;
+    const auto zero = n("0", context), one = n("1", context);
+    const auto third = take(divide(one, n("3", context), context));
+    ode::IVP request{zero, {zero}, {one}, Method::Euler, {third, zero, zero, zero, 3},
+        [one](const Expression &, const std::vector<Expression> &, Context &) -> Outcome<std::vector<Expression>> {
+            return std::vector<Expression>{one};
+        }, {}, {}};
+    const auto delta = n("1e-50", context);
+    for (const auto &step : {third, take(add(third, delta, context))}) {
+        request.controls.initial_step = step;
+        const auto solution = take(ode::solve_ivp(request, 15, context));
+        CHECK(solution.stop == Stop::Complete && solution.accepted_steps == 3);
+        CHECK(equal(solution.last.time, one, context) && near(solution.last.state[0], one, "1e-13", context));
+    }
+    request.controls.initial_step = take(subtract(third, delta, context));
+    const auto short_step = take(ode::solve_ivp(request, 15, context));
+    CHECK(short_step.stop == Stop::StepLimit && short_step.accepted_steps == 3 && short_step.samples.empty());
+    CHECK(take(numeric_compare(short_step.last.time, one, context)) < 0);
+    CHECK(near(short_step.last.time, take(subtract(one, n("3e-50", context), context)), "1e-51", context));
+
+    const auto start = take(divide(one, n("7", context), context));
+    const auto mid = take(add(start, one, context));
+    request.initial_time = start;
+    request.times = {mid, mid, take(add(mid, one, context))};
+    request.controls.initial_step = one;
+    request.controls.maximum_steps = 2;
+    const auto shifted = take(ode::solve_ivp(request, 15, context));
+    CHECK(shifted.stop == Stop::Complete && shifted.accepted_steps == 2 && shifted.samples.size() == 3);
+    CHECK(equal(shifted.samples[1].state[0], one, context) && equal(shifted.last.state[0], n("2", context), context));
+    return true;
+}
+
+bool component_updates() {
+    Context context;
+    const auto zero = n("0", context), one = n("1", context), large = n("1e8", context);
+    for (const auto method : {Method::RK4, Method::CashKarp}) {
+        auto offset = zero;
+        ode::IVP request{zero, {large, zero}, {one}, method, {one, zero, n("0.001", context), zero, 1},
+            [&](const Expression &time, const std::vector<Expression> &, Context &owner)
+                -> Outcome<std::vector<Expression>> {
+                auto square = take(multiply(time, time, owner));
+                // 24t^2 - 8 integrates to zero and is exact at all stage times at six digits.
+                auto slope = take(subtract(take(multiply(n("24", owner), square, owner)), n("8", owner), owner));
+                return std::vector<Expression>{take(add(slope, offset, owner)), one};
+            }, {}, {}};
+        const auto turn = take(ode::solve_ivp(request, 6, context));
+        CHECK(turn.stop == Stop::Complete && turn.accepted_steps == 1);
+        CHECK(equal(turn.last.state[0], large, context) && equal(turn.last.state[1], one, context));
+        offset = n("0.0001", context);
+        const auto lost = take(ode::solve_ivp(request, 6, context));
+        CHECK(lost.stop == Stop::RoundoffLimit && lost.accepted_steps == 0 && lost.samples.empty());
+        CHECK(equal(lost.last.time, zero, context) && equal(lost.last.state[1], zero, context));
+    }
+    return true;
+}
+
 bool default_limits() {
     Context context;
     const auto zero = n("0", context), one = n("1", context);
@@ -264,6 +362,15 @@ bool stops() {
     const auto small = take(ode::solve_ivp(request, 40, context));
     CHECK(small.stop == Stop::StepSizeLimit && small.accepted_steps == 0);
     CHECK(equal(small.last.state[0], n("1", context), context));
+    CHECK(small.local_error_norm && take(numeric_compare(*small.local_error_norm, n("1", context), context)) > 0);
+
+    request = exponential(Method::ImplicitEuler, context);
+    request.controls.initial_step = n("1", context);
+    request.controls.maximum_step = request.controls.initial_step;
+    request.times = {n("1", context)};
+    const auto singular = take(ode::solve_ivp(request, 30, context));
+    CHECK(singular.stop == Stop::SingularJacobian && !singular.accepted_steps && singular.rejected_steps == 1);
+    CHECK(!singular.local_error_norm && equal(singular.last.time, n("0", context), context));
 
     request = exponential(Method::ImplicitEuler, context);
     request.controls.maximum_newton_iterations = 1;
@@ -376,6 +483,73 @@ bool failures_and_recovery() {
     return true;
 }
 
+bool dense_events() {
+    Context context(budget());
+    auto request = exponential(Method::RK4, context);
+    const auto zero = n("0", context), one = n("1", context), half = n("0.5", context);
+    request.initial_time = one;
+    request.times = {one, n("0.75", context), half, zero};
+    request.controls = {one, zero, zero, zero, 1};
+    request.dense_output = true;
+    request.rhs = [](const Expression &t, const std::vector<Expression> &, Context &ctx)
+        -> Outcome<std::vector<Expression>> { return std::vector<Expression>{take(add(t, t, ctx))}; };
+    request.event = [half](const Expression &, const std::vector<Expression> &y, Context &ctx)
+        -> Outcome<std::vector<Expression>> { return std::vector<Expression>{take(subtract(y[0], half, ctx))}; };
+    request.event_direction = -1;
+    request.terminal = true;
+    auto result = take(ode::solve_ivp(request, 40, context));
+    CHECK(result.stop == Stop::Event && result.samples.size() == 2 && result.events.size() == 1);
+    CHECK(equal(result.samples.back().state[0], n("0.5625", context), context));
+    CHECK(near(result.last.time, n("0.7071067811865475244008443621048490392848", context), "1e-37", context));
+    CHECK(equal(result.last.time, result.events[0].time, context));
+    CHECK(near(result.last.state[0], half, "1e-37", context));
+
+    request.controls.initial_step = half;
+    request.controls.maximum_steps = 2;
+    request.terminal = false;
+    request.event = [half](const Expression &t, const std::vector<Expression> &, Context &ctx)
+        -> Outcome<std::vector<Expression>> { return std::vector<Expression>{take(subtract(t, half, ctx))}; };
+    result = take(ode::solve_ivp(request, 40, context));
+    CHECK(result.stop == Stop::Complete && result.events.size() == 1 && result.samples.size() == 4);
+    CHECK(equal(result.events[0].time, half, context) && equal(result.events[0].state[0], n("0.25", context), context));
+    CHECK(equal(result.last.time, zero, context));
+    const auto linear = request.event;
+    request.event = [half](const Expression &t, const std::vector<Expression> &, Context &ctx)
+        -> Outcome<std::vector<Expression>> {
+        const auto d = take(subtract(t, half, ctx));
+        return std::vector<Expression>{take(multiply(d, d, ctx))};
+    };
+    result = take(ode::solve_ivp(request, 40, context));
+    CHECK(result.stop == Stop::Complete && result.events.empty());
+    request.event_direction = 0;
+    result = take(ode::solve_ivp(request, 40, context));
+    CHECK(result.events.size() == 1 && equal(result.events[0].time, half, context));
+    request.event = linear;
+    request.terminal = true;
+    request.initial_time = half;
+    request.times = {half, zero};
+    result = take(ode::solve_ivp(request, 40, context));
+    CHECK(result.stop == Stop::Event && result.samples.size() == 1 && result.rhs_evaluations == 0);
+    CHECK(equal(result.last.time, half, context));
+    request.event = [](const Expression &, const std::vector<Expression> &, Context &)
+        -> Outcome<std::vector<Expression>> { return Failure{ErrorCode::UnknownName, "event failure"}; };
+    auto failure = ode::solve_ivp(request, 40, context);
+    CHECK(!failure && failure.error().code == ErrorCode::UnknownName);
+
+    auto adaptive = exponential(Method::CashKarp, context);
+    adaptive.controls.initial_step = one;
+    adaptive.controls.maximum_step = one;
+    adaptive.controls.maximum_steps = 1;
+    adaptive.dense_output = true;
+    adaptive.event = [half](const Expression &t, const std::vector<Expression> &, Context &ctx)
+        -> Outcome<std::vector<Expression>> { return std::vector<Expression>{take(subtract(t, half, ctx))}; };
+    result = take(ode::solve_ivp(adaptive, 30, context));
+    CHECK(result.stop == Stop::StepLimit && result.rejected_steps == 1);
+    CHECK(result.event_evaluations == 1 && result.events.empty() && result.samples.size() == 1);
+    CHECK(equal(result.last.time, zero, context));
+    return true;
+}
+
 bool callback_failure_status() {
     const auto rounded = LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED;
     const Failure original{ErrorCode::UnknownName, "retained ODE callback flags", 37,
@@ -413,8 +587,9 @@ bool callback_failure_status() {
 int main() {
     try {
         return seven_methods() && rational_and_symbolic_callbacks() && supplied_derivatives() &&
-            payload_and_grids() && default_limits() && stops() && failures_and_recovery() &&
-            callback_failure_status() ? 0 : 1;
+            payload_and_grids() && time_resolution() && rational_steps() && component_updates() &&
+            default_limits() && stops() && failures_and_recovery() &&
+            dense_events() && callback_failure_status() ? 0 : 1;
     } catch (const Failure &failure) {
         std::fprintf(stderr, "%s\n", failure.message);
         return 1;

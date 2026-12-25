@@ -185,6 +185,13 @@ static int elementary_tables() {
 }
 
 static int products_and_substitutions() {
+    for (const auto *input : {"(ln(x)-1)/ln(x)^2", "1/ln(x)-1/ln(x)^2"}) {
+        CHECK(certify({input, "x/ln(x)", "1/3", "1/2", "x"}) == 0);
+        CHECK(certify({input, "x/ln(x)", "2", "3", "x"}) == 0);
+    }
+    for (const auto *input : {"exp(x)*(ln(x)+1/x)", "exp(x)*ln(x)+exp(x)/x"})
+        CHECK(certify({input, "exp(x)*ln(x)", "1/2", "2", "x"}) == 0);
+    CHECK(certify({"exp(x)*sin(x)", "exp(x)*(sin(x)-cos(x))/2", "0", "1"}) == 0);
     const Example examples[] = {
         {"x*exp(x)", "(x-1)*exp(x)", "-1", "2"},
         {"x^2*exp(x)", "(x^2-2*x+2)*exp(x)", "-1", "2"},

@@ -69,11 +69,12 @@ static bool identity(const Expression &source, const Expression &x,
     return false;
 }
 static bool conditions_at(const semantics::Result &answer, const Expression &x,
-    const Expression &point, Context &context) {
+    const Expression &point, Context &context, const Rule *parameter = nullptr) {
     if (answer.conditions().empty()) return true;
     const auto replacement = take(rule(x, point, context));
     for (const auto &condition : answer.conditions()) {
         auto specialized = take(semantics::substitute(condition, replacement, context));
+        if (parameter) specialized = take(semantics::substitute(specialized, *parameter, context));
         const auto exact = take(semantics::query(specialized, context));
         if (exact.conditions().empty()) {
             if (exact.verdict() == Verdict::Disproven) return false;
@@ -125,6 +126,22 @@ static double one_sided_slope(const Expression &primitive, const Expression &x,
     return (value_at(primitive, x, nearby, context) - value_at(primitive, x, point, context)) / width;
 }
 
+static int check_slopes(const Expression &source, const Expression &x, const semantics::Result &answer,
+    const Expression &primitive, const char *const (&points)[3], const Rule *parameter = nullptr) {
+    for (const auto *text : points) {
+        Context context;
+        const auto point = expr(text, context), h = expr("1/100000", context);
+        CHECK(conditions_at(answer, x, point, context, parameter));
+        const auto plus = take(add(point, h, context)), minus = take(subtract(point, h, context));
+        const double slope = (value_at(primitive, x, plus, context) -
+            value_at(primitive, x, minus, context)) / 0.00002;
+        const double expected = value_at(source, x, point, context);
+        CHECK(std::isfinite(slope));
+        CHECK(std::abs(slope - expected) < 1e-7 * (1 + std::abs(expected)));
+    }
+    return 0;
+}
+
 static int rational_families() {
     struct Sample { const char *source; const char *points[3]; };
     const Sample samples[] = {
@@ -154,17 +171,7 @@ static int rational_families() {
         CHECK(remaining.empty());
         CHECK(answer.kind() != ResultKind::Unevaluated);
         CHECK(identity(source, x, answer, context));
-        for (const char *point_text : sample.points) {
-            Context numeric;
-            const auto point = expr(point_text, numeric), h = expr("1/100000", numeric);
-            CHECK(conditions_at(answer, x, point, numeric));
-            const auto plus = take(add(point, h, numeric)), minus = take(subtract(point, h, numeric));
-            const double slope = (value_at(answer.expression(), x, plus, numeric) -
-                value_at(answer.expression(), x, minus, numeric)) / 0.00002;
-            const double expected = value_at(source, x, point, numeric);
-            CHECK(std::isfinite(slope));
-            CHECK(std::abs(slope - expected) < 1e-7 * (1 + std::abs(expected)));
-        }
+        CHECK(check_slopes(source, x, answer, answer.expression(), sample.points) == 0);
     }
     return 0;
 }
@@ -431,48 +438,85 @@ static int trigonometric_families() {
     return 0;
 }
 
+static Expression approximate_roots(const Expression &value, Context &context) {
+    std::vector<Rule> roots;
+    const auto visit = [&](const auto &self, const Expression &node) -> void {
+        if (node.kind() == ExpressionKind::AlgebraicRoot) {
+            for (const auto &old : roots)
+                if (same_structure(old.left(), node)) return;
+            roots.push_back(take(rule(node, take(approximate(node, 24, context)), context)));
+            return;
+        }
+        for (std::size_t i = 0; i < node.child_count(); ++i) self(self, take(node.child(i)));
+    };
+    visit(visit, value);
+    return roots.empty() ? value : take(substitute(value, roots, context));
+}
+
+static int exponential_pullback() {
+    Context context;
+    const auto x = expr("x", context);
+    const auto input = expr("(exp(6*x)+exp(3*x)+exp(x))/(exp(4*x)+exp(x)+1)+_primitive_t", context);
+    const auto answer = take(calculus::antiderivative(input, x, context));
+    CHECK(answer.kind() != ResultKind::Unevaluated);
+    std::vector<Expression> leaves;
+    obligations(answer.expression(), leaves);
+    CHECK(leaves.empty());
+    const auto parameter = take(rule(expr("_primitive_t", context), expr("3", context), context));
+    const auto body = take(substitute(input, parameter, context));
+    const auto primitive = take(substitute(approximate_roots(answer.expression(), context), parameter, context));
+    const char *points[] = {"-1", "0", "1"};
+    CHECK(check_slopes(body, x, answer, primitive, points, &parameter) == 0);
+    const auto names = [&](const auto &self, const Expression &value) -> bool {
+        if (value.kind() == ExpressionKind::Symbol)
+            return value.symbol_name() == "x" || value.symbol_name() == "_primitive_t";
+        for (std::size_t i = 0; i < value.child_count(); ++i)
+            if (!self(self, take(value.child(i)))) return false;
+        return true;
+    };
+    CHECK(names(names, answer.expression()));
+    for (const auto &condition : answer.conditions()) CHECK(names(names, condition.subject));
+    return 0;
+}
+
 static int partial_fractions() {
-    struct Sample { const char *source; const char *solved; const char *remainder; };
+    struct Sample { const char *source; const char *points[3]; const char *excluded = nullptr; };
     const Sample samples[] = {
-        {"(x^5+x^2+1)/(x^4+x+1)", "x^2/2", "(1-x)/(x^4+x+1)"},
-        {"1/((x-1)*(x^4+x+1))", "ln(abs(x-1))/3-ln(abs(x^4+x+1))/12",
-            "-(4*x^2+4*x+7)/(12*(x^4+x+1))"},
-        {"1/(x^4+x+1)", "0", "1/(x^4+x+1)"},
-        {"(x^11+x^5+x)/(x^8+x^2+1)", "x^4/4", "(x-x^3)/(x^8+x^2+1)"}
+        {"(x^5+x^2+1)/(x^4+x+1)", {"-2", "0", "2"}},
+        {"1/((x-1)*(x^4+x+1))", {"-2", "0", "2"}, "1"},
+        {"1/(x^4+x+1)", {"-2", "0", "2"}},
+        {"(x^11+x^5+x)/(x^8+x^2+1)", {"-2", "0", "2"}},
+        {"1/(x^3+x+1)", {"-2", "0", "2"}},
+        {"1/(x^5-x+1)", {"-2", "0", "2"}},
+        {"1/(x^5+2*x^3+x^2+x+1)", {"-2", "0", "2"}},
+        {"1/(x^3+x+1)^3", {"-2", "0", "2"}},
+        {"(x-1)/((x-1)*(x^3+x+1))", {"-2", "0", "2"}, "1"},
+        // Two double residues, one logarithm per distinct real residue.
+        {"(2*x+1)/(x^4+2*x^3+x^2-2)", {"-2", "0", "2"}},
+        // The principal argument of (x-1)^2-1+i*(x-1) jumps at 1.
+        {"(2*x^2-4*x+4)/(x^4-4*x^3+5*x^2-2*x+1)", {"-2", "1", "2"}},
+        // Both nonreal pairs have the same real coordinate.
+        {"1/(x^4-4*x^3+11*x^2-14*x+7)", {"-2", "1", "2"}}
     };
     for (const auto &sample : samples) {
         Context context;
         const auto x = expr("x", context), source = expr(sample.source, context);
-        const auto answer = take(calculus::antiderivative(source, x, context));
+        const auto answer = take(calculus::antiderivative(source, x, context), sample.source);
         std::vector<Expression> remaining;
         obligations(answer.expression(), remaining);
-        CHECK(remaining.size() == 1);
-        if (std::string_view(sample.solved) == "0") {
-            CHECK(same_structure(answer.expression(), remaining.front()));
-            CHECK(same_structure(take(remaining.front().child(0)), source));
-            const auto point = expr("0", context);
-            const auto change = take(calculus::differentiate(take(derivative(answer.expression(),
-                {x, point, BindingDomain::Real}, context)), context));
-            CHECK(change.kind() == ResultKind::Value && change.conditions().empty());
-            CHECK(equal(change.expression(), at(source, x, point, context), context));
-            continue;
-        }
-        const auto facts = take(Assumptions::create(answer.conditions(), context));
-        Context regular({}, {}, facts);
-        const auto binding = remaining[0].binding_scope();
-        CHECK(binding && binding->domain == BindingDomain::Real);
-        const auto coordinate = take(symbol(binding->variable, regular));
-        const auto remainder = at(take(remaining[0].child(0)), coordinate, x, regular);
-        CHECK(equal(remainder, expr(sample.remainder, regular), regular));
-        const auto solved = at(answer.expression(), remaining[0], expr("0", regular), regular);
-        // Constants of integration need not match; compare the independent
-        // expected solved part through its derivative instead.
-        const auto actual_derivative = take(calculus::differentiate(solved, x, regular));
-        const auto expected_derivative = take(calculus::differentiate(expr(sample.solved, regular), x, regular));
-        CHECK(equal(actual_derivative.expression(), expected_derivative.expression(), regular));
-        CHECK(equal(take(add(actual_derivative.expression(), remainder, regular)), source, regular));
-        CHECK(identity(source, x, answer, context));
+        CHECK(remaining.empty());
+        CHECK(answer.kind() != ResultKind::Unevaluated);
+        if (sample.excluded) CHECK(!conditions_at(answer, x, expr(sample.excluded, context), context));
+        const auto primitive = approximate_roots(answer.expression(), context);
+        CHECK(check_slopes(source, x, answer, primitive, sample.points) == 0);
     }
+    // Residues 2 at the three roots of x^3+x+1 and -3 at the two roots of x^2+1.
+    Context context;
+    const auto x = expr("x", context);
+    const auto source = expr("(2*x^2-6*x+2)/(x^5+2*x^3+x^2+x+1)", context);
+    const auto answer = take(calculus::antiderivative(source, x, context));
+    CHECK(answer.kind() != ResultKind::Unevaluated);
+    CHECK(identity(source, x, answer, context));
     return 0;
 }
 
@@ -1184,6 +1228,142 @@ static int polynomial_radicals() {
     return 0;
 }
 
+static int algebraic_extensions() {
+    struct Sample { const char *source; const char *points[3]; const char *excluded; };
+    const Sample samples[] = {
+        {"(5*x^3+2)/(2*sqrt(x^3+1))", {"0", "1", "2"}, "-1"},
+        {"(x^3-3*x^2-2)/(2*(x-1)^2*sqrt(x^3+1))", {"0", "1/2", "2"}, "1"},
+        {"-3*x^2/(2*(x^3+1)^(3/2))", {"0", "1", "2"}, "-2"},
+        {"3*x^3/(2*sqrt(x^2*(x^3+1)))", {"-1/2", "1", "2"}, "0"},
+        {"(2*x^3-3*x^2-1)/(2*(x-1)^2*sqrt((x^3+1)/(x-1)))", {"-2", "2", "3"}, "0"},
+        {"(7*x^4+3)/(3*(x^4+1)^(2/3))", {"-1", "0", "1"}, nullptr},
+        {"4*x^3/(3*(x^4+1)^(2/3)*(1+(x^4+1)^(1/3)))", {"-1", "0", "1"}, nullptr},
+        {"(1+4*x^3/(3*(x^4+1)^(2/3)))/(x+(x^4+1)^(1/3))", {"-1", "0", "1"}, nullptr},
+        {"2*x/sqrt(x^4+1)", {"-1", "0", "1"}, nullptr},
+        {"2*x/sqrt(1-x^4)", {"-1/2", "0", "1/2"}, "1"},
+        {"(3*x^2+1)/(2*sqrt(x^3+x+1)*(1+sqrt(x^3+x+1)))", {"-1/2", "0", "1"}, "-1"}
+    };
+    Context context;
+    const auto x = expr("x", context);
+    for (const auto &sample : samples) {
+        const auto source = expr(sample.source, context);
+        const auto decision = take(calculus::elementary_integral(source, x, context), sample.source);
+        if (!decision || !std::holds_alternative<semantics::Result>(*decision))
+            std::fprintf(stderr, "missing algebraic primitive: %s\n", sample.source);
+        CHECK(decision && std::holds_alternative<semantics::Result>(*decision));
+        const auto &result = std::get<semantics::Result>(*decision);
+        CHECK(result.kind() != ResultKind::Unevaluated);
+        CHECK(check_slopes(source, x, result, result.expression(), sample.points) == 0);
+        if (sample.excluded) CHECK(!conditions_at(result, x, expr(sample.excluded, context), context));
+    }
+    const auto exact = expr(samples[0].source, context);
+    const auto ordinary = take(calculus::antiderivative(exact, x, context));
+    CHECK(ordinary.kind() != ResultKind::Unevaluated);
+    CHECK(derivative_at(ordinary.expression(), x, expr("2", context), expr("7", context), context));
+
+    struct Obstruction { const char *source; const char *radicand; bool first_kind; };
+    for (const auto &sample : {
+        Obstruction{"1/sqrt(x^3-x)", "x^3-x", true},
+        Obstruction{"1/sqrt(1-x^4)", "1-x^4", true},
+        Obstruction{"x/sqrt(x^3-x)", "x^3-x", false},
+        Obstruction{"x^2/sqrt(x^4+1)", "x^4+1", false}
+    }) {
+        const auto source = expr(sample.source, context);
+        const auto decision = take(calculus::elementary_integral(source, x, context), sample.source);
+        CHECK(decision && std::holds_alternative<calculus::AlgebraicObstruction>(*decision));
+        const auto &proof = std::get<calculus::AlgebraicObstruction>(*decision);
+        CHECK(proof.index == 2 && proof.character == 1 && proof.first_kind == sample.first_kind);
+        Context local({}, {}, take(Assumptions::create(proof.conditions, context)));
+        const auto p = expr(sample.radicand, local);
+        CHECK(equal(proof.radicand, p, local));
+        CHECK(take(semantics::query(p, Property::Positive, local)).verdict() == Verdict::Proven);
+        CHECK(equal(proof.candidate, expr("0", local), local));
+        CHECK(equal(take(multiply(proof.residual, proof.basis, local)),
+            take(multiply(source, proof.basis, local)), local));
+    }
+    struct Sheet { const char *root; const char *slope; };
+    for (const auto &sheet : {Sheet{"root_of(0,x^2-x^3-1,2*x)", "-2"},
+                              Sheet{"root_of(1,x^2-x^3-1,2*x)", "2"}}) {
+        const auto y = expr(sheet.root, context);
+        const auto shifted = take(add(y, x, context));
+        const auto differential = take(divide(expr("3*x^2", context), take(multiply(
+            expr("2", context), shifted, context)), context));
+        const auto decision = take(calculus::elementary_integral(differential, x, context));
+        CHECK(decision && std::holds_alternative<semantics::Result>(*decision));
+        CHECK(derivative_at(std::get<semantics::Result>(*decision).expression(), x,
+            expr("2", context), expr(sheet.slope, context), context));
+    }
+    const auto cubic = take(calculus::elementary_integral(expr("1/(x^4+1)^(2/3)", context), x, context));
+    CHECK(cubic && std::holds_alternative<calculus::AlgebraicObstruction>(*cubic));
+    const auto &branch = std::get<calculus::AlgebraicObstruction>(*cubic);
+    CHECK(branch.first_kind && branch.index == 3 && branch.character == 1);
+    CHECK(equal(at(branch.residual, x, expr("0", context), context), expr("1", context), context));
+
+    const auto mixed = expr("(5*x^3+4)/(2*sqrt(x^3+1))", context);
+    const auto result = take(calculus::elementary_integral(mixed, x, context));
+    CHECK(result && std::holds_alternative<calculus::AlgebraicObstruction>(*result));
+    const auto &proof = std::get<calculus::AlgebraicObstruction>(*result);
+    CHECK(proof.first_kind);
+    CHECK(derivative_at(proof.candidate, x, expr("2", context), expr("7", context), context));
+    CHECK(equal(at(proof.residual, x, expr("2", context), context), expr("1/3", context), context));
+
+    const auto repeated = expr("(x^3-x^2-4*x)/(2*(x-1)^2*sqrt(x^3+1))", context);
+    const auto reduced = take(calculus::elementary_integral(repeated, x, context));
+    CHECK(reduced && std::holds_alternative<calculus::AlgebraicObstruction>(*reduced));
+    const auto &remainder = std::get<calculus::AlgebraicObstruction>(*reduced);
+    CHECK(remainder.first_kind);
+    CHECK(equal(at(remainder.residual, x, expr("2", context), context), expr("1/3", context), context));
+
+    for (const char *source : {"1/((x+2)*sqrt(x^3+1))", "1/sqrt((x^3+1)^2)",
+                              "1/sqrt(x^3+a)", "1/(sqrt(x^3+1)+sqrt(x^3+2))"})
+        CHECK(!take(calculus::elementary_integral(expr(source, context), x, context), source));
+    return 0;
+}
+
+static int elliptic_primitives() {
+    struct Sample { const char *source; const char *points[3]; const char *excluded; };
+    const Sample samples[] = {
+        {"1/sqrt(x^3+2*x+1)", {"0", "1", "3"}, "-1"},
+        {"(x+2)/sqrt(3-3*x^3)", {"-3", "-1", "0"}, "1"},
+        {"x/sqrt(x^3-x)", {"-1/2", "3/2", "3"}, "1/2"},
+        {"1/((x+2)*sqrt(x^3+1))", {"-1/2", "1", "4"}, "-1"},
+        {"1/((x-2)*sqrt(x^3-x))", {"-1/2", "3/2", "3"}, "2"},
+        {"(x^3-x^2-4*x)/(2*(x-1)^2*sqrt(x^3+1))", {"0", "1/2", "2"}, "1"},
+        {"x/sqrt(x^2*(x^3+1))", {"-1/2", "1/2", "2"}, "0"},
+        {"1/sqrt(1-x^4)", {"-1/2", "0", "3/4"}, "1"},
+        {"x^2/sqrt(x^4+1)", {"-2", "0", "2"}, nullptr},
+        {"sqrt((x-1)^4+3*(x-1)^2+4)", {"-2", "1", "4"}, nullptr},
+        {"(x^2+1)/sqrt(((x-1)^2+1)*((x+1)^2+4))", {"-3", "0", "2"}, nullptr},
+        {"1/(sqrt(1-x^2)*sqrt(4-x^2))", {"-1/2", "0", "1/2"}, "3"},
+        {"(1+x^2)/sqrt((1-x^2)*(4-x^2))", {"-3", "1/2", "4"}, "3/2"},
+        {"1/((1+2*x^2)*sqrt(1-x^4))", {"-1/2", "0", "1/2"}, "2"},
+        {"1/sqrt(x*(x-1)*(x-2)*(x-4))", {"-1", "3/2", "5"}, "3"}
+    };
+    Context context;
+    const auto x = expr("x", context);
+    for (const auto &sample : samples) {
+        const auto source = expr(sample.source, context);
+        const auto answer = take(calculus::antiderivative(source, x, context), sample.source);
+        if (answer.kind() == ResultKind::Unevaluated)
+            std::fprintf(stderr, "unresolved elliptic primitive: %s\n", sample.source);
+        CHECK(answer.kind() != ResultKind::Unevaluated);
+        std::vector<Expression> remaining;
+        obligations(answer.expression(), remaining);
+        CHECK(remaining.empty());
+        CHECK(check_slopes(source, x, answer, answer.expression(), sample.points) == 0);
+        if (sample.excluded) CHECK(!conditions_at(answer, x, expr(sample.excluded, context), context));
+    }
+    const auto higher = expr("(7*x^5+4)/(2*sqrt(x^5+1))", context);
+    const auto partial = take(calculus::antiderivative(higher, x, context));
+    CHECK(partial.kind() == ResultKind::Unevaluated);
+    std::vector<Expression> held;
+    obligations(partial.expression(), held);
+    CHECK(held.size() == 1);
+    const auto residual = take(held.front().child(0));
+    CHECK(equal(at(residual, x, expr("0", context), context), expr("1", context), context));
+    return 0;
+}
+
 static int source_domain_and_failures() {
     Context context;
     const auto x = expr("x", context);
@@ -1263,6 +1443,7 @@ int main(int argc, char **argv) {
         {"trigonometric_chart_endpoints", trigonometric_chart_endpoints},
         {"harmonic_winding", harmonic_winding},
         {"partial_fractions", partial_fractions},
+        {"exponential_pullback", exponential_pullback},
         {"root_coordinates", root_coordinates},
         {"root_coordinate_endpoints", root_coordinate_endpoints},
         {"source_chart_endpoints", source_chart_endpoints},
@@ -1274,6 +1455,8 @@ int main(int argc, char **argv) {
         {"quadratic_parameter_charts", quadratic_parameter_charts},
         {"quadratic_half_powers", quadratic_half_powers},
         {"polynomial_radicals", polynomial_radicals},
+        {"algebraic_extensions", algebraic_extensions},
+        {"elliptic_primitives", elliptic_primitives},
         {"coupled_parameter_strata", coupled_parameter_strata},
         {"source_domain_and_failures", source_domain_and_failures}
     };

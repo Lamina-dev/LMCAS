@@ -44,10 +44,16 @@ static int identity_and_text() {
     const auto unknown = numeric_equal(unity, symbolic, context);
     CHECK(!unknown && unknown.error().code == ErrorCode::InvalidArgument);
     CHECK(take(semantics::equivalent(unity, symbolic, context)).verdict() == semantics::Verdict::Undetermined);
+    CHECK(take(display(real, context)) == "sqrt(2)");
+    CHECK(same_structure(take(parse(take(display(unity, context)), context)), unity));
+    CHECK(same_structure(take(parse(take(display(coordinates, context)), context)),
+        expr("complex(-1/2,-sqrt(3)/2)", context)));
     for (const auto &value : {real, unity, coordinates}) {
-        const auto shown = take(display(value, context));
-        CHECK(same_structure(value, take(parse(shown, context))));
-        CHECK(same_structure(value, take(decode(take(encode(value, context)), context))));
+        const auto encoded = take(encode(value, context));
+        const auto restored = take(decode(encoded, context));
+        CHECK(same_structure(value, restored));
+        CHECK(take(encode(restored, context)) == encoded);
+        CHECK(take(display(value, context)) == take(display(restored, context)));
     }
     return 0;
 }

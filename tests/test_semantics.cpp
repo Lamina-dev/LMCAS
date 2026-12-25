@@ -6,7 +6,12 @@
 #include <lmcas/rules.hpp>
 #include <lmcas/relations.hpp>
 #include <lmcas/quantity.hpp>
-#include "scope.hpp"
+#include "semantics/scope.hpp"
+#ifdef LMCAS_KERNEL_STATIC_DEFINE
+#include <lmcas/collections.hpp>
+#include <lmcas/piecewise.hpp>
+#include "semantics/reasoning.hpp"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -324,6 +329,105 @@ bool number_properties() {
     return true;
 }
 
+bool exact_arithmetic() {
+    Context context;
+    for (const auto &example : std::vector<std::pair<const char *, const char *>>{
+             {"x+x", "2*x"}, {"x*x", "x^2"}, {"x-x", "0"},
+             {"(a+a)+a", "3*a"}, {"a+(a+a)", "3*a"}, {"a*(a*a)", "a^3"},
+             {"x*(y*x)", "x^2*y"}, {"2*y+3*y-y", "4*y"},
+             {"x*y+y*x", "2*(x*y)"}, {"x/2+x/3", "(5/6)*x"},
+             {"sin(z)+sin(z)", "2*sin(z)"}, {"sin(z+z)", "sin(2*z)"},
+             {"sqrt(8)", "2*sqrt(2)"}, {"sqrt(72)", "6*sqrt(2)"},
+             {"sqrt(175)", "5*sqrt(7)"}, {"sqrt(50/9)", "(5/3)*sqrt(2)"},
+             {"sqrt(8*x)", "2*sqrt(2*x)"}, {"sqrt(8)*sqrt(8)", "8"},
+             {"sqrt(72)^2", "72"}, {"8^(1/2)", "2*sqrt(2)"},
+             {"sqrt(-1)", "complex(0,1)"}, {"sqrt(-12)", "complex(0,2*sqrt(3))"}}) {
+        const auto input = value(parse(example.first, context));
+        const auto expected = value(parse(example.second, context));
+        const auto normalized = value(normalize(input, context));
+        CHECK(same_structure(normalized, expected));
+        CHECK(same_structure(value(normalize(normalized, context)), expected));
+        for (const auto &result : {value(simplify(input, context)), value(formal_simplify(input, context))}) {
+            CHECK(result.kind() == ResultKind::Value && result.conditions().empty());
+            CHECK(same_structure(result.expression(), expected));
+        }
+    }
+    for (const auto *text : {"x/x", "x^0", "0*(1/x)", "(1/x)-(1/x)", "sqrt(x^2)",
+                             "sqrt(x)*sqrt(y)", "(x+1)*(x-1)", "(x+1)^1000000",
+                             "sin(x)^2+cos(x)^2", "quantity(x,\"m\")"}) {
+        const auto input = value(parse(text, context));
+        CHECK(same_structure(value(normalize(input, context)), input));
+    }
+    const auto x = value(symbol("x", context));
+    const auto sum = value(add(x, x, context));
+    CHECK(sum.kind() == ExpressionKind::Add && same_structure(sum, value(parse("x+x", context))));
+    CHECK(same_structure(value(decode(value(encode(sum, context)), context)), sum));
+    const auto matrix_x = value(matrix(1, 1, {x}, context));
+    const auto square = value(multiply(matrix_x, matrix_x, context));
+    CHECK(same_structure(value(normalize(square, context)), square));
+    const auto arbitrary = value(symbol("a", SymbolDomain::Value, context));
+    const auto difference = value(subtract(arbitrary, arbitrary, context));
+    CHECK(same_structure(value(normalize(difference, context)), difference));
+    lmcas::detail::AssumptionScope bound(context, x, BindingDomain::Value);
+    CHECK(same_structure(value(normalize(sum, context)), sum));
+    return true;
+}
+
+bool deep_arithmetic() {
+    Context setup;
+    const auto x = value(symbol("x", setup));
+    auto sum = x, product = x;
+    auto distinct = x;
+    std::size_t normalize_steps = 0;
+    std::size_t sum_steps = 0, product_steps = 0;
+    for (int n = 2; n <= 128; ++n) {
+        sum = value(add(sum, x, setup));
+        product = value(multiply(product, x, setup));
+        distinct = value(multiply(distinct, value(symbol("x" + std::to_string(n), setup)), setup));
+        if (n != 64 && n != 128) continue;
+        const auto count = value(integer(n, setup));
+        Context normalized;
+        CHECK(same_structure(value(normalize(distinct, normalized)), distinct));
+        if (normalize_steps) CHECK(normalized.steps_used() < 3 * normalize_steps);
+        normalize_steps = normalized.steps_used();
+        const auto check = [&](const Expression &input, const Expression &expected, std::size_t &steps) {
+            Context context;
+            const auto result = value(simplify(input, context));
+            CHECK(result.kind() == ResultKind::Value && result.conditions().empty());
+            CHECK(same_structure(result.expression(), expected));
+            // Doubling the chain must not rescan every preceding prefix.
+            if (steps) CHECK(context.steps_used() < 3 * steps);
+            steps = context.steps_used();
+            CHECK(same_structure(value(normalize(input, setup)), expected));
+            return true;
+        };
+        CHECK(check(sum, value(multiply(count, x, setup)), sum_steps));
+        CHECK(check(product, value(power(x, count, setup)), product_steps));
+    }
+    const auto quotient = value(divide(x, x, setup));
+    const auto with_hole = value(add(sum, quotient, setup));
+    const auto expected = value(add(value(parse("128*x", setup)), quotient, setup));
+    CHECK(same_structure(value(normalize(with_hole, setup)), expected));
+    CHECK(same_structure(value(simplify(with_hole, setup)).expression(), expected));
+    const auto formal = value(formal_simplify(with_hole, setup));
+    CHECK(formal.kind() == ResultKind::Conditional && formal.conditions().size() == 1);
+    CHECK(formal.conditions()[0].property == Property::Nonzero && formal.conditions()[0].truth);
+    CHECK(same_structure(formal.conditions()[0].subject, x));
+    CHECK(same_structure(formal.expression(), value(parse("1+128*x", setup))));
+
+    for (bool depth : {false, true}) {
+        Budget budget;
+        if (depth) budget.max_depth = 127;
+        else budget.max_output_nodes = 254;
+        Context limited(budget);
+        const auto normalized = normalize(sum, limited);
+        const auto reduced = simplify(sum, limited);
+        CHECK(!normalized && normalized.error().code == ErrorCode::ResourceLimit);
+        CHECK(!reduced && reduced.error().code == ErrorCode::ResourceLimit);
+    }
+    return true;
+}
+
 bool cancellation() {
     Context context;
     const auto x = value(symbol("x", context));
@@ -331,7 +435,7 @@ bool cancellation() {
     const auto zero = value(integer(0, context));
     const auto quotient = value(divide(x, x, context));
     const auto preserved = value(simplify(quotient, context));
-    CHECK(preserved.kind() == ResultKind::Unevaluated);
+    CHECK(preserved.kind() == ResultKind::Value);
     CHECK(same_structure(preserved.expression(), quotient));
     CHECK(preserved.conditions().empty());
     const auto conditional = value(formal_simplify(quotient, context));
@@ -444,6 +548,16 @@ bool principal_functions() {
     Context negative_context({}, {}, negative);
     const auto abs_x = value(apply(Function::Abs, {x}, context));
     CHECK(same_structure(value(simplify(abs_x, negative_context)).expression(), value(negate(x, context))));
+    const auto y = value(symbol("y", context));
+    const auto difference = value(parse("abs(3*x-y)", context));
+    const auto equal = value(relations::relation(RelationOp::Equal, y, value(parse("3*x", context)), context));
+    const auto shared = value(Assumptions::create({{x, Property::Real}, {y, Property::Real}}, context));
+    {
+        Context::AssumptionOverride use(context, value(shared->with_facts({{equal, Property::Truth}}, context)));
+        CHECK(is_number(value(simplify(difference, context)).expression(), 0, context));
+    }
+    Context unrestricted({}, {}, shared);
+    CHECK(same_structure(value(simplify(difference, unrestricted)).expression(), difference));
 
     const auto rational_root = value(rational(value(integer(5, context)), value(integer(7, context)), context));
     for (const auto sign : {1, -1}) {
@@ -547,6 +661,31 @@ bool principal_functions() {
     return true;
 }
 
+bool circular_reductions() {
+    Context context;
+    const auto x = value(symbol("x", context));
+    const auto reduced = [&](const char *text) {
+        return value(simplify(value(parse(text, context)), context)).expression();
+    };
+    for (const auto &item : {
+             std::pair<const char *, const char *>{"abs(-cos(3*x+1))", "acos(-1)/3"},
+             {"abs(3*sin(4*x))", "acos(-1)/4"}, {"sin(x)^4", "acos(-1)"},
+             {"cos(x)^3", "2*acos(-1)"}, {"abs(1+sin(x))", "2*acos(-1)"},
+             {"abs(tan(x))", "acos(-1)"}}) {
+        const auto result = value(periodicity(value(parse(item.first, context)), x, context));
+        CHECK(result.proof.verdict() == Verdict::Proven && result.proof.conditions().empty());
+        CHECK(result.period && same_structure(*result.period, reduced(item.second)));
+    }
+    for (const auto &item : {
+             std::pair<const char *, const char *>{"atan(tan(-17*acos(-1)/11))", "5*acos(-1)/11"},
+             {"asin(sin(9*acos(-1)/7))", "-2*acos(-1)/7"},
+             {"acos(cos(-11*acos(-1)/7))", "3*acos(-1)/7"},
+             {"cos(7*acos(-1)/12)*sin(7*acos(-1)/12)", "-1/4"}})
+        CHECK(same_structure(reduced(item.first), reduced(item.second)));
+    CHECK(reduced("atan(tan(x))").function() == Function::Atan);
+    return true;
+}
+
 bool real_normalization() {
     Context context;
     const auto z = value(symbol("z", context)), b = value(symbol("b", context));
@@ -613,6 +752,8 @@ bool real_normalization() {
 bool logarithm_identities() {
     Context context;
     const auto zero = value(integer(0, context));
+    const auto ratio = value(simplify(value(parse("(-3*ln(1/8))/(2*ln(4))", context)), context));
+    CHECK(ratio.conditions().empty() && value(numeric_equal(ratio.expression(), value(parse("9/4", context)), context)));
     for (const auto &identity : {
              std::pair<const char *, const char *>{
                  "((-1/4*ln(4))+((1/8*acos(-1))+(1/2*ln(1/2*sqrt(2)))))-(-1/4*ln(8))", "acos(-1)/8"},
@@ -893,6 +1034,12 @@ bool complex_domains() {
     Context real_context({}, {}, reals);
     CHECK(property(partial_complex, Property::Defined, real_context) == Verdict::Proven);
     CHECK(same_structure(value(simplify(partial_complex, real_context)).expression(), x));
+    Context punctured({}, {}, value(Assumptions::create(
+        {{x, Property::Real}, {x, Property::Nonzero}}, context)));
+    const auto cancellation = value(parse("complex(0,x^3/x^4)-complex(0,1/x)", context));
+    const auto proof = value(equivalent(cancellation, zero, punctured));
+    CHECK(proof.verdict() == Verdict::Proven && proof.conditions().empty());
+    CHECK(value(equivalent(cancellation, zero, real_context)).conditions().size() != 0);
     return true;
 }
 
@@ -1005,7 +1152,7 @@ bool symbolic_rewriting() {
     const auto leaf = value(apply(nullary, {}, context));
     CHECK(property(leaf, Property::Defined, context) == Verdict::Undetermined);
     const auto unchanged = value(simplify(leaf, context));
-    CHECK(unchanged.kind() == ResultKind::Unevaluated && same_structure(unchanged.expression(), leaf));
+    CHECK(unchanged.kind() == ResultKind::Value && same_structure(unchanged.expression(), leaf));
     const auto leaf_copy = value(apply(value(symbolic_function("f", 0, context)), {}, context));
     const auto identity = value(equivalent(leaf, leaf_copy, context));
     CHECK(identity.verdict() == Verdict::Proven && identity.conditions().size() == 1);
@@ -1408,7 +1555,8 @@ bool infinity_conditions() {
     CHECK(property(uncertain, Property::Defined, context) == Verdict::Undetermined);
     CHECK(property(uncertain, Property::Finite, context) == Verdict::Undetermined);
     const auto difference = value(subtract(uncertain, uncertain, context));
-    CHECK(value(simplify(difference, context)).kind() == ResultKind::Unevaluated);
+    const auto preserved = value(simplify(difference, context));
+    CHECK(preserved.kind() == ResultKind::Value && same_structure(preserved.expression(), difference));
     const auto conditional = value(formal_simplify(difference, context));
     CHECK(conditional.kind() == ResultKind::Conditional);
     CHECK(is_number(conditional.expression(), 0, context));
@@ -1466,6 +1614,17 @@ bool integral_scope() {
     const auto f = value(symbolic_function("f", 3, context));
     const auto body = value(apply(f, {abs_x, abs_y, log_exp_x}, context));
     const auto expression = value(integral(body, {x, zero, one}, context));
+    const auto area = value(integral(value(power(x, value(integer(2, context)), context)), {x, zero, one}, context));
+    Context direct;
+    CHECK(property(area, Property::Positive, direct) == Verdict::Proven);
+    const auto stated = value(Assumptions::create({{area, Property::Positive}}, context));
+    Budget budget;
+    budget.max_steps = direct.steps_used();
+    Context known(budget, {}, stated);
+    CHECK(property(area, Property::Positive, known) == Verdict::Proven);
+    CHECK(known.steps_used() < direct.steps_used());
+    const auto conflict = Assumptions::create({{area, Property::Negative}}, context);
+    CHECK(!conflict && conflict.error().code == ErrorCode::ConflictingRules);
     for (const bool positive_x : {true, false}) {
         const auto facts = value(Assumptions::create(
             {{x, positive_x ? Property::Positive : Property::Nonzero, positive_x},
@@ -1563,6 +1722,9 @@ bool integral_properties() {
     const auto unchanged = value(simplify(unknown, context));
     CHECK(unchanged.kind() == ResultKind::Unevaluated && unchanged.conditions().empty());
     CHECK(same_structure(unchanged.expression(), unknown));
+    const auto nested = value(simplify(value(add(unknown, one, context)), context));
+    CHECK(nested.kind() == ResultKind::Unevaluated);
+    CHECK(nested.expression().has_pending_operation());
 
     const auto real_x = value(Assumptions::create({{x, Property::Real}}, context));
     Context real_context({}, {}, real_x);
@@ -1638,6 +1800,139 @@ bool integral_limits() {
     CHECK(property(owner, Property::Defined, context) == Verdict::Proven);
     return true;
 }
+
+#ifdef LMCAS_KERNEL_STATIC_DEFINE
+// Keep the private reasoning frames alive across the nested public queries.
+bool snapshot_frames() {
+    using lmcas::semantics::detail::ScopedFacts;
+    Context setup;
+    const auto x = value(symbol("x", setup)), y = value(symbol("y", setup));
+    const auto positive = value(Assumptions::create({{x, Property::Positive}}, setup));
+    const auto negative = value(Assumptions::create({{x, Property::Negative}}, setup));
+    Context request({}, {}, positive), other({}, {}, negative);
+    ScopedFacts outer(request);
+    ScopedFacts unrelated(other);
+    CHECK(property(x, Property::Positive, request) == Verdict::Proven);
+    const auto before = request.steps_used();
+    {
+        Context::AssumptionOverride replace(request, negative);
+        CHECK(property(x, Property::Negative, request) == Verdict::Proven);
+        CHECK(property(x, Property::Positive, request) == Verdict::Disproven);
+        ScopedFacts inner(request);
+        CHECK(property(x, Property::Negative, request) == Verdict::Proven);
+        {
+            Context::AssumptionOverride nested(request, positive);
+            CHECK(property(x, Property::Positive, request) == Verdict::Proven);
+            CHECK(property(x, Property::Negative, other) == Verdict::Proven);
+        }
+        CHECK(property(x, Property::Negative, request) == Verdict::Proven);
+    }
+    CHECK(request.steps_used() > before);
+    CHECK(property(x, Property::Positive, request) == Verdict::Proven);
+    struct Leave {};
+    try {
+        Context::AssumptionOverride empty(request, {});
+        CHECK(property(x, Property::Positive, request) == Verdict::Undetermined);
+        CHECK(property(x, Property::Negative, request) == Verdict::Undetermined);
+        throw Leave{};
+    } catch (const Leave &) {
+        CHECK(property(x, Property::Positive, request) == Verdict::Proven);
+    }
+    const std::vector<Condition> local{{y, Property::Positive}};
+    {
+        lmcas::detail::AssumptionScope premise(request, local);
+        lmcas::detail::AssumptionScope binding(request, x, BindingDomain::Real);
+        ScopedFacts active(request);
+        CHECK(property(y, Property::Positive, request) == Verdict::Proven);
+        CHECK(property(x, Property::Positive, request) == Verdict::Undetermined);
+        {
+            Context::AssumptionOverride replace(request, positive);
+            CHECK(property(y, Property::Positive, request) == Verdict::Undetermined);
+            CHECK(property(x, Property::Positive, request) == Verdict::Proven);
+        }
+        CHECK(property(y, Property::Positive, request) == Verdict::Proven);
+        CHECK(property(x, Property::Positive, request) == Verdict::Undetermined);
+    }
+    CHECK(property(y, Property::Positive, request) == Verdict::Undetermined);
+    CHECK(property(x, Property::Positive, request) == Verdict::Proven);
+    CHECK(property(x, Property::Negative, other) == Verdict::Proven);
+    return true;
+}
+
+bool cached_frames() {
+    using lmcas::semantics::detail::Reasoning;
+    using lmcas::semantics::detail::ScopedFacts;
+    Context setup;
+    const auto x = value(symbol("x", setup)), y = value(symbol("y", setup));
+    const auto positive = value(Assumptions::create({{x, Property::Positive}}, setup));
+    Context request({}, {}, positive);
+    Reasoning outer(request);
+    CHECK(outer.is(x, Property::Positive));
+    {
+        lmcas::detail::AssumptionScope binding(request, x, BindingDomain::Real);
+        CHECK(!outer.is(x, Property::Positive));
+        CHECK(outer.is(x, Property::Real));
+    }
+    CHECK(outer.is(x, Property::Positive));
+    {
+        const std::vector<Condition> local{{x, Property::Positive}, {y, Property::Positive}};
+        ScopedFacts temporary(request, local, local);
+        Reasoning nested(request);
+        CHECK(nested.is(y, Property::Positive));
+        {
+            Context::AssumptionOverride replace(request, positive);
+            CHECK(property(y, Property::Positive, request) == Verdict::Undetermined);
+            CHECK(!nested.is(y, Property::Positive));
+            CHECK(nested.is(x, Property::Positive));
+        }
+        CHECK(nested.is(y, Property::Positive));
+    }
+    CHECK(property(y, Property::Positive, request) == Verdict::Undetermined);
+    return true;
+}
+
+bool structural_piecewise() {
+    Context setup;
+    const auto x = value(symbol("x", setup)), a = value(symbol("a", setup));
+    const auto zero = value(integer(0, setup)), one = value(integer(1, setup));
+    const auto area = value(integral(value(multiply(x, x, setup)), {x, zero, one}, setup));
+    const auto guard = value(parse("relation(\"gt\",a,0)", setup));
+    const auto expression = value(piecewise({{area, guard}}, one, setup));
+    Context context({}, {}, value(Assumptions::create({{a, Property::Real}}, setup)));
+    lmcas::semantics::detail::Reasoning reasoning(context);
+    const auto structural = [&](const Expression &subject, Property requested) {
+        return lmcas::semantics::detail::verdict(reasoning.structural_facts(subject).values, requested);
+    };
+    CHECK(structural(expression, Property::Positive) == Verdict::Undetermined);
+    CHECK(reasoning.infer(expression).is(Property::Positive));
+
+    const auto positive = value(relations::relation(RelationOp::Greater, area, zero, setup));
+    const auto selected = value(piecewise({{one, positive}}, zero, setup));
+    CHECK(structural(positive, Property::Defined) == Verdict::Undetermined);
+    CHECK(structural(selected, Property::Positive) == Verdict::Undetermined);
+    CHECK(reasoning.infer(selected).is(Property::Positive));
+    CHECK(structural(selected, Property::Positive) == Verdict::Undetermined);
+    CHECK(is_number(value(simplify(selected, context)).expression(), 1, context));
+
+    const auto unit = value(integral(one, {x, zero, one}, setup));
+    const auto rounded = value(add(unit, value(approximate(zero, 15, setup)), setup));
+    const auto domain = value(collections::finite_set({one}, setup));
+    for (const auto &predicate : {unit, rounded}) {
+        const auto exists = value(quantifier(QuantifierType::Exists, a, domain, predicate, setup));
+        const auto choice = value(piecewise({{one, exists}}, zero, setup));
+        CHECK(structural(choice, Property::Positive) == Verdict::Undetermined);
+        CHECK(property(choice, Property::Positive, context) == Verdict::Proven);
+        CHECK(is_number(value(simplify(choice, context)).expression(), 1, context));
+    }
+
+    const std::vector<Condition> premises{{area, Property::Negative}};
+    lmcas::detail::AssumptionScope assumed(context, premises);
+    CHECK(structural(area, Property::Negative) == Verdict::Proven);
+    const auto conflict = query(area, Property::Positive, context);
+    CHECK(!conflict && conflict.error().code == ErrorCode::ConflictingRules);
+    return true;
+}
+#endif
 
 bool conditional_frames() {
     Context context;
@@ -1864,6 +2159,13 @@ bool function_domain_hypotheses() {
         const auto proof = value(query(angle, requested, punctured));
         CHECK(proof.verdict() == Verdict::Proven && proof.conditions().empty());
     }
+    const auto scaled = value(parse("atan2(x*(4*sqrt(y)),x+1)", context));
+    Context positive({}, {}, value(Assumptions::create(
+        {{x, Property::Real}, {y, Property::Positive}}, context)));
+    const auto norm = value(parse("(x+1)^2+16*(x^2*y)", context));
+    Context scaled_domain({}, {}, value(Assumptions::create({{norm, Property::Nonzero}}, positive)));
+    const auto defined = value(query(scaled, Property::Defined, scaled_domain));
+    CHECK(defined.verdict() == Verdict::Proven && defined.conditions().empty());
     const auto origin = replace_leaf(value(apply(Function::Atan2, {x, x}, context)),
         value(integer(0, context)), context);
     CHECK(property(origin, Property::Defined, context) == Verdict::Disproven);
@@ -1927,8 +2229,14 @@ bool piecewise_hypotheses() {
 } // namespace
 
 int main() {
-    return assumptions() && product_premises() && number_properties() && cancellation() && principal_functions() &&
-           real_normalization() && logarithm_identities() && nested_powers() &&
+#ifdef LMCAS_KERNEL_STATIC_DEFINE
+    const bool snapshots = snapshot_frames();
+    const bool cached = cached_frames();
+    if (!structural_piecewise() || !snapshots || !cached) return 1;
+#endif
+    return assumptions() && product_premises() && number_properties() && exact_arithmetic() &&
+           deep_arithmetic() && cancellation() && principal_functions() &&
+           circular_reductions() && real_normalization() && logarithm_identities() && nested_powers() &&
            equality_and_rounding() && numeric_complex_equality() && complex_domains() &&
            symbolic_identity() && symbolic_domains() && symbolic_rewriting() && symbolic_limits() &&
            equivalence_limits() && shared_graph_accounting() && aggregates_and_limits() && infinity_properties() &&

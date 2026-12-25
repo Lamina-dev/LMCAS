@@ -11,6 +11,57 @@ def invoke(*arguments, input=None, binary=False):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
 
 
+overview = invoke("--help")
+assert overview.returncode == 0 and "help COMMAND" in overview.stdout and not overview.stderr, overview
+for command, syntax in [("diff", "EXPR VAR"), ("integrate", "EXPR VAR [LOWER UPPER]"),
+                        ("series", "EXPR VAR ORDER"), ("ode_ivp", "--initial-state"),
+                        ("eval", "approximate(EXPR,DIGITS)"), ("det", "matrix(2,2,1,2,3,4)"),
+                        ("tensor_from_flat", "tensor(vector(2,2,3)"), ("tensor_norm", "tensor_norm -"),
+                        ("tensor_sum_axis", "tensor_sum_axis - --axes 'vector(0,2)' --keepdims false"),
+                        ("asymptotic_series", "positive infinity")]:
+    topic = invoke("help", command)
+    local = invoke(command, "--help")
+    assert topic.returncode == local.returncode == 0 and topic.stdout == local.stdout, (topic, local)
+    assert f"lmcas_cli {command} " in topic.stdout and syntax in topic.stdout and not topic.stderr, topic
+for args in [(), ("missing",), ("help", "missing"), ("differentiate", "x", "x"), ("diff", "x"),
+             ("diff", "x", "--variable", "x"), ("diff", "x", "x+1"), ("diff", "x", "x", "--at"),
+             ("integrate", "t", "t", "1"), ("integrate", "t", "t", "1", "2", "--at", "0"),
+             ("limit", "x", "x", "0", "--side", "left", "--domain", "complex"),
+             ("limit", "x", "x", "0", "--side", "invalid"), ("eval", "x", "--precision", "0"),
+             ("eval", "x", "--precision", "5", "--precision", "4"), ("solve", "x"),
+             ("eval", "x", "--precision", "30junk"), ("eval", "x", "--mode", "step"),
+             ("asymptotic_series", "1/x", "x", "-1"), ("asymptotic_series", "1/x", "x", "--order", "5"),
+             ("tensor_norm", "tensor(vector(2),1,2)", "--axis", "0", "--axes", "vector(0)"),
+             ("series", "x", "x", "-1"), ("series", "x", "x", "2junk"), ("series", "x", "x", "2", "--order", "1")]:
+    bad = invoke(*args)
+    assert bad.returncode == 2 and not bad.stdout and 1 <= len(bad.stderr.splitlines()) <= 3, bad
+    assert "usage: lmcas_cli" in bad.stderr, bad
+for args, expected in [(("eval", "x+x"), "(2*x)"), (("simplify", "x/x"), "conditional(1,nonzero(x))"),
+                       (("diff", "t^2", "t", "--at", "-3"), "-6"),
+                       (("diff", "sin(x)^2", "x"), "((2*sin(x))*cos(x))"),
+                       (("diff", "sin(t)", "t", "--domain", "real"), "cos(t)"),
+                       (("diff", "x^2", "x", "--domain", "complex"), "(2*x)"),
+                       (("integrate", "x^2", "x", "0", "1"), "1/3"),
+                       (("solve", "x^2-1", "x"), "{-1, 1}"), (("solve", "x^2=1", "x"), "{-1, 1}"),
+                       (("solve", "t^2 == 1", "t"), "{-1, 1}"), (("solve", "x^2+1", "x"), "{}"),
+                       (("solve", "x^2+1", "x", "--domain", "complex"), "{complex(0,-1), complex(0,1)}"),
+                       (("solve", "(x/x)*x=0", "x"), "{}"), (("solve", "x-x", "x"), "R"),
+                       (("solve", "(x/x)*x=0", "x", "--domain", "complex"), "{}"),
+                       (("solve", "(a/a)*x=0", "x"), "conditional({0},nonzero(a))"),
+                       (("solve", "(a/a)*x=0", "x", "--domain", "complex"), "conditional({0},nonzero(a))"),
+                       (("solve", "x-x", "x", "--domain", "complex"), "C"),
+                       (("solve", "exp(x)=-1", "x", "--domain", "complex"),
+                        "{(complex(0,1)*(((2*k_local)+1)*acos(-1))) | k_local in Z}"),
+                       (("solve", "exp(x^2)=-1", "x", "--domain", "complex"), "{x in C | exp((x^2)) = -1}"),
+                       (("roots", "(x-1)^3", "x"), "finite_solutions(root(1,3))")]:
+    result = invoke(*args)
+    assert result.returncode == 0 and result.stdout.strip() == expected and not result.stderr, result
+piped = invoke("solve", "-", "x", input="x = 1/3\n")
+assert piped.returncode == 0 and piped.stdout.strip() == "{1/3}", piped
+invalid = invoke("solve", "x=1=2", "x")
+assert invalid.returncode == 1 and "InvalidArgument" in invalid.stderr and not invalid.stdout, invalid
+
+
 def fields(text):
     separator = b":" if isinstance(text, bytes) else ":"
     while text:
@@ -125,6 +176,7 @@ for expression in [
     "approximate(x,1/2)", "approximate(x,3.0000000000000000001)",
     "approximate(x,approximate(3.1,15))", "approximate(x,p)",
     "approximate(x,complex(3,1))", "approximate(x,vector(3))",
+    'evalf(1/3,15,mode="other")', "evalf(1/3,0)",
 ]:
     result = invoke("eval", expression)
     assert result.returncode != 0 and result.stderr.startswith("InvalidArgument at byte "), (expression, result)
@@ -157,6 +209,8 @@ for expression, name in [
     ('symbol("")', b""),
     ('symbol("a b")', b"a b"),
     (r'symbol("a\x00\x0A\x0D\x1A\xFF\"\\")', b'a\x00\n\r\x1a\xff"\\'),
+    ('symbol("pi")', b"pi"),
+    ('symbol("I")', b"I"),
 ]:
     result = invoke("encode", expression, binary=True)
     assert result.returncode == 0, result.stderr
@@ -189,6 +243,58 @@ for expression, name, arity in [
 builtin = invoke("encode", "sin(x)")
 assert builtin.returncode == 0, builtin.stderr
 assert graph(builtin.stdout)[1][:3] == ["F", "sin", "1"]
+for source, expected in [
+        ("sin(pi)", "0"), ("sin(pi/6)", "1/2"), ("sin(acos(-1)/6)", "1/2"),
+        ("log(2)", "ln(2)"), ("exp2(5)", "32"), ("Si(0)", "0"), ("lgamma(1)", "0"),
+        ("log(64,4)", "3"), ("log(81,3)", "4"), ("log(1/8,2)", "-3"), ("log(2,2)", "1"),
+        ("log(27,9)", "3/2"), ("log(exp(1))", "1"), ("exp(log(2))", "2"),
+        ("x+x", "(2*x)"), ("x*x", "(x^2)"), ("x-x", "0"), ("nary_add(x,x,x)", "(3*x)"),
+        ("sqrt(8)", "(2*sqrt(2))"), ("sqrt(-1)", "complex(0,1)")]:
+    result = invoke("eval", source)
+    assert result.returncode == 0 and result.stdout.strip() == expected, (source, result)
+for source, expected in [("log(8,2)", "3"), ("log2(8)", "3"), ("log(2,4)", "0.5"),
+                         ("log(2)", "0.693147180559945"), ("sin(pi)", "0")]:
+    result = invoke("eval", source, "--precision", "15")
+    assert result.returncode == 0 and Decimal(result.stdout) == Decimal(expected), (source, result)
+for source in ["log(8,0)", "log(8,1)", "log(0,2)", "exp(log(0))"]:
+    result = invoke("eval", source)
+    assert result.returncode == 1 and not result.stdout and result.stderr.startswith("Domain"), result
+principal = invoke("eval", "log(exp(complex(0,4)))", "--precision", "30")
+assert principal.returncode == 0 and principal.stdout.startswith("complex("), principal
+real, imaginary = map(Decimal, principal.stdout.strip()[8:-1].split(","))
+assert abs(real) < Decimal("1e-28") and abs(imaginary + Decimal("2.28318530717958647692528676656")) < Decimal("1e-28"), principal
+
+logarithm = invoke("eval", "log(8,2)", "--precision", "30", "--status")
+assert logarithm.returncode == 0 and Decimal(logarithm.stdout) == 3, logarithm
+assert re.search(r"status=0x0000\b", logarithm.stderr), logarithm
+for mode, expected in [("final", "3"), ("step", "2.99999999999999999999999999999")]:
+    result = invoke("eval", f'evalf(log(8,2),30,mode="{mode}")')
+    assert result.returncode == 0 and Decimal(result.stdout) == Decimal(expected), (mode, result)
+
+# At 45 digits the tail after 2^-100 is too small to affect final rounding.
+with localcontext() as context:
+    context.prec = 45
+    zeta_final = Decimal(1) + Decimal(2) ** -100
+zeta_step = Decimal("1.00000000000000000000000000000078886090522103")
+for args, expected in [
+    (("zeta(100)", "--precision", "45"), zeta_final),
+    (('evalf(zeta(100),45,mode="step")',), zeta_step),
+    (('evalf(zeta(100),45,mode="final")',), zeta_final),
+    (("evalf(zeta(100),45)",), zeta_final),
+]:
+    result = invoke("eval", *args, "--status")
+    assert result.returncode == 0 and Decimal(result.stdout) == expected, result
+    assert re.search(r"status=0x1040\b", result.stderr), result
+
+for source, atom, replacement, expected in [
+        ("x^(8/3)", "x", "8", "256"), ("(-1)^n", "n", "2", "1"),
+        ("(-2/3)^n", "n", "3", "-8/27"), ("x/(3/4)", "x", "2", "8/3")]:
+    encoded = invoke("encode", source)
+    assert encoded.returncode == 0, encoded
+    shown = invoke("decode", "-", input=encoded.stdout)
+    assert shown.returncode == 0, shown
+    result = invoke("eval", f"evalf({shown.stdout.strip().replace(atom, replacement)},15)")
+    assert result.returncode == 0 and Decimal(result.stdout) == rounded(Fraction(expected)), (shown, result)
 unknown = invoke("eval", "undeclared_function(1)")
 assert unknown.returncode != 0 and unknown.stderr.startswith("UnknownName"), unknown
 for expression in [r'symbol("\q")', r'symbol("\x1")', 'call("f",1)', 'call("f",0,x)']:
@@ -232,28 +338,40 @@ assert integer_power.returncode == 0, integer_power.stderr
 assert number_payload(graph(integer_power.stdout)[1]) == (Decimal(-2), 15)
 assert re.search(r"status=0x0000\b", integer_power.stderr), integer_power.stderr
 
-for expression, expected in [
-    ("integral(x,1,2,x^-2)", Decimal("0.5")),
-    ("integral(x,0,1,x^(-1/2))", Decimal(2)),
+for expression, lower, upper, expected in [
+    ("x^-2", "1", "2", Decimal("0.5")),
+    ("x^(-1/2)", "0", "1", Decimal(2)),
 ]:
-    result = invoke("integrate", expression, "--precision", "15")
+    result = invoke("integrate", expression, "x", lower, upper, "--precision", "15")
     assert result.returncode == 0 and Decimal(result.stdout.strip()) == expected, result
 integral_approximation = invoke("encode", "approximate(integral(x,0,1,x),15)")
 assert integral_approximation.returncode == 0, integral_approximation.stderr
 assert number_payload(graph(integral_approximation.stdout)[1]) == (Decimal("0.5"), 15)
-divergent = invoke("integrate", "integral(x,-1,1,x^-2)")
+divergent = invoke("integrate", "x^-2", "x", "-1", "1")
 assert divergent.returncode == 0 and divergent.stdout.strip() == "infinity(1)", divergent
-undefined_integral = invoke("integrate", "integral(x,-1,1,1/x)")
+undefined_integral = invoke("integrate", "1/x", "x", "-1", "1")
 assert undefined_integral.returncode != 0 and undefined_integral.stderr.startswith("Domain"), undefined_integral
 assert "diverges" in undefined_integral.stderr, undefined_integral
-conditional_integral = invoke("integrate", "integral(x,0,1,y*x)")
+conditional_integral = invoke("integrate", "y*x", "x", "0", "1")
 assert conditional_integral.returncode == 0, conditional_integral.stderr
 assert conditional_integral.stdout.startswith("conditional(") and "real(y)" in conditional_integral.stdout, conditional_integral
-unresolved_integral = invoke("integrate", 'integral(x,0,1,call("unknown",1,x))')
+unresolved_integral = invoke("integrate", 'call("unknown",1,x)', "x", "0", "1")
 assert unresolved_integral.returncode == 0 and unresolved_integral.stdout.startswith("unevaluated(integral("), unresolved_integral
 integral_record = invoke("encode", "integral(x,0,x,x)")
 assert integral_record.returncode == 0, integral_record.stderr
 assert graph(integral_record.stdout)[1][:3] == ["I", "x", "3"]
+
+for command, expected in [
+        (["integrate", "sqrt(1+cos(x)^2)", "x", "0", "pi"], "(2*elliptic_e(-1))"),
+        (["integrate", "1/(1+cos(x)^2)", "x", "0", "pi/2"], "(acos(-1)/(2*sqrt(2)))"),
+        (["arc_length", "sin(x)", "--integration-domain", "vector(x,0,pi)"], "(2*elliptic_e(-1))"),
+        (["limit", "sin(x)^tan(x)", "x", "pi/2"], "1"),
+        (["limit", "(2/pi*atan(x))^x", "x", "infinity(1)"], "exp((-2*(1/acos(-1))))"),
+        (["ode_reduce", "sin(2*y)/2", "--variable", "x", "--variable", "y", "--variable", "v",
+          "--initial-time", "0", "--initial-state", "vector(pi/2,1)"],
+         "branches(conditional(explicit(local,(2*atan(exp(x)))),real(x)))")]:
+    result = invoke(*command)
+    assert result.returncode == 0 and result.stdout.strip() == expected, (command, result)
 
 for domain, point, body, expected in [
     ("complex", "2", "x^2", "4"),
@@ -261,11 +379,11 @@ for domain, point, body, expected in [
     ("real", "-1", "abs(x)", "-1"),
     ("real", "-1", "ln(x)", "-1"),
 ]:
-    result = invoke("differentiate", f'derivative("{domain}",x,{point},{body})')
+    result = invoke("diff", body, "x", "--domain", domain, "--at", point)
     assert result.returncode == 0 and result.stdout.strip() == expected, result
-complex_absolute = invoke("differentiate", 'derivative("complex",x,1,abs(x))')
+complex_absolute = invoke("diff", "abs(x)", "x", "--domain", "complex", "--at", "1")
 assert complex_absolute.returncode != 0 and complex_absolute.stderr.startswith("Domain"), complex_absolute
-unknown_derivative = invoke("differentiate", 'derivative("real",x,x,abs(x))')
+unknown_derivative = invoke("diff", "abs(x)", "x")
 assert unknown_derivative.returncode == 0 and unknown_derivative.stdout.startswith("unevaluated(derivative("), unknown_derivative
 derivative_record = invoke("encode", 'derivative("complex",x,x,x^2)')
 assert derivative_record.returncode == 0, derivative_record.stderr
@@ -274,6 +392,13 @@ expanded = invoke("expand", "(x+1)*(x-1)")
 assert expanded.returncode == 0, expanded.stderr
 expanded_at_two = invoke("eval", expanded.stdout.strip().replace("x", "2"))
 assert expanded_at_two.returncode == 0 and expanded_at_two.stdout.strip() == "3", expanded_at_two
+
+determinant = invoke("det", "matrix(2,2,1,2,3,4)")
+assert determinant.returncode == 0 and determinant.stdout.strip() == "-2", determinant
+for source in ["det(matrix(2,2,1,2,3,4))", "tensor_from_flat(vector(1,2),vector(2))"]:
+    rejected = invoke("eval", source)
+    assert rejected.returncode == 1 and not rejected.stdout and rejected.stderr.startswith("UnknownName"), rejected
+
 
 def matrix_numbers(text):
     text = text.strip()
@@ -413,10 +538,10 @@ for source, domain, expected in [
     ("(x-1)^3", "complex", "finite_solutions(root(1,3))"),
     ("a*x-1", "complex", "unevaluated(roots(((a*x)-1),x,complex))"),
 ]:
-    result = invoke("roots", source, "--variable", "x", "--domain", domain)
+    result = invoke("roots", source, "x", "--domain", domain)
     assert result.returncode == 0 and result.stdout.strip() == expected, (source, result)
 
-root_result = invoke("roots", "x^2-2", "--variable", "x", "--domain", "real", "--precision", "100", "--status")
+root_result = invoke("roots", "x^2-2", "x", "--domain", "real", "--precision", "100", "--status")
 assert root_result.returncode == 0, root_result
 with localcontext() as context:
     context.prec = 100
@@ -424,12 +549,12 @@ with localcontext() as context:
 root_fields = [arguments(root) for root in arguments(root_result.stdout.strip())]
 assert root_fields == [[str(square_root.copy_negate()), "1"], [str(square_root), "1"]], root_result
 assert re.search(r"status=0x1040\b", root_result.stderr), root_result
-for options in [(), ("--variable", "x"), ("--domain", "real"),
-                ("--variable", "x", "--domain", "invalid")]:
+for options in [(), ("--variable", "x"), ("--domain", "real"), ("x", "--domain", "invalid"),
+                ("x", "--domain", "real", "--domain", "complex")]:
     assert invoke("roots", "x^2-1", *options).returncode == 2
 
 source = "-7/9*(x+y+1)^2*(x-y+2)"
-factored = invoke("factor", source, "--variable", "x", "--variable", "y", "--status")
+factored = invoke("factor", source, "x", "y", "--status")
 assert factored.returncode == 0, factored
 factor_fields = arguments(factored.stdout.strip())
 assert factored.stdout.startswith("factorization(") and factor_fields[0] == "complete", factored
@@ -440,12 +565,15 @@ for factor in factor_fields[3:]:
 residual = invoke("expand", f"({reconstruction})-({source})")
 assert residual.returncode == 0 and residual.stdout.strip() == "0", residual
 assert re.search(r"status=0x0000\b", factored.stderr), factored
-guarded_factor = invoke("factor", "(a/a)*(x-1)^2", "--variable", "x")
+inferred = invoke("factor", "x^2-1")
+assert inferred.returncode == 0 and inferred.stdout.startswith("factorization(complete,"), inferred
+assert inferred.stdout.count("factor(") == 2, inferred
+guarded_factor = invoke("factor", "(a/a)*(x-1)^2", "x")
 assert guarded_factor.returncode == 0 and guarded_factor.stdout.startswith("conditional(factorization(complete,"), guarded_factor
 assert guarded_factor.stdout.strip().endswith(",2)),nonzero(a))"), guarded_factor
-unsupported_factor = invoke("factor", "sin(x)", "--variable", "x")
+unsupported_factor = invoke("factor", "sin(x)", "x")
 assert unsupported_factor.returncode == 0 and unsupported_factor.stdout.strip() == "unevaluated(factor(sin(x),x))", unsupported_factor
-assert invoke("factor", "x^2-1", "--variable", "x", "--precision", "15").returncode == 2
+assert invoke("factor", "x^2-1", "x", "--precision", "15").returncode == 2
 
 collection = invoke("encode", "finite_set(2,1,2)")
 assert collection.returncode == 0, collection
@@ -604,6 +732,7 @@ def parameter_guard(condition, value):
         "defined": True, "finite": True, "real": True, "extended_real": True,
         "integer": value.denominator == 1, "positive": value > 0,
         "nonnegative": value >= 0, "nonzero": value != 0,
+        "negative": value < 0, "zero": value == 0,
     }[name]
     return truth != negated
 
@@ -631,7 +760,35 @@ active = [branch for branch in branches if all(parameter_guard(guard, Fraction(3
 assert len(active) == 1, branches
 specialized = invoke("set_normalize", re.sub(r"\ba\b", "3", active[0][0]))
 assert specialized.returncode == 0 and intervals(specialized.stdout.strip()) == [(-3, positive_infinity, 0, 0)], specialized
-unsupported = invoke("parametric_inequality", "a*x+1", "--variable", "x", "--parameter", "a", "--relation", "gt")
+linear = invoke("parametric_inequality", "a*x+1", "--variable", "x", "--parameter", "a", "--relation", "gt")
+assert linear.returncode == 0 and linear.stdout.startswith("interval_cases("), linear
+branches = [arguments(branch) for branch in arguments(linear.stdout.strip())]
+for a in (-1, 0, 1):
+    active = [branch for branch in branches if all(parameter_guard(guard, Fraction(a)) for guard in branch[1:])]
+    assert len(active) == 1, (a, branches)
+    specialized = invoke("set_normalize", re.sub(r"\ba\b", str(a), active[0][0]))
+    assert specialized.returncode == 0, specialized
+    spans = intervals(specialized.stdout.strip())
+    for x in (-2, -1, 0, 1, 2):
+        assert any((lo < x or (lo == x and lc)) and (x < hi or (hi == x and hc))
+                   for lo, hi, lc, hc in spans) == (a*x+1 > 0), (a, x, spans)
+cubic = invoke("parametric_inequality", "a*x^3+1", "--variable", "x", "--parameter", "a", "--relation", "gt")
+assert cubic.returncode == 0 and cubic.stdout.startswith("interval_cases("), cubic
+branches = [arguments(branch) for branch in arguments(cubic.stdout.strip())]
+for a, expected in [(-1, (negative_infinity, 1)), (0, (negative_infinity, positive_infinity)),
+                    (1, (-1, positive_infinity))]:
+    active = []
+    for branch in branches:
+        guard = next(item for item in branch[1:] if "membership(" in item)
+        domains = intervals(arguments(guard[guard.index("membership("):].removesuffix(")") if
+                                      guard.startswith("truth(") else guard)[1])
+        if any((lo < a or (lo == a and lc)) and (a < hi or (hi == a and hc))
+               for lo, hi, lc, hc in domains):
+            active.append(branch[0])
+    assert len(active) == 1, (a, branches)
+    specialized = invoke("set_normalize", re.sub(r"\ba\b", str(a), active[0]))
+    assert specialized.returncode == 0 and intervals(specialized.stdout.strip()) == [(*expected, 0, 0)], specialized
+unsupported = invoke("parametric_inequality", "sin(a*x)+x", "--variable", "x", "--parameter", "a", "--relation", "gt")
 assert unsupported.returncode == 0 and unsupported.stdout.startswith("unevaluated(parametric_inequality("), unsupported
 assert unsupported.stdout.strip().endswith(",x,gt,parameters(a)))"), unsupported
 
@@ -745,30 +902,37 @@ assert invoke("preimages", "x^2", "--variable", "x", "--domain", "real").returnc
 assert invoke("preimages", "x^2", "--right", "4", "--variable", "x").returncode == 2
 assert invoke("inverse_derivative", "x", "--right", "1").returncode == 2
 
+hole = invoke("simplify", "(x^2-1)/(x-1)")
+assert hole.returncode == 0 and hole.stdout.startswith("conditional("), hole
+reduced, *restrictions = arguments(hole.stdout.strip())
+assert "/" not in reduced and exact_scalar(reduced, {"x": 2}) == 3, hole
+assert any("(x-1)" in guard for guard in restrictions), hole
+
 for source, point, expected in [
         ("sin(x)/x", "0", Fraction(1)), ("(sin(x)-x)/x^3", "0", Fraction(-1, 6)),
         ("sin(1/x)", "infinity(1)", Fraction(0)),
         ("x^10*exp(-x)", "infinity(1)", Fraction(0)),
         ("x-sqrt(x^2+x)", "infinity(1)", Fraction(-1, 2))]:
-    result = invoke("limit", f'limit("real","both",x,{point},{source})')
+    result = invoke("limit", source, "x", point)
     assert result.returncode == 0 and exact_scalar(result.stdout.strip()) == expected, result
 for source, point in [("1/x", "0"), ("sin(x)", "infinity(1)")]:
-    result = invoke("limit", f'limit("real","both",x,{point},{source})', "--status")
+    result = invoke("limit", source, "x", point, "--status")
     assert result.returncode == 0 and result.stdout.strip() == "does_not_exist", result
     assert "status=0x0000" in result.stderr, result
-for direction, sign in [("below", -1), ("above", 1)]:
-    result = invoke("limit", f'limit("real","{direction}",x,0,1/x)')
+for direction, sign in [("left", -1), ("right", 1)]:
+    result = invoke("limit", "1/x", "x", "0", "--side", direction)
     assert result.returncode == 0 and result.stdout.strip() == f"infinity({sign})", result
-unknown_limit = invoke("limit", 'limit("real","both",x,0,call("g",1,x))')
+unknown_limit = invoke("limit", 'call("g",1,x)', "x", "0")
 assert unknown_limit.returncode == 0 and unknown_limit.stdout.startswith("unevaluated(limit("), unknown_limit
-invalid_limit = invoke("limit", 'limit("real","above",x,0,ln(-x))')
+invalid_limit = invoke("limit", "ln(-x)", "x", "0", "--side", "right")
 assert invalid_limit.returncode == 1 and invalid_limit.stderr.startswith("Domain"), invalid_limit
 limit_source = 'limit("complex","both",x,0,sin(x)/x)'
 encoded_limit = invoke("encode", limit_source)
 assert encoded_limit.returncode == 0, encoded_limit
 decoded_limit = invoke("decode", "-", input=encoded_limit.stdout)
 assert decoded_limit.returncode == 0, decoded_limit
-complex_limit = invoke("limit", decoded_limit.stdout.strip())
+complex_limit = invoke("eval", decoded_limit.stdout.strip())
+assert invoke("limit", "sin(x)/x", "x", "0", "--domain", "complex").stdout == complex_limit.stdout
 assert complex_limit.returncode == 0 and exact_scalar(complex_limit.stdout.strip()) == 1, complex_limit
 
 
@@ -847,8 +1011,8 @@ for source, expected in [
         ('logical_or(relation("eq",x,0),relation("eq",0,0))', "proven"),
         ('logical_not(relation("eq",x,0))', "undetermined"),
         ('logical_implies(relation("ne",0,0),relation("eq",x,0))', "proven"),
-        ('membership(x,finite_set(y))', "disproven"),
-        ('membership(1/2,finite_set(approximate(0.5,15)))', "disproven"),
+        ('membership(x,finite_set(y))', "undetermined"),
+        ('membership(1/2,finite_set(approximate(0.5,15)))', "proven"),
         ('membership(1/2,interval(0,1,0,0))', "proven"),
         ('membership(1/2,number_domain("Z"))', "disproven")]:
     result = invoke("truth", source, "--status")
@@ -1012,11 +1176,11 @@ exact_magnitude = invoke("encode", "round_result(abs(complex(rational(5,13),rati
 assert exact_magnitude.returncode == 0, exact_magnitude
 assert number_payload(graph(exact_magnitude.stdout)[1]) == (Decimal(1), 200), exact_magnitude.stdout
 assert "0x0000" in exact_magnitude.stderr, exact_magnitude.stderr
-for source, expected in [
-        ('limit("real","both",x,0,(expm1(x)-x)/x^2)', Fraction(1, 2)),
-        ('limit("real","both",x,0,(log1p(x)-x)/x^2)', Fraction(-1, 2)),
-        ('limit("real","both",x,infinity(-1),tanh(x))', Fraction(-1))]:
-    result = invoke("limit", source)
+for source, point, expected in [
+        ("(expm1(x)-x)/x^2", "0", Fraction(1, 2)),
+        ("(log1p(x)-x)/x^2", "0", Fraction(-1, 2)),
+        ("tanh(x)", "infinity(-1)", Fraction(-1))]:
+    result = invoke("limit", source, "x", point)
     assert result.returncode == 0 and exact_scalar(result.stdout.strip()) == expected, result
 for source in ["tan(atan(infinity(1)))", "sec(atan(infinity(1)))",
                "cot(2*atan(infinity(1)))", "csc(2*atan(infinity(1)))", "atanh(1)", "log1p(-1)"]:
@@ -1062,7 +1226,8 @@ for source, expected in [
 
 for source, function, children in [
         ("beta(x,y)", "beta", ["x", "y"]), ("atan2(y,x)", "atan2", ["y", "x"]),
-        ("log(x,y)", "log", ["x", "y"]), ("max(x,y,z)", "max", ["x", "y", "z"]),
+        ("log(x)", "ln", ["x"]), ("max(x,y,z)", "max", ["x", "y", "z"]),
+        ("log(x,2)", "log", ["x", "N1D1:2"]),
         ("min(z,y,x)", "min", ["z", "y", "x"])]:
     result = invoke("encode", f"approximate({source},100)")
     assert result.returncode == 0, (source, result)
@@ -1083,15 +1248,21 @@ for source, prefix in [("si(1)", "0.9460830703671830149413533"), ("si(2)", "1.60
                        ("elliptic_k(1/2)", "1.85407467730137191843385")]:
     result = invoke("eval", source, "--precision", "25")
     assert result.returncode == 0 and result.stdout.startswith(prefix), (source, result)
-for source in ["ei(2)", "si(complex(1,1))", "ci(2)", "li(2)", "erf(complex(1,1))"]:
+for source, prefix in [("ei(2)", "4.954234356001890163379505"), ("E1(2)", "0.0489005107080611195672398352"),
+                       ("ci(2)", "0.42298082877486499569856515"), ("li(2)", "1.04516378011749278484458888")]:
     result = invoke("eval", f"approximate({source},100)")
-    assert result.returncode == 0 and result.stdout.startswith("approximate("), (source, result)
+    assert result.returncode == 0 and result.stdout.startswith(prefix), (source, result)
+for source, real, imag in [("si(complex(1,1))", "1.10422265823558", "0.882453805007918"),
+                           ("erf(complex(1,1))", "1.31615128169795", "0.190453469237835"),
+                           ("E1(-1)", "-1.89511781635594", "-3.14159265358979")]:
+    result = invoke("encode", f"approximate({source},15)")
+    assert result.returncode == 0 and complex_payload(result.stdout) == [(Decimal(real), 15), (Decimal(imag), 15)], result
 
-for source in ["beta(1)", "beta(1,2,3)", "atan2(1)", "atan2(1,2,3)", "log(2)",
+for source in ["beta(1)", "beta(1,2,3)", "atan2(1)", "atan2(1,2,3)", "log()", "log2(x,y)",
                "log(2,3,4)", "max()", "min()", "erf(1,2)", "lambert_w_minus_one()"]:
     result = invoke("eval", source)
     assert result.returncode == 1 and result.stderr.startswith("InvalidArgument"), (source, result)
-for source in ["gamma(0)", "digamma(-1)", "beta(2,0)", "ei(0)", "li(1)",
+for source in ["gamma(0)", "digamma(-1)", "beta(2,0)", "ei(0)", "E1(0)", "li(1)",
                "elliptic_k(1)", "zeta(1)",
                "log(2,1)", "atan2(0,0)", "atan2(-0,0)", "max(1,complex(0,1))"]:
     result = invoke("eval", source)
@@ -1099,30 +1270,30 @@ for source in ["gamma(0)", "digamma(-1)", "beta(2,0)", "ei(0)", "li(1)",
 
 for source, function in [("exp(-x^2)", "erf"), ("exp(x)/x", "ei"),
                          ("sin(x)/x", "si"), ("cos(x)/x", "ci"), ("1/ln(x)", "li")]:
-    primitive = invoke("antiderivative", source, "--variable", "x", "--status")
+    primitive = invoke("integrate", source, "x", "--status")
     assert primitive.returncode == 0 and primitive.stdout.startswith("conditional("), (source, primitive)
     body, *conditions = arguments(primitive.stdout.strip())
     assert f"{function}(" in body and "real(x)" in conditions, primitive
-    slope = invoke("differentiate", f'derivative("real",x,2,{body})', "--precision", "15")
+    slope = invoke("diff", body, "x", "--at", "2", "--precision", "15")
     expected = invoke("eval", re.sub(r"\bx\b", "(2)", source), "--precision", "15")
     assert slope.returncode == expected.returncode == 0, (source, slope, expected)
     assert Decimal(slope.stdout.strip()) == Decimal(expected.stdout.strip()), (source, slope, expected)
 
 for source in ["exp(x^2)", "digamma(x)", "x+sin(x^3)", "complex(0,1)"]:
-    result = invoke("antiderivative", source, "--variable", "x")
+    result = invoke("integrate", source, "x")
     assert result.returncode == 0, (source, result)
     value, *_ = arguments(result.stdout.strip())
-    slope = invoke("differentiate", f'derivative("real",x,2,{value})', "--precision", "15")
+    slope = invoke("diff", value, "x", "--at", "2", "--precision", "15")
     expected = invoke("eval", re.sub(r"\bx\b", "(2)", source), "--precision", "15")
     assert slope.returncode == expected.returncode == 0, (source, slope, expected)
     if source == "complex(0,1)":
         assert slope.stdout.strip() == expected.stdout.strip(), (slope, expected)
     else:
         assert Decimal(slope.stdout.strip()) == Decimal(expected.stdout.strip()), (source, slope, expected)
-scoped_primitive = invoke("antiderivative", 'primitive("real",t,y,t+sin(t^3))', "--variable", "t")
+scoped_primitive = invoke("integrate", "t+sin(t^3)", "t", "--at", "y")
 assert scoped_primitive.returncode == 0 and scoped_primitive.stdout.startswith("unevaluated("), scoped_primitive
 scoped_value, *_ = arguments(scoped_primitive.stdout.strip())
-scoped_slope = invoke("differentiate", f'derivative("real",y,2,{scoped_value})', "--precision", "15")
+scoped_slope = invoke("diff", scoped_value, "y", "--at", "2", "--precision", "15")
 scoped_expected = invoke("eval", "2+sin(8)", "--precision", "15")
 assert scoped_slope.returncode == scoped_expected.returncode == 0, (scoped_slope, scoped_expected)
 assert Decimal(scoped_slope.stdout.strip()) == Decimal(scoped_expected.stdout.strip()), (scoped_slope, scoped_expected)
@@ -1131,33 +1302,34 @@ assert scoped_encoded.returncode == 0, scoped_encoded
 scoped_decoded = invoke("decode", "-", input=scoped_encoded.stdout)
 assert scoped_decoded.returncode == 0, scoped_decoded
 assert invoke("encode", scoped_decoded.stdout.strip()).stdout == scoped_encoded.stdout
-complex_primitive = invoke("antiderivative",
-    'primitive("complex",t,complex(0,1),complex(0,1))', "--variable", "t")
+complex_primitive = invoke("integrate", "complex(0,1)", "t", "--domain", "complex", "--at", "complex(0,1)")
 assert complex_primitive.returncode == 0 and complex_primitive.stdout.strip() == "-1", complex_primitive
-for options in [(), ("--variable", "x", "--variable", "y"), ("--variable", "x", "--right", "1")]:
-    assert invoke("antiderivative", "x", *options).returncode == 2
-primitive_input = invoke("antiderivative", "-", "--variable", "x", input=" " * (1_048_576 + 1) + "x")
+for options in [(), ("x", "y"), ("x", "--right", "1")]:
+    assert invoke("integrate", "x", *options).returncode == 2
+primitive_input = invoke("integrate", "-", "x", input=" " * (1_048_576 + 1) + "x")
 assert primitive_input.returncode == 0, primitive_input
-primitive_reference = invoke("antiderivative", "x", "--variable", "x")
+primitive_reference = invoke("integrate", "x", "x")
 assert primitive_reference.returncode == 0, primitive_reference
 assert primitive_input.stdout == primitive_reference.stdout, primitive_input
 
-periodic_roots = invoke("transcendental", "sin(2*x)-1/2", "--variable", "x")
+periodic_roots = invoke("solve", "sin(2*x)-1/2", "x")
 assert periodic_roots.returncode == 0, periodic_roots
-for family in arguments(periodic_roots.stdout.strip()):
-    value, parameter = arguments(family)
-    name, = arguments(parameter)
+families = periodic_roots.stdout.strip().split(" U ")
+assert len(families) == 2, periodic_roots
+for family in families:
+    assert family.startswith("{") and family.endswith(" in Z}"), family
+    value, name = family[1:-6].split(" | ")
     for k in [-2, 0, 1]:
         point = re.sub(rf"\b{re.escape(name)}\b", f"({k})", value)
         residual = invoke("eval", f"sin(2*({point}))-1/2")
         assert residual.returncode == 0 and residual.stdout.strip() == "0", (periodic_roots, residual)
 for source in ["exp(2*x)", "exp(2*x)+exp(x)+1", "ln(x)/(x-1)"]:
-    result = invoke("transcendental", source, "--variable", "x")
-    assert result.returncode == 0 and result.stdout.strip() == "no_real_roots", (source, result)
-quadratic_phase = invoke("transcendental", "sin(x^2)", "--variable", "x")
-assert quadratic_phase.returncode == 0 and quadratic_phase.stdout.count("integer(") == 2, quadratic_phase
-preimage = invoke("transcendental", "sin(x^3)", "--variable", "x")
-assert preimage.returncode == 0 and preimage.stdout.startswith("preimage("), preimage
+    result = invoke("solve", source, "x")
+    assert result.returncode == 0 and result.stdout.strip() == "{}", (source, result)
+quadratic_phase = invoke("solve", "sin(x^2)", "x")
+assert quadratic_phase.returncode == 0 and quadratic_phase.stdout.count(" in Z") == 2, quadratic_phase
+preimage = invoke("solve", "sin(x^3)", "x")
+assert preimage.returncode == 0 and preimage.stdout.startswith("{x in R | ") and "sin(" in preimage.stdout, preimage
 substitution = invoke("substitution_polynomial", "exp(2*x)+exp(x)+1", "--variable", "x")
 assert substitution.returncode == 0, substitution
 u, atom, polynomial = arguments(substitution.stdout.strip())
@@ -1170,7 +1342,7 @@ assert factorization.returncode == 0, factorization
 reconstructed = "*".join(f"({factor})" for factor in arguments(factorization.stdout.strip()))
 factor_residual = invoke("expand", f"({reconstructed})-(sin(x)^2-x^2)")
 assert factor_residual.returncode == 0 and factor_residual.stdout.strip() == "0", factor_residual
-for command in ["transcendental", "factor_transcendental", "substitution_polynomial"]:
+for command in ["solve", "factor_transcendental", "substitution_polynomial"]:
     assert invoke(command, "sin(x)").returncode == 2
     assert invoke(command, "sin(x)", "--variable", "x", "--precision", "15").returncode == 2
 
@@ -1300,6 +1472,83 @@ for jacobian in [[], ["--jacobian", "matrix(1,1,2*x)"]]:
     assert stop == "converged" and int(iterations) == 1, stationary
     assert Decimal(arguments(state)[0]) == 0 and Decimal(residual) == 1 and Decimal(gradient) == 0, stationary
 
+fit = ["levenberg_marquardt", "vector(x-1,x-3)", "--variable", "x", "--precision", "40", "--initial", "vector(0)",
+       "--absolute-tolerance", "1e-20", "--relative-tolerance", "0", "--max-iterations", "50",
+       "--max-trials", "30", "--damping", "0.001"]
+for jacobian in [[], ["--jacobian", "matrix(2,1,1,1)"]]:
+    for bounds, point, cost in [([], 2, 1), (["--lower", "vector(0)", "--upper", "vector(1)"], 1, 2)]:
+        result = invoke(*fit, *jacobian, *bounds)
+        assert result.returncode == 0, result
+        stop, state, residual, gradient, objective, *_ = arguments(result.stdout.strip())
+        assert stop == "converged" and Decimal(gradient) <= Decimal("1e-20"), result
+        assert abs(Decimal(arguments(state)[0]) - point) <= Decimal("1e-20"), result
+        assert abs(Decimal(objective) - cost) <= Decimal("1e-20"), result
+        if not bounds:
+            assert "residual_count(2)" in result.stdout and "step_rank(1)" in result.stdout, result
+assert invoke(*fit, "--jacobian", "matrix(1,2,1,1)").returncode != 0
+
+short_step = invoke("numeric_root", "x^2-2", "--variable", "x", "--precision", "30", "--method", "newton",
+                    "--initial", "1", "--derivative", "2*x", "--ftol", "0", "--step-atol", "1",
+                    "--step-rtol", "0", "--min-derivative", "0", "--max-iterations", "1")
+assert short_step.returncode == 0 and "step_tolerance" in short_step.stdout and "converged=false" in short_step.stdout, short_step
+quadratic = invoke("quadrature", "x^2", "--variable", "x", "--precision", "30", "--method", "adaptive_simpson",
+                   "--lower", "0", "--upper", "1", "--atol", "1e-8", "--rtol", "0", "--max-depth", "4",
+                   "--max-evaluations", "100")
+assert quadratic.returncode == 0 and "error_kind=estimated" in quadratic.stdout and "0.333333333333333" in quadratic.stdout, quadratic
+
+least_squares = invoke("sparse_solve", "matrix(3,2,1,0,0,1,1,1)", "--method", "qr", "--right", "vector(1,2,6)")
+assert least_squares.returncode == 0 and least_squares.stdout.strip() == "vector(2,3)", least_squares
+singular_matrix = "matrix(2,2,1,2,2,4)"
+rank = invoke("sparse_rank", singular_matrix)
+assert rank.returncode == 0 and rank.stdout.strip() == "1", rank
+solution = invoke("sparse_solve", singular_matrix, "--method", "qr", "--right", "vector(5,10)")
+assert solution.returncode == 0 and solution.stdout.strip() == "vector(1,2)", solution
+spectrum = [singular_matrix, "--precision", "40", "--maximum-sweeps", "20"]
+svd = invoke("sparse_svd", *spectrum)
+assert svd.returncode == 0, svd
+singular_values = arguments(svd.stdout.strip())[1].removeprefix("singular_values=")
+assert list(map(Decimal, arguments(singular_values))) == [5, 0], svd
+diagnostic = invoke("sparse_diagnostics", *spectrum, "--tolerance", "1e-25")
+assert diagnostic.returncode == 0 and "rank=1," in diagnostic.stdout and "condition=infinity(1)" in diagnostic.stdout, diagnostic
+for command in ("sparse_iterative", "sparse_operator"):
+    for method in ("lsmr", "lsqr"):
+        fit_result = invoke(command, "matrix(3,2,1,2,2,4,0,0)", "--method", method, "--right", "vector(3,6,1)",
+                            "--absolute-tolerance", "1e-25", "--relative-tolerance", "1e-25", "--precision", "40")
+        assert fit_result.returncode == 0, fit_result
+        metrics = dict(field.split("=", 1) for field in arguments(fit_result.stdout.strip()))
+        assert metrics["termination"] == "stationary" and metrics["converged"] == "true", fit_result
+        assert abs(Decimal(metrics["final_residual"]) - 1) < Decimal("1e-25"), fit_result
+        assert Decimal(metrics["normal_residual"]) < Decimal("1e-25"), fit_result
+        assert Decimal(metrics["condition_estimate"]) >= Decimal("0.99999"), fit_result
+        a, b = map(Decimal, arguments(metrics["solution"]))
+        assert abs(a * 5 - 3) + abs(b * 5 - 6) < Decimal("1e-25"), fit_result
+tensor = invoke("tensor_from_flat", "vector(1,2,3,4,5,6,7,8)", "--shape", "vector(2,2,2)")
+assert tensor.returncode == 0, tensor
+total = invoke("tensor_sum_axis", tensor.stdout.strip(), "--axes", "vector(2,0,1)")
+assert total.returncode == 0 and total.stdout.strip() == "36", total
+kept = invoke("tensor_sum_axis", tensor.stdout.strip(), "--axes", "vector(2,0)", "--keepdims", "true")
+assert kept.returncode == 0 and invoke("tensor_shape", kept.stdout.strip()).stdout.strip() == "vector(1,2,1)", kept
+
+flat = invoke("tensor_from_flat", "vector(1,2,3,4,5,6,7,8,9,10,11,12)", "--shape", "vector(2,2,3)")
+literal = "tensor(vector(2,2,3),1,2,3,4,5,6,7,8,9,10,11,12)"
+assert flat.returncode == 0 and flat.stdout.strip() == literal, flat
+for command, options, expected in [
+    ("tensor_norm", [], "(5*sqrt(26))"),
+    ("tensor_sum_axis", ["--axes", "vector(0,2)", "--keepdims", "false"], "tensor(vector(2),30,48)"),
+]:
+    piped = invoke(command, "-", *options, input=flat.stdout)
+    direct = invoke(command, literal, *options)
+    assert piped.returncode == direct.returncode == 0 and piped.stdout == direct.stdout, (piped, direct)
+    assert piped.stdout.strip() == expected, piped
+for args in [
+    ("tensor_from_flat", "vector(1,2)", "--shape", "vector(2,2)"),
+    ("tensor_sum_axis", literal, "--axes", "vector(0,0)"),
+    ("tensor_sum_axis", literal, "--axis", "3"),
+    ("tensor_sum_axis", literal, "--axis", "0", "--keepdims", "1"),
+]:
+    rejected = invoke(*args)
+    assert rejected.returncode == 1 and not rejected.stdout and rejected.stderr.startswith("InvalidArgument"), rejected
+
 stopping_options = ["--variable", "x", "--precision", "30", "--initial", "vector(1)",
                     "--absolute-tolerance", "0", "--relative-tolerance", "0", "--max-iterations", "1"]
 limited = invoke("newton_system", "vector(x^2-2)", *stopping_options, "--jacobian", "matrix(1,1,2*x)")
@@ -1385,6 +1634,17 @@ for precision in [15, 100]:
                 result = invoke("distribution", parameters, "--family", family, "--operation", operation,
                                 "--count", "3", "--precision", str(precision), *extra, *options)
                 assert result.returncode == 0 and abs(Decimal(result.stdout) - expected) < tolerance, result
+
+with localcontext() as context:
+    context.prec = 120
+    tail = Decimal("13.310921371425170890029500956701224977746340014600232139935569852791696386852689140251720330501400319527566389")
+    for precision in (80, 100):
+        for probability, expected in [("1e-40", -tail), ("1-1e-40", tail)]:
+            result = invoke("distribution", "vector(0,1)", "--family", "normal", "--operation", "quantile",
+                            "--argument", probability, "--precision", str(precision), "--max-iterations", "1000")
+            assert result.returncode == 0, result
+            assert abs(Decimal(result.stdout) - expected) <= Decimal(10) ** (2 - precision), result
+
 for command in ["statistics", "statistics_matrix", "histogram", "distribution"]:
     assert invoke(command, "vector(1,2,3)").returncode == 2
 assert invoke("statistics", "vector(1)", "--method", "variance_sample", "--precision", "15").returncode != 0
@@ -1485,6 +1745,43 @@ assert series.returncode == 0 and series.stdout.strip() == "convergent(leibniz)"
 total = invoke("sum", "sum(k,0,infinity(1),(1/2)^k)")
 assert total.returncode == 0 and total.stdout.strip() == "2", total
 
+inverse = invoke("revert_series", "vector(0,1,1)", "--order", "5")
+assert inverse.returncode == 0 and inverse.stdout.strip() == "vector(0,1,-1,2,-5)", inverse
+branches = invoke("puiseux", "y^2-x", "x", "y", "0", "2")
+assert branches.returncode == 0 and branches.stdout.count("series(") == 2 and branches.stdout.count("O(") == 2, branches
+crossing = invoke("intersection_multiplicity", "vector(y^2-x^3,y)", "--variable", "x", "--variable", "y",
+                  "--right", "vector(0,0)")
+assert crossing.returncode == 0 and crossing.stdout.strip() == "3", crossing
+order = invoke("compare_scales", "exp(-1/x)", "x^10", "x")
+assert order.returncode == 0 and order.stdout.strip() == "-1", order
+for mode, expression, degree, at_one in [("inverse_series", "x+x^2", 3, 2),
+                                         ("differentiate_series", "exp(x)", 2, Fraction(5, 2)),
+                                         ("integrate_series", "x^2", 3, Fraction(1, 3))]:
+    expansion = invoke(mode, expression, "x", str(degree))
+    assert expansion.returncode == 0 and expansion.stdout.startswith("series("), expansion
+    prefix, tail = arguments(expansion.stdout.strip())
+    point = invoke("eval", prefix.replace("x", "1"))
+    assert point.returncode == 0 and Fraction(point.stdout.strip()) == at_one, expansion
+    assert tail == f"O((x^{degree+1}))", expansion
+positive = invoke("asymptotic_series", "sqrt(x^2)/x", "x", "0")
+assert positive.returncode == 0 and positive.stdout.strip() == "series(1,O((1/x)))", positive
+expansion = invoke("asymptotic_series", "exp(exp(-1/x))", "x", "5")
+assert expansion.returncode == 0 and expansion.stdout.startswith("series("), expansion
+prefix, tail = arguments(expansion.stdout.strip())
+assert tail == "O(((1/x)^6))", expansion
+# Compare all coefficients in t = 1/x without depending on Horner grouping.
+polynomial = prefix.replace("(1/x)", "t")
+residual = invoke("expand", f"({polynomial})-exp(1)*(1-t+t^2-5/6*t^3+5/8*t^4-13/30*t^5)")
+assert residual.returncode == 0 and residual.stdout.strip() == "0", (expansion, residual)
+fractional = invoke("series", "(x^2+x^3)^(1/3)", "x", "2")
+assert fractional.returncode == 0 and fractional.stdout.startswith("series("), fractional
+polynomial, tail = arguments(fractional.stdout.strip())
+assert "x^(2/3)" in polynomial and tail == "O((x^(8/3)))", fractional
+coefficient = invoke("series_coefficient", "cos(sqrt(x))", "x", "n")
+assert coefficient.returncode == 0 and coefficient.stdout.startswith("conditional("), coefficient
+term, *conditions = arguments(coefficient.stdout.strip())
+assert "(-1)^n" in term and set(conditions) == {"integer(n)", "nonnegative(n)"}, coefficient
+
 forced = ("ode_constant_coefficients", "vector(1,2,1)", "--right", "cos(x)", "--variable", "x")
 assert invoke(*forced, "--initial-time", "0").returncode == 2
 ivp = invoke(*forced, "--initial-time", "0", "--initial-state", "vector(0,3/2)")
@@ -1514,6 +1811,9 @@ for arguments in [
     assert invoke(*arguments, "--domain", "complex", "--domain", "real").returncode == 2
 complex_forcing = ("ode_linear_first_order", "0", "--right", "complex(0,1)", "--variable", "x")
 assert invoke(*complex_forcing).stderr.startswith("Domain")
-assert invoke(*complex_forcing, "--domain", "complex").returncode == 0
+solution = invoke(*complex_forcing, "--domain", "complex")
+assert solution.returncode == 0 and solution.stdout.strip() == (
+    "linear_family(local,basis(1),particular((complex(0,1)*x)))"
+), solution
 assert invoke("ode_classify_higher_order", "vector(1,1)", "--variable", "x",
               "--domain", "complex").returncode == 2

@@ -34,6 +34,13 @@ bool agrees(const Expression &actual, const char *reference, int precision, Cont
 }
 
 bool closed_values() {
+    {
+        Budget budget;
+        budget.max_steps = 100'000;
+        Context context(budget);
+        CHECK(agrees(rounded("(2*pi+5*pi)/(40*pi)", 30, context), "0.175", 30, context));
+        CHECK(!(context.numeric_status() & LMMC_DECIMAL_INEXACT));
+    }
     struct Fixture { const char *source; const char *reference; };
     // Independent mpmath 1.3.0 references at 180–300 digits; retained digits exceed the tested precision.
     const Fixture fixtures[] = {
@@ -74,6 +81,84 @@ bool closed_values() {
     const auto source = take(display(roots[0].value, context)) + "+sqrt(2)";
     CHECK(agrees(rounded(source, 100, context),
         "2.674134612267968213568899331487926429139923340078456053258654850146032154976066522579784096763896666889324102266527962284323860096", 100, context));
+    return true;
+}
+
+bool complex_values() {
+    Context context;
+    const auto residual = rounded("exp(I*1e-45)-1", 30, context);
+    CHECK(residual.kind() == ExpressionKind::Complex);
+    CHECK(agrees(take(residual.child(0)), "-5e-91", 30, context));
+    CHECK(agrees(take(residual.child(1)), "1e-45", 30, context));
+    const auto shifted = rounded("exp(I*1e-70)-1+1e-200", 35, context);
+    CHECK(agrees(take(shifted.child(0)), "-5e-141", 35, context));
+    CHECK(agrees(take(shifted.child(1)), "1e-70", 35, context));
+    CHECK(agrees(rounded("exp(I*1e-45)+exp(-I*1e-45)-2", 30, context), "-1e-90", 30, context));
+    CHECK(agrees(rounded("(exp(I*1e-45)-exp(-I*1e-45))/(2*I)-1e-45", 30, context),
+        "-1.66666666666666666666666666666666666666667e-136", 30, context));
+
+    NumericalPolicy policy;
+    policy.emin = -10;
+    Context narrow({}, policy);
+    const auto failed = round_result(take(parse("exp(I*1e-45)-1", narrow)), 20, narrow);
+    CHECK(!failed && failed.error().code == ErrorCode::NumericalRange);
+    CHECK(narrow.numeric_status() & LMMC_DECIMAL_UNDERFLOW);
+    return true;
+}
+
+bool large_powers() {
+    Budget budget;
+    budget.max_integer_bits = 4096;
+    Context context(budget);
+    const std::string base = "piecewise(100000000000000/100000000000001,relation(\"lt\",1,2),exp(10000000000000000000))";
+    CHECK(agrees(rounded("1-" + base + "^10001", 40, context),
+        "1.000099999949984999001667666849968291652082084484041840271421e-10", 40, context));
+    CHECK(agrees(rounded("(-1/(1+ln(1+1e-14)))^10001", 40, context),
+        "-0.99999999989999000000500200014983318329666850667008389566148", 40, context));
+    Context exact(budget);
+    CHECK(agrees(rounded(base + "^10001/" + base + "^10001", 40, exact), "1", 40, exact));
+    CHECK(exact.numeric_status() == 0);
+    return true;
+}
+
+bool logarithms() {
+    struct Example { const char *source; const char *expected; };
+    const Example examples[] = {
+        {"ln(8)/ln(2)", "3"}, {"ln(100)/ln(10)", "2"}, {"ln(3)/ln(9)", "0.5"},
+        {"ln(1/8)/ln(4)", "-1.5"}, {"ln(8)/ln(1/4)", "-1.5"},
+        {"ln(27/8)/ln(9/4)", "1.5"}, {"log(8/27,4/9)", "1.5"},
+        {"log10(27)/log10(9)", "1.5"}, {"log(27,7)/log(9,7)", "1.5"},
+        {"3*(ln(2)/ln(8))", "1"}, {"3*log(2,8)", "1"},
+        {"3*ln(2)/ln(8)", "1"}, {"ln(27)/(2*ln(3))", "1.5"},
+        {"ln(7^123)/ln(7^3)", "41"}, {"log(7^123,7^3)", "41"}
+    };
+    Budget budget;
+    budget.max_steps = 20000;
+    for (const auto &example : examples) {
+        Context context(budget);
+        const auto result = rounded(example.source, 30, context);
+        CHECK(context.numeric_status() == 0);
+        CHECK(agrees(result, example.expected, 30, context));
+    }
+    for (const auto mode : {Rounding::HalfEven, Rounding::HalfUp, Rounding::Floor, Rounding::Ceiling}) {
+        NumericalPolicy policy;
+        policy.rounding = mode;
+        for (const auto *source : {"log(32,16)", "ln(32)/ln(16)"}) {
+            Context context({}, policy);
+            const auto result = rounded(source, 2, context);
+            CHECK(context.numeric_status() == (LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED));
+            CHECK(agrees(result, "1.25", 2, context));
+        }
+    }
+    for (const auto *source : {"log(8+1e-70,2)", "ln(8+1e-70)/ln(2)"}) {
+        Context context;
+        const auto result = rounded(source, 10, context);
+        CHECK(context.numeric_status() == (LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED));
+        CHECK(agrees(result, "3", 10, context));
+    }
+    Context context;
+    CHECK(take(export_binary64(take(parse("ln(9)/ln(3)", context)), context)) == 2.0);
+    CHECK(context.numeric_status() == 0);
     return true;
 }
 
@@ -141,4 +226,7 @@ bool execution_contracts() {
 }
 } // namespace
 
-int main() { return closed_values() && rounding_policies() && execution_contracts() ? 0 : 1; }
+int main() {
+    return closed_values() && complex_values() && large_powers() && logarithms() &&
+        rounding_policies() && execution_contracts() ? 0 : 1;
+}

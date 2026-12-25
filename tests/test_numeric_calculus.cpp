@@ -71,6 +71,56 @@ bool precision_and_callbacks() {
     return true;
 }
 
+bool rational_coordinates() {
+    Context context(budget());
+    const auto a = expression("1/3", context), width = n("1e-40", context);
+    const auto b = take(add(a, width, context));
+    const auto scale = n("1e40", context);
+    const numeric::Callback line = [&](const Expression &point, Context &owner) -> Outcome<Expression> {
+        return multiply(take(subtract(point, a, owner)), scale, owner);
+    };
+    for (const auto method : {numeric::QuadratureMethod::Trapezoid, numeric::QuadratureMethod::Simpson,
+            numeric::QuadratureMethod::Legendre, numeric::QuadratureMethod::AdaptiveSimpson,
+            numeric::QuadratureMethod::Romberg, numeric::QuadratureMethod::TanhSinh}) {
+        numeric::QuadratureProblem problem{method,
+            {2, 2, n("1e-50", context), n("0", context), 8, 10, 512}, line, a, b};
+        const auto forward = take(numeric::quadrature(problem, 15, context));
+        CHECK(forward.stop == numeric::QuadratureStop::Complete && forward.evaluations && forward.value);
+        CHECK(forward.value->precision() == 15 && near(*forward.value, n("5e-41", context), "1e-52", context));
+        problem.lower = b;
+        problem.upper = a;
+        problem.controls.absolute_tolerance = n("1e-12", context);
+        problem.function = [&](const Expression &, Context &) -> Outcome<Expression> { return scale; };
+        const auto reverse = take(numeric::quadrature(problem, 15, context));
+        CHECK(reverse.stop == numeric::QuadratureStop::Complete && reverse.value);
+        CHECK(near(*reverse.value, n("-1", context), "1e-13", context));
+    }
+    const numeric::Callback shifted = [&](const Expression &point, Context &owner) -> Outcome<Expression> {
+        return subtract(take(line(point, owner)), n("0.5", owner), owner);
+    };
+    numeric::RootProblem root{numeric::RootMethod::Bisection, controls(context), shifted, {},
+        std::nullopt, std::nullopt, a, b};
+    const auto result = take(numeric::root(root, 15, context));
+    CHECK(result.stop == numeric::RootStop::ResidualTolerance && result.point && result.iterations == 1);
+    CHECK(near(result.point->value, take(add(a, n("5e-41", context), context)), "1e-52", context));
+    std::swap(root.lower, root.upper);
+    const auto reversed = numeric::root(root, 15, context);
+    CHECK(!reversed && reversed.error().code == ErrorCode::InvalidArgument);
+    root.method = numeric::RootMethod::Secant;
+    root.initial = b;
+    root.second_initial = a;
+    const auto secant = take(numeric::root(root, 15, context));
+    CHECK(secant.stop == numeric::RootStop::ResidualTolerance && secant.point);
+    CHECK(near(secant.point->value, result.point->value, "1e-52", context));
+    root.method = numeric::RootMethod::Newton;
+    root.lower = a;
+    root.upper = b;
+    root.initial = take(subtract(a, n("1e-70", context), context));
+    const auto outside = numeric::root(root, 15, context);
+    CHECK(!outside && outside.error().code == ErrorCode::InvalidArgument);
+    return true;
+}
+
 bool default_quadrature_limits() {
     Context context;
     const auto x = take(symbol("x", context));
@@ -98,6 +148,87 @@ bool default_quadrature_limits() {
             CHECK(!levels && levels.error().code == ErrorCode::InvalidArgument);
         }
     }
+    const auto alias = take(numeric::scalar_function(
+        expression("(x*(x-1)*(x-2)*(x-3)*(x-4)*(x-5)*(x-6)*(x-7)*(x-8))^2", context), x, context));
+    numeric::QuadratureControls policy{};
+    policy.absolute_tolerance = n("1e-6", context);
+    policy.relative_tolerance = n("0", context);
+    policy.maximum_depth = 1;
+    const auto unresolved = take(numeric::quadrature({numeric::QuadratureMethod::AdaptiveSimpson,
+        policy, alias, n("0", context), n("8", context)}, 30, context));
+    CHECK(unresolved.stop == numeric::QuadratureStop::DepthLimit && unresolved.absolute_error);
+    CHECK(take(numeric_compare(*unresolved.absolute_error, *policy.absolute_tolerance, context)) > 0);
+    return true;
+}
+
+bool kronrod_panels() {
+    Context context(budget());
+    const auto x = take(symbol("x", context));
+    const auto zero = n("0", context), one = n("1", context);
+    numeric::QuadratureControls controls{0, 0, n("1e-10", context), zero, 20, 0, 2048};
+    auto f = take(numeric::scalar_function(expression("1+x+exp(-1000000*(x-37/113)^2)", context), x, context));
+    numeric::QuadratureProblem problem{numeric::QuadratureMethod::GaussKronrod, controls, f, zero, one};
+    auto result = take(numeric::quadrature(problem, 40, context));
+    CHECK(result.stop == numeric::QuadratureStop::Complete && result.value && result.absolute_error);
+    CHECK(near(*result.value, n("1.50177245385090551602729816748334", context), "1e-10", context));
+    CHECK(take(numeric_compare(*result.absolute_error, *controls.absolute_tolerance, context)) <= 0);
+    problem.controls.maximum_evaluations = result.evaluations - 1;
+    const auto stopped = take(numeric::quadrature(problem, 40, context));
+    CHECK(stopped.stop == numeric::QuadratureStop::EvaluationLimit && stopped.value && stopped.absolute_error);
+    CHECK(stopped.evaluations <= problem.controls.maximum_evaluations);
+    problem.controls = controls;
+    problem.controls.absolute_tolerance = n("1e-20", context);
+    const auto rounded = take(numeric::quadrature(problem, 15, context));
+    CHECK(rounded.stop == numeric::QuadratureStop::RoundoffLimit && rounded.value && rounded.absolute_error);
+    CHECK(near(*rounded.value, n("1.501772453850905516", context), "1e-12", context));
+    CHECK(take(numeric_compare(*rounded.absolute_error, *problem.controls.absolute_tolerance, context)) > 0);
+    problem.controls.breakpoints = {n("-1", context)};
+    const auto invalid = numeric::quadrature(problem, 40, context);
+    CHECK(!invalid && invalid.error().code == ErrorCode::InvalidArgument);
+    return true;
+}
+
+bool localized_integrals() {
+    Context context(budget());
+    const auto x = take(symbol("x", context));
+    const auto tolerance = n("1e-10", context);
+    const numeric::QuadratureControls policy{0, 0, tolerance, n("0", context), 20, 0, 2048};
+    // Both discarded Gaussian tails are smaller than 10^-100.
+    for (const auto &[formula, integral] : {
+             std::pair{"exp(-1000000*(x-37/113)^2)", "0.00177245385090551602729816748334"},
+             std::pair{"1+exp(-1000000*(x-37/113)^2)", "1.00177245385090551602729816748334"},
+             std::pair{"exp(-3062500*(x-37/81)^2)", "0.00101283077194600915845609570477"},
+             std::pair{"2-3*exp(-10000*(x-3/8)^2)", "1.94682638447283451918105497549977"}}) {
+        numeric::QuadratureProblem problem{numeric::QuadratureMethod::AdaptiveSimpson, policy,
+            take(numeric::scalar_function(expression(formula, context), x, context)), n("0", context), n("1", context)};
+        const auto result = take(numeric::quadrature(problem, 40, context));
+        CHECK(result.stop == numeric::QuadratureStop::Complete && result.value && result.absolute_error);
+        CHECK(near(*result.value, n(integral, context), "1e-10", context));
+        CHECK(take(numeric_compare(*result.absolute_error, tolerance, context)) <= 0);
+        CHECK(result.evaluations <= policy.maximum_evaluations);
+    }
+    // In t = (x-2)/4 the bump is supported on (0.377, 0.385).
+    // Its five closed samples agree with the background, but the open rule
+    // sees it. Integral of (1-u^2)^4 on [-1,1] is 256/315.
+    const auto compact = take(numeric::scalar_function(expression(
+        "2-3*((1-((250*x-881)/4)^2+abs(1-((250*x-881)/4)^2))/2)^4", context), x, context));
+    numeric::QuadratureProblem shifted{numeric::QuadratureMethod::AdaptiveSimpson, policy,
+        compact, n("6", context), n("2", context)};
+    const auto reverse = take(numeric::quadrature(shifted, 40, context));
+    CHECK(reverse.stop == numeric::QuadratureStop::Complete && reverse.value && reverse.absolute_error);
+    CHECK(near(*reverse.value, expression("-8+12*256/(250*315)", context), "1e-10", context));
+    CHECK(take(numeric_compare(*reverse.absolute_error, tolerance, context)) <= 0);
+    shifted.controls.maximum_depth = 1;
+    const auto limited = take(numeric::quadrature(shifted, 40, context));
+    CHECK(limited.stop == numeric::QuadratureStop::DepthLimit && limited.absolute_error);
+    CHECK(take(numeric_compare(*limited.absolute_error, tolerance, context)) > 0);
+
+    auto shallow = policy;
+    shallow.maximum_depth = 3;
+    const auto peak = take(numeric::scalar_function(expression("exp(-9000000*(x-31/79)^2)", context), x, context));
+    const auto unresolved = take(numeric::quadrature({numeric::QuadratureMethod::AdaptiveSimpson,
+        shallow, peak, n("0", context), n("1", context)}, 40, context));
+    CHECK(unresolved.stop == numeric::QuadratureStop::DepthLimit);
     return true;
 }
 
@@ -169,7 +300,39 @@ bool local_roots() {
         CHECK(result.stop == numeric::RootStop::IterationLimit && result.point && result.iterations == 0);
         CHECK(take(numeric_equal(result.point->value, n("1", context), context)));
         CHECK(take(numeric_equal(result.point->function_value, n("-1", context), context)));
+        limited.controls.maximum_iterations = 1;
+        limited.controls.absolute_step_tolerance = n("1", context);
+        const auto stalled = take(numeric::root(limited, precision, context));
+        CHECK(!stalled.converged() && stalled.stop == numeric::RootStop::StepTolerance);
+        CHECK(stalled.point && take(numeric_equal(stalled.point->absolute_residual, n("0.25", context), context)));
     }
+    return true;
+}
+
+bool scaled_brackets() {
+    Context context;
+    const auto x = take(symbol("x", context));
+    numeric::RootProblem problem{numeric::RootMethod::Bisection, controls(context, "1e-8"),
+        take(numeric::scalar_function(expression("-((x-7)^2+3)/10^35", context), x, context)),
+        {}, std::nullopt, std::nullopt, n("5", context), n("9", context)};
+    const auto invalid = numeric::root(problem, 30, context);
+    CHECK(!invalid && invalid.error().code == ErrorCode::InvalidArgument);
+    problem.function = take(numeric::scalar_function(expression("(x-9)/10^40", context), x, context));
+    const auto endpoint = take(numeric::root(problem, 30, context));
+    CHECK(endpoint.stop == numeric::RootStop::ResidualTolerance && endpoint.point && endpoint.iterations == 0);
+    CHECK(take(numeric_equal(endpoint.point->value, *problem.upper, context)));
+    CHECK(take(numeric_equal(endpoint.point->absolute_residual, n("0", context), context)));
+
+    problem.function = take(numeric::scalar_function(expression("10^12*x+3", context), x, context));
+    problem.lower = n("-1", context);
+    problem.upper = n("0", context);
+    problem.controls = controls(context, "0");
+    problem.controls.relative_step_tolerance = n("1e-6", context);
+    problem.controls.maximum_iterations = 70;
+    const auto negative = take(numeric::root(problem, 30, context));
+    CHECK(negative.stop == numeric::RootStop::BracketTolerance && negative.point);
+    CHECK(near(negative.point->value, n("-3e-12", context), "3e-18", context));
+    CHECK(take(numeric_compare(negative.point->absolute_residual, n("0", context), context)) > 0);
     return true;
 }
 
@@ -304,8 +467,10 @@ bool callback_failure_status() {
 } // namespace
 
 int main() try {
-    return precision_and_callbacks() && default_quadrature_limits() && quadrature_estimates() &&
-        local_roots() && complete_and_local_search() && stopping_and_failure() && callback_failure_status() ? 0 : 1;
+    return precision_and_callbacks() && rational_coordinates() && default_quadrature_limits() &&
+        localized_integrals() && kronrod_panels() && quadrature_estimates() &&
+        local_roots() && scaled_brackets() && complete_and_local_search() && stopping_and_failure() &&
+        callback_failure_status() ? 0 : 1;
 } catch (const lmcas::Failure &failure) {
     std::fprintf(stderr, "unexpected failure: %s\n", failure.message);
     return 1;

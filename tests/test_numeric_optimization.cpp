@@ -88,7 +88,8 @@ bool roots() {
                 CHECK(solution.stop == Stop::Converged && solution.state.size() == 1 && solution.residual);
                 CHECK(solution.iterations > 1 && solution.function_evaluations > solution.iterations);
                 CHECK(solution.state[0].precision() == precision && solution.residual->precision() == precision);
-                CHECK(!solution.objective && solution.objective_evaluations == 0 && solution.gradient_evaluations == 0);
+                CHECK(solution.objective.has_value() == (method == Method::LevenbergMarquardt));
+                CHECK(solution.objective_evaluations == 0 && solution.gradient_evaluations == 0);
                 CHECK(!solution.gradient_norm || method == Method::LevenbergMarquardt);
                 CHECK(equal(request.initial_state[0], n("1", context), context));
                 CHECK(request.initial_state[0].precision() == 0);
@@ -363,6 +364,107 @@ bool final_states() {
     return true;
 }
 
+bool rectangular_fits() {
+    Context context(budget());
+    const auto zero = n("0", context), one = n("1", context), two = n("2", context);
+    for (const bool supplied : {false, true}) {
+        auto request = root(Method::LevenbergMarquardt, context);
+        request.controls.absolute_tolerance = n("1e-24", context);
+        request.initial_state = {zero, zero};
+        request.function = vector_function("vector(x-1,x+y-2,x+2*y-4)", context);
+        if (supplied) request.jacobian = vector_function("vector(1,0,1,1,1,2)", context);
+        const auto fit = take(optimization::solve(request, 60, context));
+        CHECK(fit.stop == Stop::Converged && fit.residual_count == 3 && fit.step_rank == 2);
+        CHECK(near(fit.state[0], take(divide(n("5", context), n("6", context), context)), "1e-23", context));
+        CHECK(near(fit.state[1], n("1.5", context), "1e-23", context));
+        CHECK(fit.objective && near(*fit.objective, take(divide(one, n("12", context), context)), "1e-23", context));
+        CHECK(fit.gradient_norm && near(*fit.gradient_norm, zero, "1e-23", context));
+
+        // Both the wide and inconsistent rank-one models have minimum-norm
+        // solution (1,2); a pivot-only solve can return a different minimizer.
+        for (const bool wide : {false, true}) {
+            request.function = vector_function(wide ? "vector(x+2*y-5)" : "vector(x+2*y-3,x+2*y-7)", context);
+            if (supplied) request.jacobian = vector_function(wide ? "vector(1,2)" : "vector(1,2,1,2)", context);
+            const auto deficient = take(optimization::solve(request, 60, context));
+            CHECK(deficient.stop == Stop::Converged && deficient.step_rank == 1);
+            CHECK(near(deficient.state[0], one, "1e-23", context));
+            CHECK(near(deficient.state[1], two, "1e-23", context));
+            CHECK(deficient.objective && near(*deficient.objective, n(wide ? "0" : "4", context), "1e-23", context));
+        }
+        request.initial_state = {one, zero};
+        request.function = vector_function("vector(x+y-3,x-y-1)", context);
+        if (supplied) request.jacobian = vector_function("vector(1,1,1,-1)", context);
+        request.controls.lower_bounds = {zero, zero};
+        request.controls.upper_bounds = {one, two};
+        const auto bounded = take(optimization::solve(request, 60, context));
+        CHECK(bounded.stop == Stop::Converged && bounded.step_rank == 1);
+        CHECK(equal(bounded.state[0], one, context) && near(bounded.state[1], one, "1e-23", context));
+        CHECK(bounded.objective && near(*bounded.objective, one, "1e-23", context));
+        CHECK(bounded.gradient_norm && near(*bounded.gradient_norm, zero, "1e-23", context));
+    }
+    auto request = root(Method::LevenbergMarquardt, context);
+    request.initial_state = {zero, zero};
+    request.controls.absolute_tolerance = n("1e-38", context);
+    request.function = vector_function("vector(x+y-3,x+y-3+1e-26*(y-1))", context);
+    request.jacobian = vector_function("vector(1,1,1,1+1e-26)", context);
+    const auto ill = take(optimization::solve(request, 45, context));
+    CHECK(ill.stop == Stop::Converged && ill.step_rank == 2);
+    CHECK(near(ill.state[0], two, "1e-15", context) && near(ill.state[1], one, "1e-15", context));
+    request.function = vector_function("vector(1e-40*x-2,1e40*y-3)", context);
+    request.jacobian = vector_function("vector(1e-40,0,0,1e40)", context);
+    const auto scaled = take(optimization::solve(request, 60, context));
+    CHECK(scaled.stop == Stop::Converged && scaled.step_rank == 2);
+    CHECK(near(scaled.state[0], n("2e40", context), "1e-12", context));
+    CHECK(near(scaled.state[1], n("3e-40", context), "1e-92", context));
+
+    request.function = vector_function("vector(1e-40*x+1e40*y-3,1e-40*x+1e40*y-3+1e-26*(1e40*y-1))", context);
+    request.jacobian = vector_function("vector(1e-40,1e40,1e-40,1e40+1e14)", context);
+    const auto mixed = take(optimization::solve(request, 45, context));
+    CHECK(mixed.stop == Stop::Converged && mixed.step_rank == 2);
+    CHECK(near(mixed.state[0], n("2e40", context), "1e25", context));
+    CHECK(near(mixed.state[1], n("1e-40", context), "1e-55", context));
+    CHECK(mixed.residual && near(*mixed.residual, zero, "1e-38", context));
+    return true;
+}
+
+bool least_squares_stops() {
+    Context context(budget());
+    auto request = root(Method::LevenbergMarquardt, context);
+    const auto zero = n("0", context), one = n("1", context);
+    std::size_t calls = 0;
+    request.function = [&](const std::vector<Expression> &, Context &) -> Outcome<std::vector<Expression>> {
+        ++calls;
+        return std::vector<Expression>{one, one};
+    };
+    request.jacobian = vector_function("vector(1,1)", context);
+    request.controls.lower_bounds = {n("2", context)};
+    const auto infeasible = optimization::solve(request, 30, context);
+    CHECK(!infeasible && infeasible.error().code == ErrorCode::InvalidArgument && !calls);
+    request.controls.lower_bounds.clear();
+    request.initial_state = {n("1e50", context)};
+    const auto stalled = take(optimization::solve(request, 30, context));
+    CHECK(stalled.stop == Stop::RoundoffLimit && !stalled.iterations && stalled.function_evaluations == calls);
+    CHECK(stalled.gradient_norm && equal(*stalled.gradient_norm, n("2", context), context));
+    request.initial_state = {zero};
+    request.controls.maximum_trials = 100;
+    calls = 0;
+    const auto flat = take(optimization::solve(request, 24, context));
+    CHECK(flat.stop == Stop::Stagnation && !flat.iterations && flat.rejected_trials > 0);
+    CHECK(flat.function_evaluations == calls && calls == flat.rejected_trials + 1);
+    CHECK(flat.objective && equal(*flat.objective, one, context));
+    request.jacobian = vector_function("vector(1)", context);
+    const auto bad_matrix = optimization::solve(request, 30, context);
+    CHECK(!bad_matrix && bad_matrix.error().reason == FailureReason::DimensionMismatch);
+    request.jacobian = {};
+    calls = 0;
+    request.function = [&](const std::vector<Expression> &, Context &) -> Outcome<std::vector<Expression>> {
+        return std::vector<Expression>(++calls, one);
+    };
+    const auto changed = optimization::solve(request, 30, context);
+    CHECK(!changed && changed.error().reason == FailureReason::DimensionMismatch && calls == 2);
+    return true;
+}
+
 bool finite_scales() {
     for (const auto precision : {15, 100}) for (const char *scale : {"1e1000", "1e-1000"}) {
         Context context(budget());
@@ -591,6 +693,117 @@ bool failures_and_recovery() {
     return true;
 }
 
+bool simplex() {
+    Context context(budget());
+    const auto z = n("0", context), p = n("1", context), m = n("-1", context);
+    const auto half = n("0.5", context);
+    // Beale's cycling example has degenerate zero-length pivots.
+    const auto cycle = take(optimization::maximize_linear(
+        {n("10", context), n("-57", context), n("-9", context), n("-24", context)},
+        {half, n("-5.5", context), n("-2.5", context), n("9", context),
+         half, n("-1.5", context), n("-0.5", context), p,
+         p, z, z, z, m, z, z, z, z, m, z, z, z, z, m, z, z, z, z, m},
+        {z, z, p, z, z, z, z}, NumberDomain::Reals, context));
+    CHECK(cycle && equal(cycle->value, p, context));
+
+    // An unbounded feasible set can still have a finite optimum.
+    const auto negative = take(optimization::maximize_linear(
+        {p, z}, {n("3", context), z, n("3", context), z}, {m, m}, NumberDomain::Reals, context));
+    CHECK(negative && equal(negative->value, take(divide(m, n("3", context), context)), context));
+    CHECK(equal(negative->point[0], negative->value, context));
+    CHECK(!take(optimization::maximize_linear({p}, {p, m}, {m, z}, NumberDomain::Reals, context)));
+    const auto free = take(optimization::maximize_linear({m}, {}, {}, NumberDomain::Reals, context));
+    CHECK(free && !free->value.number_properties()->finite && !free->value.number_properties()->signbit);
+
+    auto wrong = optimization::maximize_linear({p, m}, {p}, {p}, NumberDomain::Reals, context);
+    CHECK(!wrong && wrong.error().reason == FailureReason::DimensionMismatch);
+    auto approx = optimization::maximize_linear({take(approximate(p, 10, context))}, {p}, {p},
+                                                 NumberDomain::Reals, context);
+    CHECK(!approx && approx.error().code == ErrorCode::InvalidArgument);
+    Budget limited;
+    limited.max_steps = 1;
+    Context exhausted(limited);
+    auto interrupted = optimization::maximize_linear({p}, {p}, {p}, NumberDomain::Reals, exhausted);
+    CHECK(!interrupted && interrupted.error().code == ErrorCode::ResourceLimit);
+    return true;
+}
+
+bool branch_and_bound() {
+    Context context(budget());
+    const auto z = n("0", context), p = n("1", context), m = n("-1", context);
+    const std::vector<Expression> c{p, p, p}, a{p, p, z, p, z, p, z, p, p}, b{p, p, p};
+    const auto lp = take(optimization::maximize_linear(c, a, b, NumberDomain::Reals, context));
+    CHECK(lp && equal(lp->value, n("1.5", context), context));
+    const auto ilp = take(optimization::maximize_linear(c, a, b, NumberDomain::Integers, context));
+    CHECK(ilp && equal(ilp->value, p, context));
+    const auto &x = ilp->point;
+    for (const auto &v : x) CHECK(v.number_properties()->integer);
+    for (std::size_t i = 0; i < 3; ++i)
+        CHECK(take(numeric_compare(take(add(x[i], x[(i + 1) % 3], context)), p, context)) <= 0);
+    CHECK(equal(take(add(x[0], take(add(x[1], x[2], context)), context)), p, context));
+
+    // The LP has an improving ray in z, but x=y=1/2 is not integral.
+    const std::vector<Expression> fixed{p, p, z, m, m, z, p, m, z, m, p, z};
+    CHECK(!take(optimization::maximize_linear({z, z, p}, fixed, {p, m, z, z}, NumberDomain::Integers, context)));
+    const auto ray = take(optimization::maximize_linear({z, z, p}, fixed, {p, m, p, p},
+                                                       NumberDomain::Integers, context));
+    CHECK(ray && !ray->value.number_properties()->finite);
+    CHECK(equal(take(add(ray->point[0], ray->point[1], context)), p, context));
+    const auto negative = take(optimization::maximize_linear(
+        {p}, {n("0.5", context)}, {n("-0.75", context)}, NumberDomain::Integers, context));
+    CHECK(negative && equal(negative->value, n("-2", context), context));
+    return true;
+}
+
+bool linear_maxima() {
+    Context context(budget());
+    const auto zero = n("0", context), one = n("1", context), minus = n("-1", context);
+    std::vector<optimization::HalfPlane> rows{{minus, zero, zero}, {zero, minus, zero},
+        {one, one, n("2.5", context)}, {one, zero, n("2", context)}};
+    const auto real = take(optimization::maximize_linear({one, one}, rows, NumberDomain::Reals, context));
+    CHECK(real && real->points.size() == 2 && equal(real->value, n("2.5", context), context));
+    const auto integral = take(optimization::maximize_linear({one, one}, rows, NumberDomain::Integers, context));
+    CHECK(integral && integral->points.size() == 3 && equal(integral->value, n("2", context), context));
+    for (const auto &point : integral->points)
+        CHECK(equal(take(add(point[0], point[1], context)), integral->value, context));
+    rows.push_back({minus, zero, n("-1.5", context)});
+    const auto flat = take(optimization::maximize_linear({one, zero}, rows, NumberDomain::Integers, context));
+    CHECK(flat && flat->points.size() == 1 && equal(flat->points.front()[1], zero, context));
+    rows.push_back({one, zero, n("1.75", context)});
+    CHECK(!take(optimization::maximize_linear({one, zero}, rows, NumberDomain::Integers, context)));
+    const auto open = optimization::maximize_linear({minus, minus}, {{minus, zero, zero}, {zero, minus, zero}},
+        NumberDomain::Reals, context);
+    CHECK(!open && open.error().code == ErrorCode::Domain);
+
+    // A wide box must not force a scan of every coordinate to find the maximum.
+    const auto huge = n("1e30", context);
+    rows = {{one, zero, huge}, {zero, one, huge}, {minus, zero, zero}, {zero, minus, zero}};
+    const auto corner = take(optimization::maximize_linear({one, one}, rows, NumberDomain::Integers, context));
+    CHECK(corner && corner->points.size() == 1 && equal(corner->value, n("2e30", context), context));
+    rows.push_back({n("2", context), n("3", context), n("6", context)});
+    const auto line = take(optimization::maximize_linear(
+        {one, n("1.5", context)}, rows, NumberDomain::Integers, context));
+    CHECK(line && line->points.size() == 2 && equal(line->value, n("3", context), context));
+
+    // A horizontal segment with redundant bounds has two vertices but three lattice points.
+    rows = {{one, zero, one}, {minus, zero, one}, {zero, one, minus}, {zero, minus, one},
+            {zero, one, minus}};
+    for (const auto domain : {NumberDomain::Reals, NumberDomain::Integers}) {
+        const auto segment = take(optimization::maximize_linear({zero, minus}, rows, domain, context));
+        CHECK(segment && equal(segment->value, one, context));
+        CHECK(segment->points.size() == (domain == NumberDomain::Reals ? 2 : 3));
+        bool left = false, right = false, middle = false;
+        for (const auto &point : segment->points) {
+            CHECK(equal(point[1], minus, context));
+            left |= equal(point[0], minus, context);
+            right |= equal(point[0], one, context);
+            middle |= equal(point[0], zero, context);
+        }
+        CHECK(left && right && middle == (domain == NumberDomain::Integers));
+    }
+    return true;
+}
+
 bool callback_failure_status() {
     const auto rounded = LMMC_DECIMAL_INEXACT | LMMC_DECIMAL_ROUNDED;
     const Failure original{ErrorCode::UnknownName, "retained optimization callback flags", 37,
@@ -630,8 +843,9 @@ bool callback_failure_status() {
 int main() {
     try {
         return roots() && coupled_systems() && minimizers() && rosenbrock() && default_limits() && final_states() &&
-            finite_scales() && invalid_controls() && payload_and_lifetimes() && failures_and_recovery() &&
-            callback_failure_status() ? 0 : 1;
+            rectangular_fits() && least_squares_stops() && finite_scales() && invalid_controls() &&
+            payload_and_lifetimes() && failures_and_recovery() &&
+            simplex() && branch_and_bound() && linear_maxima() && callback_failure_status() ? 0 : 1;
     } catch (const Failure &error) {
         std::fprintf(stderr, "unexpected failure: %s\n", error.message);
         return 1;
