@@ -11,7 +11,12 @@ struct Transform {
 };
 
 /* Conditions and region are conjunctive premises, not unconditional facts.
- * Laplace is unilateral on [0,infinity), with a certified real spectral region.
+ * Laplace is unilateral on [0,infinity). The default spectral region is
+ * real; a Complex assumption on the spectral symbol requests Re(s) bounds.
+ * Compact polynomial pieces have no Laplace region restrictions. Values
+ * at removable zero-frequency singularities are included in the result.
+ * Integrable singularities at zero use a right limit of the integral. The
+ * inverse gives its time domain separately (strictly positive for logarithms).
  * Fourier uses exp(-i*w*t); its inverse includes 1/(2*pi). Convolution is bilateral.
  * Z is unilateral, starting at integer index zero (so 0^0 remains undefined).
  * These are ordinary convergent integrals/series, not distributions or principal values.

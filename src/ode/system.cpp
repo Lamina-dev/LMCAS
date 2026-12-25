@@ -1,8 +1,8 @@
 #include <lmcas/ode_system.hpp>
 #include <lmcas/linear_algebra.hpp>
 
-#include "ode_first_order_internal.hpp"
-#include "rational_projection.hpp"
+#include "first_order_internal.hpp"
+#include "algebra/rational_projection.hpp"
 
 #include <algorithm>
 
@@ -12,18 +12,18 @@ using algebra::CoefficientDomain;
 using algebra::polynomial_detail::Coefficients;
 using algebra::polynomial_detail::Unsupported;
 using algebra::polynomial_detail::take;
-using strategy_detail::RealPrimitiveWork;
+using strategy_detail::ConditionalWork;
 using semantics::Property;
 using Kind = ExpressionKind;
 
-Expression constant(const Expression &value, const Expression &variable, RealPrimitiveWork &work) {
+Expression constant(const Expression &value, const Expression &variable, ConditionalWork &work) {
     auto stored = work.stored_input(value);
     if (work.depends(stored, variable))
         throw Failure{ErrorCode::InvalidArgument, "ODE data must be independent of the variable"};
     return stored;
 }
 
-Coefficients state(const Expression &value, std::size_t size, const Expression &variable, RealPrimitiveWork &work) {
+Coefficients state(const Expression &value, std::size_t size, const Expression &variable, ConditionalWork &work) {
     take(detail::measure(value, work.execution()));
     if (value.kind() != Kind::Vector || value.child_count() != size)
         throw Failure{ErrorCode::InvalidArgument, "initial state has incompatible shape", 0, 0,
@@ -37,7 +37,7 @@ Coefficients state(const Expression &value, std::size_t size, const Expression &
 }
 
 Expression homogeneous_ivp(const Coefficients &coefficients, const Coefficients &jet,
-    const Expression &variable, RealPrimitiveWork &work) {
+    const Expression &variable, ConditionalWork &work) {
     auto family = take(constant_coefficients(coefficients, work.zero(), variable, work.context()));
     if (!family) throw Unsupported{};
     auto fitted = take(fit_initial_conditions(*family, variable, work.zero(), jet, work.context()));
@@ -50,7 +50,7 @@ Expression homogeneous_ivp(const Coefficients &coefficients, const Coefficients 
 
 // For monic p, g is the inverse of 1/p(s). The coefficients of
 // (p(s)-p(A))/(sI-A) acting on g give exp(t A) by Cayley-Hamilton.
-Coefficients exponential_polynomial(const Coefficients &p, const Expression &variable, RealPrimitiveWork &work) {
+Coefficients exponential_polynomial(const Coefficients &p, const Expression &variable, ConditionalWork &work) {
     const auto n = p.size() - 1;
     Coefficients result(n, work.zero());
     if (n == 2) {
@@ -87,7 +87,7 @@ Coefficients exponential_polynomial(const Coefficients &p, const Expression &var
 }
 
 Expression rightmost_pole(const Coefficients &denominator, algebra::polynomial_detail::PolynomialWork &polynomial,
-    RealPrimitiveWork &work) {
+    ConditionalWork &work) {
     const auto degree = denominator.size() - 1;
     if (degree == 1) return work.arithmetic(Kind::Divide, work.negative(denominator[0]), denominator[1]);
     if (degree == 2) {
@@ -118,7 +118,7 @@ Expression rightmost_pole(const Coefficients &denominator, algebra::polynomial_d
 Outcome<std::optional<LinearFamily>> constant_system(Expression matrix, Expression variable,
     std::optional<Expression> initial_time, std::optional<Expression> initial_state, Context &context) {
     return algebra::polynomial_detail::recognized<LinearFamily>([&] {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         work.variable(variable);
         take(detail::measure(matrix, work.execution()));
         if (matrix.kind() != Kind::Matrix || !matrix.shape()->rows || matrix.shape()->rows != matrix.shape()->cols)
@@ -208,7 +208,7 @@ Outcome<std::optional<LaplaceSolution>> laplace_initial_value(const std::vector<
     Expression forcing, Expression variable, Expression spectral, Expression initial_time,
     Expression initial_state, Context &context) {
     return algebra::polynomial_detail::recognized<LaplaceSolution>([&] {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         strategy_detail::variables(variable, spectral, work, false);
         if (!work.is_zero(constant(initial_time, variable, work)))
             throw Failure{ErrorCode::InvalidArgument, "unilateral Laplace initial time must be zero"};

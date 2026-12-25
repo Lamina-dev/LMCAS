@@ -1,17 +1,17 @@
 #include <lmcas/ode_reduction.hpp>
 
-#include "ode_first_order_internal.hpp"
+#include "first_order_internal.hpp"
 
 namespace lmcas::ode {
 namespace {
-using strategy_detail::RealPrimitiveWork;
+using strategy_detail::ConditionalWork;
 using strategy_detail::Unsupported;
 using strategy_detail::take;
 using Kind = ExpressionKind;
 using semantics::Property;
 
 std::vector<Expression> coefficients(const Expression &value, const Expression &variable,
-                                     RealPrimitiveWork &work) {
+                                     ConditionalWork &work) {
     detail::AssumptionScope scope(work.context(), work.conditions());
     auto result = take(algebra::coefficients(value, variable,
         algebra::CoefficientDomain::Symbolic, work.context()));
@@ -21,7 +21,7 @@ std::vector<Expression> coefficients(const Expression &value, const Expression &
 }
 
 struct Reduction {
-    RealPrimitiveWork &source;
+    ConditionalWork &source;
     const Expression &x, &y, &v;
     Expression time, p, q;
     bool fitted;
@@ -30,14 +30,14 @@ struct Reduction {
     template<class Formula>
     void branch(Formula formula) {
         auto &context = source.context();
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         try {
             for (const auto &condition : source.conditions()) work.append(condition);
             auto value = formula(work);
             work.input(value);
             const auto velocity = work.differentiate(value, x);
             const std::vector<Rule> path{take(rule(y, value, context)), take(rule(v, velocity, context))};
-            RealPrimitiveWork region(context);
+            ConditionalWork region(context);
             strategy_detail::specialize_conditions(work.conditions(), path, region);
             source.measure_output(value);
             for (const auto &condition : region.conditions()) source.measure_output(condition);
@@ -57,7 +57,7 @@ struct Reduction {
 // v' = a v^2 + b. For a != 0, z = exp(-a y) solves z'' + ab z = 0.
 // The homogeneous coordinates include constant slopes, even at a double root.
 void quadratic_velocity(Reduction &r, const Expression &a, const Expression &b) {
-    r.branch([&](RealPrimitiveWork &w) {
+    r.branch([&](ConditionalWork &w) {
         w.require(a, Property::Zero);
         const auto half = w.arithmetic(Kind::Divide, b, take(integer(2, w.context())));
         const auto speed = w.arithmetic(Kind::Add, r.q, w.arithmetic(Kind::Multiply, half, r.time));
@@ -66,7 +66,7 @@ void quadratic_velocity(Reduction &r, const Expression &a, const Expression &b) 
     if (r.source.is_zero(a)) return;
     const auto product = r.source.arithmetic(Kind::Multiply, a, b);
     for (auto sign : {Property::Zero, Property::Positive, Property::Negative}) {
-        r.branch([&](RealPrimitiveWork &w) {
+        r.branch([&](ConditionalWork &w) {
             w.require(a, Property::Nonzero);
             w.require(sign == Property::Zero ? b : product, sign);
             auto even = w.one(), odd = r.time;
@@ -103,16 +103,14 @@ void inverse_affine(Reduction &r, const Expression &a, const Expression &b) {
     const auto quotient = [&](const Expression &numerator) {
         const auto ratio = work.arithmetic(Kind::Divide, numerator, a);
         detail::AssumptionScope scope(work.context(), work.conditions());
-        auto result = take(algebra::cancel(ratio, work.context()));
-        for (const auto &condition : result.conditions()) work.append(condition);
-        return work.normal(result.expression());
+        return work.normal(work.result(take(algebra::cancel(ratio, work.context()))));
     };
     const auto z = coefficients(quotient(work.one()), r.y, work);
     if (z.size() != 2 || !work.equal(z[1], work.one())) throw Unsupported{};
     const auto d = quotient(b);
     if (work.depends(d, r.y)) throw Unsupported{};
     if (r.fitted) {
-        r.branch([&](RealPrimitiveWork &w) {
+        r.branch([&](ConditionalWork &w) {
             w.require(d, Property::Positive);
             const auto initial = w.arithmetic(Kind::Add, r.p, z[0]);
             w.require(initial, Property::Nonzero);
@@ -128,7 +126,7 @@ void inverse_affine(Reduction &r, const Expression &a, const Expression &b) {
         return;
     }
     for (bool negative : {false, true}) {
-        r.branch([&](RealPrimitiveWork &w) {
+        r.branch([&](ConditionalWork &w) {
             w.require(d, Property::Positive);
             w.require(r.p, Property::Positive);
             const auto phase = w.arithmetic(Kind::Multiply, r.p, w.arithmetic(Kind::Subtract, r.x, r.q));
@@ -141,7 +139,7 @@ void inverse_affine(Reduction &r, const Expression &a, const Expression &b) {
 
 // For z'' = a z^n, separation on v^2 = 2 a z^(n+1)/(n+1) uses
 // z/z0 > 0. The signed initial logarithmic derivative selects the direction.
-Expression power_orbit(const Reduction &r, const Expression &force, RealPrimitiveWork &w) {
+Expression power_orbit(const Reduction &r, const Expression &force, ConditionalWork &w) {
     const auto terms = coefficients(force, r.y, w);
     if (terms.size() < 2) throw Unsupported{};
     const auto n = take(numbers::from_unsigned(terms.size() - 1, w.context()));
@@ -173,7 +171,7 @@ Expression power_orbit(const Reduction &r, const Expression &force, RealPrimitiv
 
 // F = A sin(b y + c). At the separatrix the half phase u satisfies
 // u' = m sin(u), m^2 = A b. A phase shift by pi reverses the sign of A.
-Expression harmonic_orbit(const Reduction &r, const Expression &force, RealPrimitiveWork &w) {
+Expression harmonic_orbit(const Reduction &r, const Expression &force, ConditionalWork &w) {
     auto wave = force;
     while (wave.kind() == Kind::Multiply || wave.kind() == Kind::Divide || wave.kind() == Kind::Negate) {
         w.step();
@@ -229,7 +227,7 @@ Outcome<std::optional<std::vector<ExplicitSolution>>> reduce_autonomous(
     Expression rhs, Expression x, Expression y, Expression v, Context &context,
     std::optional<Expression> point, const std::vector<Expression> &data) {
     return algebra::polynomial_detail::recognized<std::vector<ExplicitSolution>>([&] {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         strategy_detail::variables(x, y, work, true);
         work.variable(v);
         if (same_structure(v, x) || same_structure(v, y))
@@ -263,12 +261,12 @@ Outcome<std::optional<std::vector<ExplicitSolution>>> reduce_autonomous(
         else if (work.depends(a, y)) inverse_affine(r, a, b);
         else if (r.fitted && work.is_zero(a)) {
             if (work.is_zero(r.q) && work.is_zero(work.substitute(b, y, r.p)))
-                r.branch([&](RealPrimitiveWork &) { return r.p; });
+                r.branch([&](ConditionalWork &) { return r.p; });
             else if (b.function() || b.kind() == Kind::Multiply || b.kind() == Kind::Divide || b.kind() == Kind::Negate) {
-                try { r.branch([&](RealPrimitiveWork &w) { return harmonic_orbit(r, b, w); }); }
+                try { r.branch([&](ConditionalWork &w) { return harmonic_orbit(r, b, w); }); }
                 catch (const Unsupported &) {}
             }
-            if (r.solutions.empty()) r.branch([&](RealPrimitiveWork &w) { return power_orbit(r, b, w); });
+            if (r.solutions.empty()) r.branch([&](ConditionalWork &w) { return power_orbit(r, b, w); });
         }
         if (r.solutions.empty()) throw Unsupported{};
         return std::move(r.solutions);

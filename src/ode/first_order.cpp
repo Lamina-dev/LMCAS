@@ -1,10 +1,13 @@
 #include <lmcas/ode_first_order.hpp>
 #include <lmcas/relations.hpp>
+#include <lmcas/sets.hpp>
 #include <lmcas/solve.hpp>
 #include <lmcas/transcendental.hpp>
 
-#include "ode_first_order_internal.hpp"
-#include "scope.hpp"
+#include "first_order_internal.hpp"
+#include "calculus/integration/primitive.hpp"
+#include "calculus/limits/internal.hpp"
+#include "semantics/scope.hpp"
 
 namespace lmcas::ode {
 namespace strategy_detail {
@@ -21,46 +24,39 @@ Outcome<std::optional<T>> local_family(BindingDomain domain, Solve &&solve) {
     return algebra::polynomial_detail::recognized<T>([&] { return solve(real_domain(domain)); });
 }
 
-Expression semantic_value(semantics::Result result, RealPrimitiveWork &work) {
-    for (const auto &condition : result.conditions()) work.append(condition);
-    return result.expression();
-}
-
-Expression cancelled(const Expression &value, RealPrimitiveWork &work) {
+Expression cancelled(const Expression &value, ConditionalWork &work) {
     auto result = [&] {
         detail::AssumptionScope scope(work.context(), work.conditions());
         return take(algebra::cancel(value, work.context()));
     }();
-    return work.normal(strategy_detail::semantic_value(std::move(result), work));
+    return work.normal(work.result(std::move(result)));
 }
 
-Expression general_primitive(const Expression &value, const Expression &x, RealPrimitiveWork &work,
-                             bool real) {
-    if (real) return work.primitive(value, x);
+Expression complex_primitive(const Expression &value, const Expression &x, ConditionalWork &work) {
     auto result = [&] {
         detail::AssumptionScope scope(work.context(), work.conditions());
         auto task = take(lmcas::primitive(value, {x, x, BindingDomain::Complex}, work.context()));
         return take(calculus::antiderivative(std::move(task), work.context()));
     }();
-    return work.normal(semantic_value(std::move(result), work));
+    return work.normal(work.result(std::move(result)));
 }
 
-Expression exponential_factor(const Expression &value, const Expression &x, RealPrimitiveWork &work,
-                              bool real) {
-    const auto primitive = general_primitive(value, x, work, real);
-    if (!real) work.require(primitive, Property::Finite);
-    return work.function(Function::Exp, primitive);
+Expression general_primitive(const Expression &value, const Expression &x, RealPrimitiveWork &work,
+                             bool real) {
+    return real ? work.primitive(value, x) : complex_primitive(value, x, work);
 }
 
-Expression general_integrating_factor(const Expression &value, const Expression &x, RealPrimitiveWork &work,
-                                      bool real_only) {
-    if (real_only) return real_integrating_factor(value, x, work);
-    const auto factor = exponential_factor(value, x, work, false);
+Expression general_integrating_factor(const Expression &value, const Expression &x, ConditionalWork &work,
+                                      bool real) {
+    if (real) return real_integrating_factor(value, x, work);
+    const auto primitive = complex_primitive(value, x, work);
+    work.require(primitive, Property::Finite);
+    const auto factor = work.function(Function::Exp, primitive);
     work.require(factor, Property::Nonzero);
     return factor;
 }
 
-Expression general_derivative(const Expression &value, const Expression &x, RealPrimitiveWork &work,
+Expression general_derivative(const Expression &value, const Expression &x, ConditionalWork &work,
                               bool real) {
     if (real) return work.differentiate(value, x);
     auto result = [&] {
@@ -68,11 +64,12 @@ Expression general_derivative(const Expression &value, const Expression &x, Real
         return take(calculus::differentiate(take(lmcas::derivative(
             value, {x, x, BindingDomain::Complex}, work.context())), work.context()));
     }();
-    return work.normal(semantic_value(std::move(result), work));
+    return work.normal(work.result(std::move(result)));
 }
 } // namespace strategy_detail
 
 namespace {
+using strategy_detail::ConditionalWork;
 using strategy_detail::RealPrimitiveWork;
 using strategy_detail::Unsupported;
 using strategy_detail::take;
@@ -85,17 +82,17 @@ using strategy_detail::cancelled;
 using Kind = ExpressionKind;
 using semantics::Property;
 
-void zero_residual(const Expression &value, RealPrimitiveWork &work) {
+void zero_residual(const Expression &value, ConditionalWork &work) {
     work.append({value, Property::Nonzero, false});
 }
 
 std::vector<ExplicitSolution> equilibria(const Expression &factor, const Expression &x,
-    const Expression &y, RealPrimitiveWork &work, bool real) {
+    const Expression &y, ConditionalWork &work, bool real) {
     std::vector<ExplicitSolution> result;
     if (!work.depends(factor, y)) return result;
     const auto add = [&](Expression value, std::vector<Expression> parameters,
                          const std::vector<semantics::Condition> &conditions) {
-        RealPrimitiveWork branch(work.context());
+        ConditionalWork branch(work.context());
         try {
             for (const auto &condition : conditions) branch.append(condition);
             const auto replacement = take(rule(y, value, work.context()));
@@ -146,7 +143,7 @@ std::vector<ExplicitSolution> equilibria(const Expression &factor, const Express
     return result;
 }
 
-FirstIntegral finish_general(Expression value, RealPrimitiveWork &work, bool real,
+FirstIntegral finish_general(Expression value, ConditionalWork &work, bool real,
                              std::vector<ExplicitSolution> constants = {}) {
     work.require(value, Property::Defined);
     work.require(value, real ? Property::Real : Property::Finite);
@@ -161,7 +158,7 @@ FirstIntegral finish_general(Expression value, RealPrimitiveWork &work, bool rea
 }
 
 void general_residual(const Expression &value, const Expression &rhs, const Expression &x,
-                      const Expression &y, RealPrimitiveWork &work, bool real) {
+                      const Expression &y, ConditionalWork &work, bool real) {
     if (real) return;
     const auto residual = work.arithmetic(Kind::Add, general_derivative(value, x, work),
         work.arithmetic(Kind::Multiply, rhs, general_derivative(value, y, work)));
@@ -189,14 +186,14 @@ Expression general_potential(const Expression &m, const Expression &n, const Exp
 }
 
 LinearFamily general_linear_family(Expression p, Expression q, Expression x, Context &context) {
-    RealPrimitiveWork work(context);
+    ConditionalWork work(context);
     strategy_detail::variable(x, work, false);
     p = work.stored_scalar(p);
     q = work.stored_scalar(q);
     const auto mu = general_integrating_factor(p, x, work);
     auto basis = work.arithmetic(Kind::Divide, work.one(), mu);
     const auto forcing = work.arithmetic(Kind::Multiply, mu, q);
-    auto particular = work.arithmetic(Kind::Divide, general_primitive(forcing, x, work), mu);
+    auto particular = work.arithmetic(Kind::Divide, strategy_detail::complex_primitive(forcing, x, work), mu);
     zero_residual(work.arithmetic(Kind::Add, general_derivative(basis, x, work),
         work.arithmetic(Kind::Multiply, p, basis)), work);
     zero_residual(work.arithmetic(Kind::Subtract,
@@ -295,36 +292,55 @@ Outcome<std::optional<FirstIntegral>> separable(
 Outcome<std::optional<FirstIntegral>> homogeneous(
     Expression rhs, Expression x, Expression y, Context &context, BindingDomain domain) {
     return local_family<FirstIntegral>(domain, [&](bool real) {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         strategy_detail::variables(x, y, work, real);
         rhs = real ? work.stored_input(rhs) : work.stored_scalar(rhs);
         work.require(x, Property::Nonzero);
         const auto ratio = work.arithmetic(Kind::Divide, y, x);
-        const auto reduced = work.substitute(rhs, x, work.one());
-        if (!work.equal(rhs, work.substitute(reduced, y, ratio))) throw Unsupported{};
-        const auto change = work.expanded(work.arithmetic(Kind::Subtract, reduced, y));
-        if (work.is_zero(change)) {
+        // Facts about y need not hold for y/x (in particular on x < 0).
+        const auto v = take(detail::fresh_variable("v", {&rhs, &x, &y}, work.execution()));
+        RealPrimitiveWork transformed(context);
+        strategy_detail::variable(v, transformed, real);
+        const std::vector<Rule> chart{take(rule(x, work.one(), context)), take(rule(y, v, context))};
+        const auto reduced = transformed.normal(take(substitute(rhs, chart, context)));
+        if (!work.equal(rhs, work.substitute(reduced, v, ratio))) throw Unsupported{};
+        const auto change = transformed.expanded(transformed.arithmetic(Kind::Subtract, reduced, v));
+        if (transformed.is_zero(change)) {
             general_residual(ratio, rhs, x, y, work, real);
             return finish_general(ratio, work, real);
         }
-        // The auxiliary coordinate is represented by y only in this separate
-        // work object. Every auxiliary premise is pulled back along y/x.
-        RealPrimitiveWork transformed(context);
-        if (real) transformed.variable(y);
-        else transformed.require(y, Property::Finite);
+        auto constants = equilibria(change, x, v, transformed, real);
+        for (auto it = constants.begin(); it != constants.end();) {
+            ConditionalWork branch(context);
+            try {
+                for (const auto &condition : it->conditions) branch.append(condition);
+                const auto graph = branch.arithmetic(Kind::Multiply, it->value, x);
+                const auto ray = take(rule(y, graph, context));
+                strategy_detail::specialize_conditions(work.conditions(), ray, branch);
+                const auto slope = branch.normal(take(substitute(rhs, ray, context)));
+                branch.require(branch.arithmetic(Kind::Subtract, slope, it->value), Property::Zero);
+                it->value = graph;
+                it->conditions = branch.release_conditions();
+                ++it;
+            } catch (const Failure &failure) {
+                if (failure.code != ErrorCode::Domain) throw;
+                it = constants.erase(it);
+            }
+        }
+        transformed.require(change, Property::Nonzero);
         const auto primitive = general_primitive(
-            transformed.arithmetic(Kind::Divide, transformed.one(), change), y, transformed, real);
-        const auto replacement = take(rule(y, ratio, context));
+            transformed.arithmetic(Kind::Divide, transformed.one(), change), v, transformed, real);
+        const auto replacement = take(rule(v, ratio, context));
         for (const auto &condition : transformed.conditions()) {
             auto bound = take(semantics::substitute(condition, replacement, context));
             if (!bound.scope && bound.property != Property::Periodic) bound.subject = work.normal(bound.subject);
             work.append(bound);
         }
         const auto logarithm = real ? work.logarithm(x) :
-            general_primitive(work.arithmetic(Kind::Divide, work.one(), x), x, work);
-        const auto value = work.arithmetic(Kind::Subtract, work.substitute(primitive, y, ratio), logarithm);
+            strategy_detail::complex_primitive(work.arithmetic(Kind::Divide, work.one(), x), x, work);
+        const auto value = work.arithmetic(Kind::Subtract, work.substitute(primitive, v, ratio), logarithm);
         general_residual(value, rhs, x, y, work, real);
-        return finish_general(value, work, real);
+        return finish_general(value, work, real, std::move(constants));
     });
 }
 
@@ -362,7 +378,7 @@ Outcome<std::optional<std::vector<InitialCurve>>> fit_initial_conditions(
     const FirstIntegral &family, Expression x, Expression y, Expression point,
     Expression initial, Context &context, BindingDomain domain) {
     return local_family<std::vector<InitialCurve>>(domain, [&](bool real) {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         strategy_detail::variables(x, y, work, real);
         for (auto *value : {&point, &initial}) {
             if (work.depends(*value, x) || work.depends(*value, y))
@@ -373,23 +389,46 @@ Outcome<std::optional<std::vector<InitialCurve>>> fit_initial_conditions(
         std::vector<InitialCurve> curves;
         const auto fit = [&](const Expression &value, const std::vector<semantics::Condition> &conditions,
                              const ExplicitSolution *constant) {
-            RealPrimitiveWork branch(context);
+            ConditionalWork branch(context);
             try {
                 for (const auto &condition : work.conditions()) branch.append(condition);
-                for (const auto &condition : conditions) branch.append(condition);
-                strategy_detail::specialize_conditions(conditions, at, branch);
-                if (constant) branch.require(branch.arithmetic(Kind::Subtract, value, initial), Property::Zero);
-                auto level = constant ? value : branch.normal(take(substitute(value, at, context)));
+                auto level = value;
+                std::vector<Expression> parameters;
+                std::optional<Expression> fitted;
+                if (constant) parameters = constant->parameters;
+                if (parameters.size() == 1) {
+                    const auto height = branch.normal(take(substitute(level, at, context)));
+                    if (same_structure(height, parameters.front())) fitted = initial;
+                    else if (auto affine = take(algebra::coefficients(height, parameters.front(),
+                                algebra::CoefficientDomain::Symbolic, context));
+                             affine && affine->coefficients.size() == 2) {
+                        const auto &c = affine->coefficients;
+                        const auto nonzero = take(semantics::query(c[1], Property::Nonzero, context));
+                        if (nonzero.verdict() == semantics::Verdict::Proven && nonzero.conditions().empty()) {
+                            for (const auto &condition : affine->conditions) branch.append(condition);
+                            fitted = branch.arithmetic(Kind::Divide, branch.arithmetic(Kind::Subtract, initial, c[0]), c[1]);
+                        }
+                    }
+                }
+                if (fitted) {
+                    const auto binding = take(rule(parameters.front(), *fitted, context));
+                    strategy_detail::specialize_conditions(conditions, binding, branch);
+                    level = branch.normal(take(substitute(value, binding, context)));
+                    parameters.clear();
+                } else {
+                    for (const auto &condition : conditions) branch.append(condition);
+                }
+                strategy_detail::specialize_conditions(branch.conditions(), at, branch);
+                const auto height = branch.normal(take(substitute(level, at, context)));
+                if (constant) branch.require(branch.arithmetic(Kind::Subtract, height, initial), Property::Zero);
+                else level = height;
                 branch.require(level, real ? Property::Real : Property::Finite);
                 auto equation = take(relations::relation(RelationOp::Equal, constant ? y : value, level, context));
                 work.measure_output(equation);
                 for (const auto &condition : branch.conditions()) work.measure_output(condition);
                 take(work.execution().terms(curves.size() + 1));
-                curves.push_back({std::move(equation), {}, branch.release_conditions()});
-                if (constant) {
-                    for (const auto &parameter : constant->parameters) work.measure_output(parameter);
-                    curves.back().parameters = constant->parameters;
-                }
+                for (const auto &parameter : parameters) work.measure_output(parameter);
+                curves.push_back({std::move(equation), std::move(parameters), branch.release_conditions()});
             } catch (const Failure &failure) {
                 if (failure.code != ErrorCode::Domain) throw;
             }
@@ -405,7 +444,7 @@ Outcome<std::optional<ExplicitSolution>> bernoulli_solution(
     Expression p, Expression q, std::int64_t exponent,
     Expression x, Expression constant, Context &context, BindingDomain domain) {
     return local_family<ExplicitSolution>(domain, [&](bool real) {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         strategy_detail::variable(x, work, real);
         if (constant.kind() != Kind::Symbol || take(detail::structural_equal(x, constant, work.execution())))
             throw Failure{ErrorCode::InvalidArgument, "solution parameter must be a distinct symbol"};
@@ -433,7 +472,7 @@ Outcome<std::optional<ExplicitSolution>> bernoulli_solution(
         const auto derivative = [&] {
             detail::AssumptionScope scope(context, work.conditions());
             auto task = take(lmcas::derivative(value, {x, x, domain}, context));
-            return strategy_detail::semantic_value(take(calculus::differentiate(std::move(task), context)), work);
+            return work.result(take(calculus::differentiate(std::move(task), context)));
         }();
         zero_residual(work.arithmetic(Kind::Subtract, derivative, rhs), work);
         work.measure_output(value);
@@ -460,7 +499,7 @@ Outcome<std::optional<FirstIntegral>> exact_equation(
             if (work.is_zero(divisor)) continue;
             // A failed strategy must not leak its divisor premises into the
             // other integrating-factor region.
-            RealPrimitiveWork trial(context);
+            ConditionalWork trial(context);
             for (const auto &condition : work.conditions()) trial.append(condition);
             try {
                 trial.require(divisor, Property::Nonzero);
@@ -493,14 +532,14 @@ Outcome<std::optional<FirstIntegral>> exact_equation(
 }
 
 namespace {
-bool proven(const Expression &value, Property property, RealPrimitiveWork &work) {
+bool proven(const Expression &value, Property property, ConditionalWork &work) {
     detail::AssumptionScope scope(work.context(), work.conditions());
     const auto proof = take(semantics::query(value, property, work.context()));
     return proof.verdict() == semantics::Verdict::Proven && proof.conditions().empty();
 }
 
 std::optional<Expression> dependent_root(const Expression &node, const Expression &y,
-                                         RealPrimitiveWork &work) {
+                                         ConditionalWork &work) {
     detail::Recursion recursion(work.execution());
     if (!recursion) throw recursion.error();
     work.step();
@@ -511,30 +550,56 @@ std::optional<Expression> dependent_root(const Expression &node, const Expressio
     return {};
 }
 
+Expression remove_axis(Expression residual, const Expression &line, ConditionalWork &work) {
+    const auto coordinate = take(line.child(0));
+    const auto factor = work.arithmetic(Kind::Subtract, coordinate, take(line.child(1)));
+    auto &context = work.context();
+    // A repeated factor describes the same line. Each exact division
+    // lowers the degree without assuming the line's complement.
+    while (work.depends(residual, coordinate)) {
+        auto division = take(algebra::div_mod(residual, factor, coordinate,
+            algebra::CoefficientDomain::Symbolic, context));
+        if (!division) {
+            const auto quotient = take(algebra::cancel(take(divide(residual, factor, context)), context));
+            if (work.equal(work.arithmetic(Kind::Multiply, factor, quotient.expression()), residual))
+                residual = quotient.expression();
+            break;
+        }
+        if (!work.is_zero(division->remainder)) break;
+        for (const auto &condition : division->conditions) work.append(condition);
+        residual = std::move(division->quotient);
+    }
+    return residual;
+}
+
 struct CurveProblem {
-    RealPrimitiveWork &source;
+    ConditionalWork &source;
     const Expression &x, &y, &m, &n, &constant;
     const std::vector<Rule> &at;
-    bool real, vertical;
+    bool real, vertical, singular;
     std::vector<InitialCurve> curves;
 
-    Expression evaluate(const Expression &value, RealPrimitiveWork &work) const {
+    Expression evaluate(const Expression &value, ConditionalWork &work) const {
         return work.normal(take(substitute(value, at, work.context())));
     }
 
+    bool quadratic_chart(ConditionalWork &work);
     void root_chart(const Expression &root, RealPrimitiveWork &work);
+    void stationary_arcs(const Expression &r, const Expression &primitive, ConditionalWork &work);
 
-    void component(const Expression &value, RealPrimitiveWork &work) const {
+    void component(const Expression &value, ConditionalWork &work) const {
         if (!real || at.empty() || !proven(value, Property::Nonzero, work)) return;
         const auto point = evaluate(value, work);
         for (const auto sign : {Property::Positive, Property::Negative})
             if (proven(point, sign, work)) work.require(value, sign);
     }
 
-    void add(Expression left, Expression right, bool free, RealPrimitiveWork &work) {
+    void add(Expression left, Expression right, bool free, ConditionalWork &work) {
         if (free) work.require(constant, real ? Property::Real : Property::Finite);
         if (!at.empty()) strategy_detail::specialize_conditions(work.conditions(), at, work);
         auto equation = take(relations::relation(RelationOp::Equal, left, right, work.context()));
+        for (const auto &curve : curves)
+            if (same_structure(curve.equation, equation)) return;
         source.measure_output(equation);
         for (const auto &condition : work.conditions()) source.measure_output(condition);
         take(source.execution().terms(curves.size() + 1));
@@ -547,16 +612,19 @@ struct CurveProblem {
 
     // Check the pullback to a missing coordinate line against the input
     // form, independently of every division made in the chart.
-    void axis(const Expression &coordinate, const Expression &coefficient) {
-        RealPrimitiveWork branch(source.context());
+    bool axis(const Expression &coordinate, const Expression &coefficient, bool through_point = false) {
+        ConditionalWork branch(source.context());
         try {
-            const auto on_axis = take(rule(coordinate, branch.zero(), source.context()));
+            const auto level = through_point ? evaluate(coordinate, branch) : branch.zero();
+            const auto on_axis = take(rule(coordinate, level, source.context()));
             strategy_detail::specialize_conditions(source.conditions(), on_axis, branch);
-            if (!branch.is_zero(branch.substitute(coefficient, coordinate, branch.zero()))) return;
-            if (!at.empty()) branch.require(evaluate(coordinate, branch), Property::Zero);
-            add(coordinate, branch.zero(), false, branch);
+            if (!branch.is_zero(branch.substitute(coefficient, coordinate, level))) return false;
+            if (!at.empty() && !through_point) branch.require(evaluate(coordinate, branch), Property::Zero);
+            add(coordinate, level, false, branch);
+            return true;
         } catch (const Failure &failure) {
             if (failure.code != ErrorCode::Domain) throw;
+            return false;
         }
     }
 
@@ -570,20 +638,23 @@ struct CurveProblem {
         const bool reciprocal = k.number_properties()->signbit;
         if (reciprocal) work.require(u, Property::Nonzero);
         const bool punctured = proven(t, Property::Nonzero, work);
-        if (punctured) axis(t, b);
+        const bool crossing = !reciprocal && singular && axis(t, b, true);
+        if (punctured && !crossing) axis(t, b);
         if (reciprocal) {
             axis(u, a);
             component(u, work);
+        } else if (singular && !crossing && source.is_zero(evaluate(u, source))) {
+            // The power reduction can cancel a common factor of u.
+            axis(u, a, true);
         }
-        if (!reciprocal && punctured && !at.empty() && source.is_zero(evaluate(t, source)) &&
-            source.is_zero(evaluate(a, source)) && source.is_zero(evaluate(b, source))) {
+        if (crossing) {
             // Both coefficients vanish at the initial point. A removable
             // pole in the family need not determine its integration constant.
             const auto right = cancelled(work.arithmetic(Kind::Divide,
                 work.arithmetic(Kind::Add, primitive, constant), mu), work);
-            RealPrimitiveWork branch(source.context());
+            ConditionalWork branch(source.context());
             for (const auto &condition : source.conditions()) branch.append(condition);
-            const auto regular = take(relations::relation(RelationOp::NotEqual, t, work.zero(), work.context()));
+            const auto regular = take(relations::relation(RelationOp::NotEqual, t, evaluate(t, branch), work.context()));
             for (const auto &condition : work.conditions()) branch.append_guarded(condition, regular);
             const auto left = branch.arithmetic(Kind::Power, u, k);
             branch.require(evaluate(branch.arithmetic(Kind::Subtract, left, right), branch), Property::Zero);
@@ -609,6 +680,127 @@ struct CurveProblem {
             std::move(right), at.empty(), work);
     }
 };
+
+// Autonomous y' = a y^2 + b y + c. The centered variable z = 2ay+b
+// satisfies 2z' = z^2 - D. Keep the component through the initial point.
+bool CurveProblem::quadratic_chart(ConditionalWork &work) {
+    if (work.depends(n, x) || work.depends(n, y) || work.depends(m, x) ||
+        !work.depends(m, y) || !proven(n, Property::Nonzero, source)) return false;
+    for (const auto &condition : source.conditions()) work.append(condition);
+    const auto rhs = work.arithmetic(Kind::Divide, work.negative(m), n);
+    const auto coefficients = [&] {
+        detail::AssumptionScope scope(work.context(), work.conditions());
+        return take(algebra::coefficients(rhs, y, algebra::CoefficientDomain::Symbolic, work.context()));
+    }();
+    if (!coefficients || coefficients->coefficients.size() != 3) return false;
+    for (const auto &condition : coefficients->conditions) work.append(condition);
+    const auto &c = coefficients->coefficients[0], &b = coefficients->coefficients[1],
+               &a = coefficients->coefficients[2];
+    if (!proven(a, Property::Nonzero, source)) return false;
+    for (const auto &coefficient : coefficients->coefficients)
+        if (!proven(coefficient, Property::Real, work)) return false;
+    const auto two = take(integer(2, work.context()));
+    const auto twice_a = work.arithmetic(Kind::Multiply, two, a);
+    const auto discriminant = work.arithmetic(Kind::Subtract, work.arithmetic(Kind::Multiply, b, b),
+        work.arithmetic(Kind::Multiply, twice_a, work.arithmetic(Kind::Multiply, two, c)));
+    const bool fitted = !at.empty();
+    const auto time = fitted ? work.arithmetic(Kind::Subtract, x, at.front().right()) : x;
+    const auto center = work.arithmetic(Kind::Divide, work.negative(b), twice_a);
+    if (proven(discriminant, Property::Negative, work)) {
+        if (!fitted) work.require(constant, Property::Real);
+        const auto rate = work.arithmetic(Kind::Divide, work.function(Function::Sqrt, work.negative(discriminant)), two);
+        const auto scale = work.arithmetic(Kind::Divide, rate, a);
+        const auto phase = fitted ? work.function(Function::Atan, work.arithmetic(Kind::Divide,
+            work.arithmetic(Kind::Subtract, at.back().right(), center), scale)) : constant;
+        const auto half_pi = work.arithmetic(Kind::Divide, work.function(Function::Acos, work.negative(work.one())), two);
+        const auto endpoint = [&](const Expression &angle) {
+            const auto offset = work.arithmetic(Kind::Divide, work.arithmetic(Kind::Subtract, angle, phase), rate);
+            return fitted ? work.arithmetic(Kind::Add, at.front().right(), offset) : offset;
+        };
+        const auto interval = take(sets::interval(endpoint(work.negative(half_pi)), endpoint(half_pi),
+            false, false, work.context()));
+        work.require(take(relations::membership(x, interval, work.context())), Property::Truth);
+        const auto angle = work.arithmetic(Kind::Add, work.arithmetic(Kind::Multiply, rate, time), phase);
+        const auto value = work.arithmetic(Kind::Add, center,
+            work.arithmetic(Kind::Multiply, scale, work.function(Function::Tan, angle)));
+        add(y, value, !fitted, work);
+        return true;
+    }
+    const bool distinct = proven(discriminant, Property::Positive, work);
+    if (!distinct && !proven(discriminant, Property::Zero, work)) return false;
+    const auto rate = distinct ? work.function(Function::Sqrt, discriminant) : work.zero();
+    const auto offset = work.arithmetic(Kind::Divide, rate, twice_a);
+    const auto root = work.arithmetic(Kind::Add, center, offset);
+    const auto other = work.arithmetic(Kind::Subtract, center, offset);
+    if (!fitted) {
+        const auto equilibrium = [&](const Expression &value) {
+            ConditionalWork branch(work.context());
+            try {
+                strategy_detail::specialize_conditions(work.conditions(), take(rule(y, value, work.context())), branch);
+                add(y, value, false, branch);
+            } catch (const Failure &failure) {
+                if (failure.code != ErrorCode::Domain) throw;
+            }
+        };
+        equilibrium(root);
+        if (distinct) equilibrium(other);
+    }
+    auto numerator = fitted ? work.arithmetic(Kind::Subtract, at.back().right(), root) : work.one();
+    auto denominator = fitted ? work.one() : constant;
+    if (distinct) {
+        // (y-other)/(y-root) evolves exponentially. Normalizing the
+        // denominator to one at the initial point includes both equilibria.
+        const auto gap = work.arithmetic(Kind::Subtract, other, root);
+        const auto exponential = work.function(Function::Exp, work.arithmetic(Kind::Multiply, work.negative(rate), time));
+        if (fitted) {
+            const auto fraction = work.arithmetic(Kind::Divide, numerator, gap);
+            denominator = work.arithmetic(Kind::Add, fraction,
+                work.arithmetic(Kind::Multiply, work.arithmetic(Kind::Subtract, work.one(), fraction), exponential));
+        } else {
+            work.require(constant, Property::Nonzero);
+            numerator = gap;
+            denominator = work.arithmetic(Kind::Add, work.one(), work.arithmetic(Kind::Multiply, constant, exponential));
+        }
+    } else {
+        denominator = work.arithmetic(Kind::Subtract, denominator,
+            work.arithmetic(Kind::Multiply, work.arithmetic(Kind::Multiply, a, numerator), time));
+    }
+    work.require(denominator, fitted ? Property::Positive : Property::Nonzero);
+    add(y, work.arithmetic(Kind::Add, root, work.arithmetic(Kind::Divide, numerator, denominator)), !fitted, work);
+    return true;
+}
+
+void CurveProblem::stationary_arcs(const Expression &r, const Expression &primitive, ConditionalWork &work) {
+    const auto &point = at.front().right();
+    const auto increment = work.arithmetic(Kind::Subtract, primitive, evaluate(primitive, work));
+    strategy_detail::specialize_conditions(work.conditions(), at, work);
+    const auto positive = take(relations::relation(RelationOp::Greater, increment,
+        work.zero(), work.context()));
+    const auto departs = [&](LimitDirection side) {
+        detail::AssumptionScope scope(work.context(), work.conditions());
+        const auto sign = take(detail::predicate_near(positive,
+            {x, point, BindingDomain::Real, side}, work.context()));
+        if (sign == semantics::Verdict::Undetermined) throw Unsupported{};
+        return sign == semantics::Verdict::Proven;
+    };
+    const bool left = departs(LimitDirection::FromBelow);
+    const bool right = departs(LimitDirection::FromAbove);
+    if (!left && !right) return;
+
+    // On an immediate departure sqrt(R) equals the primitive increment.
+    // Squaring gives R'=0 at the join. Clamping x keeps the other side at rest.
+    const auto height = take(apply(Function::Max, {work.zero(), increment}, work.context()));
+    const auto arc = work.arithmetic(Kind::Power, height, take(integer(2, work.context())));
+    if (left && right) {
+        for (const auto clamp : {Function::Min, Function::Max}) {
+            ConditionalWork branch(work.context());
+            for (const auto &condition : work.conditions()) branch.append(condition);
+            const auto side = take(apply(clamp, {x, point}, work.context()));
+            add(r, branch.substitute(arc, x, side), false, branch);
+        }
+    }
+    add(r, arc, false, work);
+}
 
 void CurveProblem::root_chart(const Expression &root, RealPrimitiveWork &work) {
     // Write R=A(x)y+B(x), R'=f(x)+g(x)sqrt(R). Extract coefficients
@@ -636,7 +828,7 @@ void CurveProblem::root_chart(const Expression &root, RealPrimitiveWork &work) {
     };
     // The form can be a multiple of dR - g sqrt(R) dx even where A
     // vanishes. Cancel only in the discovery trial and check the pullback.
-    RealPrimitiveWork trial(work.context());
+    ConditionalWork trial(work.context());
     for (const auto &condition : work.conditions()) trial.append(condition);
     const auto scale = cancelled(trial.arithmetic(Kind::Divide, a, n), trial);
     const auto dx = work.differentiate(r, x);
@@ -657,25 +849,27 @@ void CurveProblem::root_chart(const Expression &root, RealPrimitiveWork &work) {
             !work.is_zero(slope) && !work.depends(g, x);
         if (crossing) work.require(slope, Property::Nonzero);
         else work.require(a, Property::Nonzero);
-        work.require(g, Property::Nonzero);
         const auto primitive = work.primitive(work.arithmetic(Kind::Divide, g, two), x);
-        if (work.is_zero(b)) axis(y, m);
-        else if (at.empty() || !proven(evaluate(r, work), Property::Nonzero, work)) {
-            RealPrimitiveWork branch(work.context());
-            for (const auto &condition : work.conditions()) branch.append(condition);
-            if (!at.empty()) branch.require(evaluate(r, branch), Property::Zero);
-            add(r, branch.zero(), false, branch);
-        }
-        // On a component of fixed sign of g, sqrt(R) has derivative
-        // g/2 on the positive arc and may wait at zero until it departs.
+        const auto initial = at.empty() ? work.zero() : evaluate(r, work);
+        const bool free = at.empty() || !proven(initial, Property::Positive, work);
         auto c = constant;
-        bool free = true;
-        if (!at.empty()) {
-            const auto value = evaluate(r, work);
-            if (proven(value, Property::Positive, work)) {
-                c = work.arithmetic(Kind::Subtract, evaluate(primitive, work), evaluate(root, work));
-                free = false;
+        if (!free) {
+            // On R > 0 only sqrt(R) is divided out, even at a zero of g.
+            c = work.arithmetic(Kind::Subtract, evaluate(primitive, work), evaluate(root, work));
+        } else {
+            if (work.is_zero(b)) axis(y, m);
+            else {
+                ConditionalWork branch(work.context());
+                for (const auto &condition : work.conditions()) branch.append(condition);
+                if (!at.empty()) branch.require(initial, Property::Zero);
+                add(r, branch.zero(), false, branch);
             }
+            if (!at.empty() && !crossing && !proven(evaluate(g, work), Property::Nonzero, work)) {
+                if (!work.is_zero(initial)) throw Unsupported{};
+                return stationary_arcs(r, primitive, work);
+            }
+            // A fixed-sign component also admits a free waiting time.
+            work.require(g, Property::Nonzero);
         }
         const auto shift = work.arithmetic(Kind::Subtract, primitive, c);
         const auto value = square(maximum(work.zero(), shift));
@@ -689,7 +883,7 @@ void CurveProblem::root_chart(const Expression &root, RealPrimitiveWork &work) {
                 take(relations::logical_and(waiting, zero, work.context())), work.context())), Property::Truth);
         }
         if (!at.empty() && free) {
-            if (work.is_zero(evaluate(r, work))) work.require(evaluate(shift, work), Property::Nonpositive);
+            if (work.is_zero(initial)) work.require(evaluate(shift, work), Property::Nonpositive);
             else work.require(evaluate(work.arithmetic(Kind::Subtract, r, value), work), Property::Zero);
         }
         add(r, value, free, work);
@@ -721,7 +915,7 @@ void CurveProblem::root_chart(const Expression &root, RealPrimitiveWork &work) {
     // The zero level joins the two nonnegative halves at X=0. Squaring
     // makes their derivatives agree there. Other levels cannot touch R=0.
     if (at.empty() || !proven(level, Property::Nonzero, work)) {
-        RealPrimitiveWork branch(work.context());
+        ConditionalWork branch(work.context());
         for (const auto &condition : work.conditions()) branch.append(condition);
         if (!at.empty()) branch.require(level, Property::Zero);
         const auto value = branch.arithmetic(Kind::Divide, branch.arithmetic(Kind::Subtract,
@@ -740,7 +934,7 @@ Outcome<std::optional<std::vector<InitialCurve>>> integral_curves(
     Expression m, Expression n, Expression x, Expression y, Context &context,
     std::optional<std::pair<Expression, Expression>> initial, BindingDomain domain) {
     return local_family<std::vector<InitialCurve>>(domain, [&](bool real) {
-        RealPrimitiveWork source(context);
+        ConditionalWork source(context);
         strategy_detail::variables(x, y, source, real);
         m = real ? source.stored_input(m) : source.stored_scalar(m);
         n = real ? source.stored_input(n) : source.stored_scalar(n);
@@ -755,23 +949,31 @@ Outcome<std::optional<std::vector<InitialCurve>>> integral_curves(
         }
         const auto constant = take(detail::fresh_variable("c", {&x, &y, &m, &n,
             initial ? &initial->first : &x, initial ? &initial->second : &y}, source.execution()));
-        CurveProblem problem{source, x, y, m, n, constant, at, real, false, {}};
+        CurveProblem problem{source, x, y, m, n, constant, at, real, false, false, {}};
         if (initial) {
             strategy_detail::specialize_conditions(source.conditions(), at, source);
-            problem.vertical = source.is_zero(problem.evaluate(n, source)) &&
-                proven(problem.evaluate(m, source), Property::Nonzero, source);
+            if (source.is_zero(problem.evaluate(n, source))) {
+                const auto horizontal = problem.evaluate(m, source);
+                problem.vertical = proven(horizontal, Property::Nonzero, source);
+                problem.singular = !problem.vertical && source.is_zero(horizontal);
+            }
         }
         if (real) {
+            ConditionalWork quadratic(context);
+            if (problem.quadratic_chart(quadratic)) return std::move(problem.curves);
             if (auto root = dependent_root(m, y, source)) {
                 RealPrimitiveWork trial(context);
                 for (const auto &condition : source.conditions()) trial.append(condition);
                 try {
                     problem.root_chart(*root, trial);
+                    if (!problem.curves.empty()) return std::move(problem.curves);
                 } catch (const Unsupported &) {
                 } catch (const Failure &failure) {
                     if (failure.code != ErrorCode::Domain) throw;
                 }
-                if (!problem.curves.empty()) return std::move(problem.curves);
+                // A power reduction that divides out the root cannot settle
+                // the missing departures from an already recovered zero level.
+                if (!problem.curves.empty()) throw Unsupported{};
             }
         }
         for (const bool inverse : {problem.vertical, !problem.vertical}) {
@@ -779,18 +981,44 @@ Outcome<std::optional<std::vector<InitialCurve>>> integral_curves(
             for (const auto &condition : source.conditions()) trial.append(condition);
             try {
                 problem.power_chart(inverse ? n : m, inverse ? m : n, inverse ? y : x, inverse ? x : y, trial);
+                return std::move(problem.curves);
             } catch (const Unsupported &) {
             } catch (const Failure &failure) {
                 if (failure.code != ErrorCode::Domain) throw;
             }
-            if (!problem.curves.empty()) return std::move(problem.curves);
         }
         if (source.is_zero(m) && source.is_zero(n)) throw Unsupported{};
+        // A punctured chart may have recovered its excluded axis but no
+        // regular level. Test the other direction in the original form.
+        if (problem.singular) {
+            problem.axis(x, n, true);
+            problem.axis(y, m, true);
+        }
         auto exact = take(exact_equation(m, n, x, y, context, domain));
-        if (!exact) throw Unsupported{};
-        for (const auto &condition : exact->conditions) source.append(condition);
-        auto level = initial ? problem.evaluate(exact->value, source) : constant;
-        problem.add(std::move(exact->value), std::move(level), !initial, source);
+        if (exact) {
+            ConditionalWork trial(context);
+            try {
+                for (const auto &condition : source.conditions()) trial.append(condition);
+                for (const auto &condition : exact->conditions) trial.append(condition);
+                auto level = initial ? problem.evaluate(exact->value, trial) : constant;
+                if (initial && !problem.curves.empty()) {
+                    // Remove only the lines already certified by their pullbacks.
+                    // A singular potential can have other components at this level.
+                    auto residual = trial.arithmetic(Kind::Subtract, exact->value, level);
+                    for (const auto &line : problem.curves)
+                        residual = remove_axis(std::move(residual), line.equation, trial);
+                    if (trial.depends(residual, x) || trial.depends(residual, y)) {
+                        if (real) trial.input(residual);
+                        else static_cast<void>(trial.stored_scalar(residual));
+                        trial.require(problem.evaluate(residual, trial), Property::Zero);
+                        problem.add(std::move(residual), trial.zero(), false, trial);
+                    }
+                } else problem.add(std::move(exact->value), std::move(level), !initial, trial);
+            } catch (const Failure &failure) {
+                if (failure.code != ErrorCode::Domain) throw;
+            }
+        }
+        if (problem.curves.empty()) throw Unsupported{};
         return std::move(problem.curves);
     });
 }

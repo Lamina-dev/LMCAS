@@ -1,20 +1,31 @@
 #pragma once
 
 #include <lmcas/transforms.hpp>
-#include <lmcas/calculus.hpp>
-#include <lmcas/rules.hpp>
 
-#include "polynomial_internal.hpp"
+#include "core/expression_internal.hpp"
 
 namespace lmcas::analysis::transform_detail {
-using algebra::polynomial_detail::take;
-using algebra::polynomial_detail::Unsupported;
 using Kind = ExpressionKind;
 using semantics::Condition;
 using semantics::Property;
 using semantics::Verdict;
 
+struct Unsupported {};
 struct Divergent {};
+
+enum class SignalDomain { Real, Nonnegative, Sequence };
+
+struct SignalPiece {
+    Expression value;
+    Expression lower;
+    Expression upper;
+};
+
+template<class T> T take(Outcome<T> result) {
+    if (!result) throw result.error();
+    return std::move(result).value();
+}
+inline void take(Outcome<void> result) { if (!result) throw result.error(); }
 
 class Work {
 public:
@@ -37,9 +48,17 @@ public:
     Transform finish(Transform result);
     std::pair<Expression, Expression> split(const Expression &value, const Expression &variable);
     std::optional<Expression> linear(const Expression &value, const Expression &variable);
+    std::optional<std::pair<Expression, Expression>> affine(
+        const Expression &value, const Expression &variable, const Expression &basis);
     std::optional<Expression> gaussian(const Expression &value, const Expression &variable);
     std::optional<Expression> decay(const Expression &value, const Expression &variable);
+    std::optional<Expression> exponent(const Expression &value, const Expression &variable);
     std::optional<Expression> degree(const Expression &value, const Expression &variable);
+    std::vector<SignalPiece> pieces(const Expression &value, const Expression &variable,
+        SignalDomain domain, Transform &result);
+    Expression moment(const Expression &polynomial, const Expression &variable,
+        const Expression &lower, const Expression &upper, const Expression &rate,
+        const Expression &origin, Transform &result);
     Expression real_bound(const Expression &value, bool exponential);
     void positive_rate(Transform &result, const Expression &rate);
     void laplace_region(Transform &result, const Expression &spectral, const Expression &bound);
@@ -47,12 +66,31 @@ public:
     detail::Execution execution;
     Expression zero;
     Expression one;
+    bool complex_spectrum = false;
 };
+
+template<class F>
+Outcome<std::optional<Transform>> evaluate(Context &context, const char *divergence, F &&call) {
+    return detail::guarded([&]() -> Outcome<std::optional<Transform>> {
+        try {
+            Work work(context);
+            return std::optional<Transform>{work.finish(call(work))};
+        } catch (const Unsupported &) { return std::optional<Transform>{}; }
+        catch (const Divergent &) { return Failure{ErrorCode::Domain, divergence}; }
+        catch (const Failure &failure) { return failure; }
+    });
+}
 
 using Strategy = Transform (*)(const Expression &, const Expression &, const Expression &, Work &);
 std::optional<Transform> linearity(const Expression &, const Expression &, const Expression &, Work &, Strategy);
 Outcome<std::optional<Transform>> run(Expression value, Expression input, Expression output,
     Context &context, Strategy strategy, bool discrete = false);
+std::optional<Transform> laplace_power(const Expression &value, const Expression &input,
+    const Expression &output, Work &work, bool inverse);
+std::optional<std::pair<Expression, Expression>> exponential_factor(
+    const Expression &value, const Expression &variable, Work &work);
+Transform compact_transform(const Expression &value, const Expression &variable,
+    const Expression &spectral, Work &work, bool fourier);
 Transform laplace_core(const Expression &, const Expression &, const Expression &, Work &);
 Transform inverse_laplace_core(const Expression &, const Expression &, const Expression &, Work &);
 Transform fourier_core(const Expression &, const Expression &, const Expression &, Work &);

@@ -1,12 +1,12 @@
 #include <lmcas/ode_classification.hpp>
 
-#include "ode_first_order_internal.hpp"
+#include "first_order_internal.hpp"
 
 #include <type_traits>
 
 namespace lmcas::ode {
 namespace {
-using strategy_detail::RealPrimitiveWork;
+using strategy_detail::ConditionalWork;
 using strategy_detail::Unsupported;
 using strategy_detail::take;
 using strategy_detail::variables;
@@ -16,7 +16,7 @@ using semantics::Property;
 struct Monomial { Expression coefficient; Expression exponent; };
 
 
-Monomial monomial(const Expression &value, const Expression &y, RealPrimitiveWork &work, bool real) {
+Monomial monomial(const Expression &value, const Expression &y, ConditionalWork &work, bool real) {
     detail::Recursion recursion(work.execution());
     if (!recursion) throw recursion.error();
     work.step();
@@ -48,7 +48,7 @@ Monomial monomial(const Expression &value, const Expression &y, RealPrimitiveWor
 }
 
 void collect(const Expression &value, const Expression &y, const Expression &factor,
-             std::vector<Monomial> &terms, RealPrimitiveWork &work, bool real) {
+             std::vector<Monomial> &terms, ConditionalWork &work, bool real) {
     detail::Recursion recursion(work.execution());
     if (!recursion) throw recursion.error();
     work.step();
@@ -82,7 +82,7 @@ void collect(const Expression &value, const Expression &y, const Expression &fac
 }
 
 FirstOrderForm first_order(FirstOrderKind kind, const Expression &rhs,
-                          const Expression &x, const Expression &y, RealPrimitiveWork &work, bool real) {
+                          const Expression &x, const Expression &y, ConditionalWork &work, bool real) {
     switch (kind) {
     case FirstOrderKind::Separable: {
         auto split = strategy_detail::factors(rhs, x, y, work);
@@ -139,7 +139,7 @@ FirstOrderForm first_order(FirstOrderKind kind, const Expression &rhs,
     throw Failure{ErrorCode::InvalidArgument, "unknown first-order ODE kind"};
 }
 
-FirstOrderClassification finish(FirstOrderForm form, RealPrimitiveWork &work) {
+FirstOrderClassification finish(FirstOrderForm form, ConditionalWork &work) {
     std::visit([&](const auto &value) {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, SeparatedFactors>) {
@@ -152,11 +152,11 @@ FirstOrderClassification finish(FirstOrderForm form, RealPrimitiveWork &work) {
         }
     }, form);
     work.measure_conditions();
-    return {std::move(form), work.conditions()};
+    return {std::move(form), work.release_conditions()};
 }
 
 /* Allocate a replacement vector only when a stored numeric leaf changed. */
-std::vector<Expression> stored_coefficients(const std::vector<Expression> &input, RealPrimitiveWork &work) {
+std::vector<Expression> stored_coefficients(const std::vector<Expression> &input, ConditionalWork &work) {
     std::vector<Expression> result;
     for (std::size_t i = 0; i < input.size(); ++i) {
         auto value = work.stored_scalar(input[i]);
@@ -171,7 +171,7 @@ std::vector<Expression> stored_coefficients(const std::vector<Expression> &input
 }
 
 HigherOrderClassification higher_order(HigherOrderKind kind, const std::vector<Expression> &coefficients,
-                                      const Expression &x, RealPrimitiveWork &work) {
+                                      const Expression &x, ConditionalWork &work) {
     if (kind != HigherOrderKind::ConstantCoefficient && kind != HigherOrderKind::Euler)
         throw Failure{ErrorCode::InvalidArgument, "unknown higher-order ODE kind"};
     if (coefficients.empty()) throw Unsupported{};
@@ -199,7 +199,7 @@ HigherOrderClassification higher_order(HigherOrderKind kind, const std::vector<E
         extracted.push_back(std::move(value));
     }
     work.measure_conditions();
-    return {kind, std::move(extracted), work.conditions()};
+    return {kind, std::move(extracted), work.release_conditions()};
 }
 } // namespace
 
@@ -207,7 +207,7 @@ Outcome<std::optional<FirstOrderClassification>> recognize_first_order(
     FirstOrderKind kind, Expression rhs, Expression x, Expression y, Context &context, BindingDomain domain) {
     return algebra::polynomial_detail::recognized<FirstOrderClassification>([&] {
         const bool real = strategy_detail::real_domain(domain);
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         variables(x, y, work, real);
         const auto stored = work.stored_scalar(rhs);
         return finish(first_order(kind, work.normal(stored), x, y, work, real), work);
@@ -218,12 +218,12 @@ Outcome<std::optional<FirstOrderClassification>> classify_first_order(
     Expression rhs, Expression x, Expression y, Context &context, BindingDomain domain) {
     return algebra::polynomial_detail::recognized<FirstOrderClassification>([&] {
         const bool real = strategy_detail::real_domain(domain);
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         variables(x, y, work, real);
         const auto normalized = work.normal(work.stored_scalar(rhs));
         for (const auto kind : {FirstOrderKind::Separable, FirstOrderKind::Linear,
                                 FirstOrderKind::Homogeneous, FirstOrderKind::Bernoulli}) {
-            RealPrimitiveWork trial(context);
+            ConditionalWork trial(context);
             for (const auto &condition : work.conditions()) trial.append(condition);
             try { return finish(first_order(kind, normalized, x, y, trial, real), trial); }
             catch (const Unsupported &) {}
@@ -236,21 +236,21 @@ Outcome<std::optional<ExactClassification>> recognize_exact(
     Expression m, Expression n, Expression x, Expression y, Context &context, BindingDomain domain) {
     return algebra::polynomial_detail::recognized<ExactClassification>([&] {
         const bool real = strategy_detail::real_domain(domain);
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         variables(x, y, work, real);
         m = work.stored_scalar(m);
         n = work.stored_scalar(n);
         if (!work.equal(strategy_detail::general_derivative(m, y, work, real),
                         strategy_detail::general_derivative(n, x, work, real))) throw Unsupported{};
         work.measure_conditions();
-        return ExactClassification{work.conditions()};
+        return ExactClassification{work.release_conditions()};
     });
 }
 
 Outcome<std::optional<HigherOrderClassification>> recognize_higher_order(
     HigherOrderKind kind, const std::vector<Expression> &coefficients, Expression x, Context &context) {
     return algebra::polynomial_detail::recognized<HigherOrderClassification>([&] {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         work.variable(x);
         const auto stored = stored_coefficients(coefficients, work);
         return higher_order(kind, stored.empty() ? coefficients : stored, x, work);
@@ -260,12 +260,12 @@ Outcome<std::optional<HigherOrderClassification>> recognize_higher_order(
 Outcome<std::optional<HigherOrderClassification>> classify_higher_order(
     const std::vector<Expression> &coefficients, Expression x, Context &context) {
     return algebra::polynomial_detail::recognized<HigherOrderClassification>([&] {
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         work.variable(x);
         const auto stored = stored_coefficients(coefficients, work);
         const auto &prepared = stored.empty() ? coefficients : stored;
         for (const auto kind : {HigherOrderKind::ConstantCoefficient, HigherOrderKind::Euler}) {
-            RealPrimitiveWork trial(context);
+            ConditionalWork trial(context);
             for (const auto &condition : work.conditions()) trial.append(condition);
             try { return higher_order(kind, prepared, x, trial); }
             catch (const Unsupported &) {}

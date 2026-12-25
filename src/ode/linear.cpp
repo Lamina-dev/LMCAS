@@ -4,7 +4,7 @@
 #include <lmcas/ode_first_order.hpp>
 #include <lmcas/solve.hpp>
 
-#include "ode_first_order_internal.hpp"
+#include "first_order_internal.hpp"
 #include <lmcas/piecewise.hpp>
 #include <lmcas/relations.hpp>
 
@@ -14,6 +14,7 @@ using algebra::polynomial_detail::Coefficients;
 using algebra::polynomial_detail::PolynomialWork;
 using algebra::polynomial_detail::Unsupported;
 using algebra::polynomial_detail::take;
+using calculus::ConditionalWork;
 using semantics::Property;
 
 Expression stored_real(const Expression &value, detail::Execution &execution) {
@@ -79,7 +80,7 @@ Expression real_parameter(Expression value, const Expression &variable,
     PolynomialWork &work, detail::Execution &execution) {
     if (take(detail::occurs_free(value, variable, execution))) throw Unsupported{};
     if (detail::number(value)) return stored_real(value, execution);
-    calculus::primitive_detail::RealPrimitiveWork scalar(work.context());
+    ConditionalWork scalar(work.context());
     value = scalar.stored_scalar(std::move(value));
     for (const auto &condition : scalar.conditions()) work.append(condition);
     const auto real = take(semantics::query(value, Property::Real, work.context()));
@@ -182,7 +183,7 @@ LinearForcing forcing_product(const LinearForcing &left, const LinearForcing &ri
 
 LinearForcing recognize_forcing(const Expression &value, const Expression &variable,
     bool euler, PolynomialWork &work, detail::Execution &execution) {
-    calculus::primitive_detail::RealPrimitiveWork scalar(work.context());
+    ConditionalWork scalar(work.context());
     const auto input = euler ? scalar.stored_input(value) : scalar.stored_scalar(value);
     for (const auto &condition : scalar.conditions()) work.append(condition);
     const auto is_radius = [&](const Expression &base) {
@@ -616,74 +617,165 @@ LinearFamily linear_family(const std::vector<Expression> &input, const Expressio
     return family;
 }
 
-LinearFamily weighted_first_order(const Coefficients &coefficients, const Expression &forcing,
-    const Expression &x, std::optional<Expression> point, strategy_detail::RealPrimitiveWork &work) {
+// A solution found off a singular point extends only if its whole jet is
+// defined there and satisfies the original, undivided operator.
+LinearFamily crossing_family(LinearFamily family, const Coefficients &coefficients, const Expression &forcing,
+    const Expression &x, const Expression &point, ConditionalWork &work) {
     using Kind = ExpressionKind;
+    const auto at = take(rule(x, point, work.context()));
+    const auto check = [&](const Expression &value, const Expression &target) {
+        work.input(value);
+        auto derivative = value;
+        auto sum = work.arithmetic(Kind::Multiply, coefficients.back(), value);
+        for (std::size_t i = coefficients.size() - 1; i; --i) {
+            derivative = work.differentiate(derivative, x);
+            work.input(derivative);
+            sum = work.arithmetic(Kind::Add, sum, work.arithmetic(Kind::Multiply, coefficients[i - 1], derivative));
+        }
+        if (!work.equal(sum, target)) throw Unsupported{};
+        work.measure_output(value);
+    };
+    try {
+        for (const auto &basis : family.basis) check(basis, work.zero());
+        check(family.particular, forcing);
+        strategy_detail::specialize_conditions(work.conditions(), at, work);
+    } catch (const Failure &failure) {
+        if (failure.code != ErrorCode::Domain) throw;
+        throw Unsupported{};
+    }
+    work.measure_conditions();
+    family.conditions = work.release_conditions();
+    return family;
+}
+
+// Division by a is only valid on the punctured chart. At a singular
+// point use that chart to find a candidate, not to certify it.
+LinearFamily extend_first_order(const LinearFamily &regular, const Expression &a, const Expression &b,
+    const Expression &rhs, const Expression &x, const Expression &point, ConditionalWork &work) {
+    using Kind = ExpressionKind;
+    auto &context = work.context();
+    strategy_detail::specialize_conditions(work.conditions(), take(rule(x, point, context)), work);
+    for (const auto &condition : regular.conditions)
+        if (!work.depends(condition.subject, x)) work.append(condition);
+    const auto cancel = [&](Expression value) {
+        detail::AssumptionScope source(context, work.conditions());
+        detail::AssumptionScope punctured(context, regular.conditions);
+        return take(algebra::cancel(std::move(value), context)).expression();
+    };
+    const auto basis = cancel(regular.basis.front());
+    const auto extends = [&] {
+        ConditionalWork trial(context);
+        try {
+            trial.input(basis);
+            strategy_detail::specialize_conditions(trial.conditions(), take(rule(x, point, context)), trial);
+            trial.input(trial.substitute(basis, x, point));
+            return true;
+        } catch (const Failure &failure) {
+            if (failure.code != ErrorCode::Domain) throw;
+            return false;
+        }
+    };
+    if (extends())
+        return crossing_family({{basis}, cancel(regular.particular), {}}, {a, b}, rhs, x, point, work);
+
+    // At a pole of the basis, continuity fixes C = -U(point) in w y = U + C.
+    try {
+        const auto w = cancel(take(divide(work.one(), regular.basis.front(), context)));
+        work.input(w);
+        if (!work.is_zero(work.substitute(w, x, point))) throw Unsupported{};
+        const auto dw = work.differentiate(w, x);
+        work.require(dw, Property::Nonzero);
+        work.require(b, Property::Nonzero);
+        if (!work.equal(work.arithmetic(Kind::Multiply, a, dw),
+                        work.arithmetic(Kind::Multiply, b, w))) throw Unsupported{};
+        const auto primitive = cancel(take(multiply(w, regular.particular, context)));
+        const auto offset = work.substitute(primitive, x, point);
+        auto solution = cancel(take(divide(take(subtract(primitive, offset, context)), w, context)));
+        return crossing_family({{}, std::move(solution), {}}, {a, b}, rhs, x, point, work);
+    } catch (const Failure &failure) {
+        if (failure.code != ErrorCode::Domain) throw;
+        throw Unsupported{};
+    }
+}
+
+LinearFamily first_order_charts(LinearFamily regular, const Expression &a, const Expression &b,
+    const Expression &rhs, const Expression &x, ConditionalWork &source) {
+    auto &context = source.context();
+    if (!source.depends(a, x)) return regular;
+    try {
+        const auto zeros = take(solve::equation(a, x, solve::RootDomain::Real, source.conditions(), context));
+        const auto *points = std::get_if<std::vector<solve::SolutionPoint>>(&zeros.solutions);
+        if (!points || points->size() != 1 || !points->front().conditions.empty()) return regular;
+        const auto &at = points->front().value;
+        ConditionalWork trial(context);
+        for (const auto &condition : source.conditions()) trial.append(condition);
+        for (const auto &condition : zeros.conditions) trial.append(condition);
+        if (!trial.is_zero(trial.substitute(a, x, at))) return regular;
+        auto crossing = extend_first_order(regular, a, b, rhs, x, at, trial);
+        if (crossing.basis.empty()) {
+            regular.extensions.push_back({std::move(crossing.particular), {}, std::move(crossing.conditions)});
+        } else {
+            // A nonzero value or slope identifies the same constant on both
+            // sides. Higher order contact can admit independent C1 gluings.
+            detail::AssumptionScope scope(context, source.conditions());
+            if (take(semantics::check_conditions(crossing.conditions, context)) != semantics::Verdict::Proven)
+                return regular;
+            const auto &h = crossing.basis.front();
+            const auto separates = [&](const Expression &value) {
+                auto proof = take(semantics::query(trial.substitute(value, x, at), Property::Nonzero, context));
+                return take(semantics::resolve(proof, context)) == semantics::Verdict::Proven;
+            };
+            if (separates(h) || separates(trial.differentiate(h, x))) return crossing;
+        }
+    } catch (const Unsupported &) {
+        return regular;
+    } catch (const Failure &failure) {
+        if (failure.code != ErrorCode::Domain) throw;
+    }
+    return regular;
+}
+
+LinearFamily weighted_first_order(const Coefficients &coefficients, const Expression &forcing,
+    const Expression &x, std::optional<Expression> point, ConditionalWork &work) {
     auto &context = work.context();
     work.variable(x);
     const auto a = work.stored_input(coefficients[0]);
     const auto b = work.stored_input(coefficients[1]);
     const auto rhs = work.stored_input(forcing);
     if (work.is_zero(a)) throw Unsupported{};
+    const bool general = !point;
     if (point) {
         if (work.depends(*point, x))
             throw Failure{ErrorCode::InvalidArgument, "initial point must be independent of the variable"};
         *point = work.stored_input(*point);
         if (!work.is_zero(work.substitute(a, x, *point))) point.reset();
     }
-
-    // Division by a is only valid on the punctured chart. At a singular
-    // point use that chart to find a candidate, not to certify it.
     auto regular = [&] {
         detail::AssumptionScope scope(context, work.conditions());
         return take(linear_first_order(take(divide(b, a, context)), take(divide(rhs, a, context)), x, context));
     }();
     if (!regular) throw Unsupported{};
-    if (!point) {
-        work.require(a, Property::Nonzero);
-        for (const auto &condition : regular->conditions) work.append(condition);
-        work.measure_output(regular->basis.front());
-        work.measure_output(regular->particular);
-        work.measure_conditions();
-        regular->conditions = work.release_conditions();
-        return std::move(*regular);
-    }
-
-    // w y = U + C. Continuity fixes C = -U(point) on both sides of a
-    // simple zero of w. Recheck the resulting graph in the original ODE.
-    const auto cancel = [&](Expression value) {
-        detail::AssumptionScope source(context, work.conditions());
-        detail::AssumptionScope punctured(context, regular->conditions);
-        return take(algebra::cancel(std::move(value), context)).expression();
-    };
-    const auto w = cancel(take(divide(work.one(), regular->basis.front(), context)));
-    work.input(w);
-    if (!work.is_zero(work.substitute(w, x, *point))) throw Unsupported{};
-    const auto dw = work.differentiate(w, x);
-    work.require(dw, Property::Nonzero);
-    work.require(b, Property::Nonzero);
-    if (!work.equal(work.arithmetic(Kind::Multiply, a, dw),
-                    work.arithmetic(Kind::Multiply, b, w))) throw Unsupported{};
-    const auto primitive = cancel(take(multiply(w, regular->particular, context)));
-    const auto offset = work.substitute(primitive, x, *point);
-    auto solution = cancel(take(divide(take(subtract(primitive, offset, context)), w, context)));
-    work.input(solution);
-    if (!work.equal(work.arithmetic(Kind::Add,
-            work.arithmetic(Kind::Multiply, a, work.differentiate(solution, x)),
-            work.arithmetic(Kind::Multiply, b, solution)), rhs)) throw Unsupported{};
-    strategy_detail::specialize_conditions(work.conditions(), take(rule(x, *point, context)), work);
-    work.measure_output(solution);
-    work.measure_conditions();
-    return {{}, std::move(solution), work.release_conditions()};
+    if (point) return extend_first_order(*regular, a, b, rhs, x, *point, work);
+    ConditionalWork region(context);
+    for (const auto &condition : work.conditions()) region.append(condition);
+    region.require(a, Property::Nonzero);
+    for (const auto &condition : regular->conditions) region.append(condition);
+    region.measure_output(regular->basis.front());
+    region.measure_output(regular->particular);
+    region.measure_conditions();
+    regular->conditions = region.release_conditions();
+    if (!general) return std::move(*regular);
+    return first_order_charts(std::move(*regular), a, b, rhs, x, work);
 }
+
 } // namespace
 
 Outcome<std::optional<LinearFit>> fit_initial_conditions(
-    const LinearFamily &family, Expression variable, Expression point,
+    const LinearFamily &source, Expression variable, Expression point,
     const std::vector<Expression> &data, Context &context, BindingDomain domain) {
-    return algebra::polynomial_detail::recognized<LinearFit>([&]() -> LinearFit {
+    const auto fit = [&](const LinearFamily &family) -> std::optional<LinearFit> {
         const bool real = strategy_detail::real_domain(domain);
-        strategy_detail::RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         strategy_detail::variable(variable, work, real);
         if (data.empty()) throw Failure{ErrorCode::InvalidArgument, "initial data must not be empty"};
         const auto scalar = [&](const Expression &value) {
@@ -691,9 +783,15 @@ Outcome<std::optional<LinearFit>> fit_initial_conditions(
                 throw Failure{ErrorCode::InvalidArgument, "initial data must be independent of the variable"};
             return real ? work.stored_input(value) : work.stored_scalar(value);
         };
-        point = scalar(point);
-        const auto replacement = take(rule(variable, point, context));
-        for (const auto &condition : family.conditions) work.append(condition);
+        const auto replacement = take(rule(variable, scalar(point), context));
+        try {
+            if (!source.extensions.empty())
+                strategy_detail::specialize_conditions(family.conditions, replacement, work);
+            for (const auto &condition : family.conditions) work.append(condition);
+        } catch (const Failure &failure) {
+            if (source.extensions.empty() || failure.code != ErrorCode::Domain) throw;
+            return std::nullopt;
+        }
 
         const auto rows = data.size(), cols = family.basis.size();
         if (cols > work.execution().limits().max_expansion_terms / rows)
@@ -721,12 +819,36 @@ Outcome<std::optional<LinearFit>> fit_initial_conditions(
 
         // The first n rows form the Wronskian. Use the same elimination for
         // partial jets, redundant data and the free constant directions.
-        auto solution = [&] {
+        const auto jet = take(matrix(rows, cols, std::move(entries), context));
+        const auto target = take(matrix(rows, 1, std::move(rhs), context));
+        const auto solve = [&] {
             detail::AssumptionScope scope(context, work.conditions());
-            return take(linear_algebra::solve(take(matrix(rows, cols, std::move(entries), context)),
-                take(vector(std::move(rhs), context)), context));
-        }();
-        if (!solution) throw Unsupported{};
+            return take(linear_algebra::solve(jet, target, context));
+        };
+        auto solution = solve();
+        if (!solution) {
+            // A dependent boundary row can constrain the data instead of a
+            // constant. Compatibility is exactly ker(jet^T)^T target = 0.
+            const auto residual = [&] {
+                detail::AssumptionScope scope(context, work.conditions());
+                const auto kernel = take(linear_algebra::nullspace(
+                    take(linear_algebra::transpose(jet, context)), context));
+                if (!kernel || !kernel->shape()->cols) throw Unsupported{};
+                return take(linear_algebra::multiply(
+                    take(linear_algebra::transpose(*kernel, context)), target, context));
+            }();
+            if (!residual) throw Unsupported{};
+            for (std::size_t i = 0; i < residual->child_count(); ++i)
+                work.require(work.normal(take(residual->child(i))), Property::Zero);
+            if (residual->child_count() == rows) {
+                for (const auto &column : family.basis) work.measure_output(column);
+                work.measure_output(family.particular);
+                work.measure_conditions();
+                return LinearFamily{family.basis, family.particular, work.release_conditions()};
+            }
+            solution = solve();
+            if (!solution) throw Unsupported{};
+        }
         if (std::holds_alternative<linear_algebra::InconsistentSolution>(*solution)) {
             work.measure_conditions();
             return InconsistentInitialData{work.release_conditions()};
@@ -739,22 +861,60 @@ Outcome<std::optional<LinearFit>> fit_initial_conditions(
                 sum = work.arithmetic(ExpressionKind::Add, sum,
                     work.arithmetic(ExpressionKind::Multiply, coefficient, family.basis[i]));
             }
-            work.measure_output(sum);
             return sum;
         };
         const auto *free = std::get_if<linear_algebra::ParametricSolution>(&*solution);
         const auto &weights = free ? free->particular : std::get<linear_algebra::UniqueSolution>(*solution).values;
         LinearFamily result{{}, combine(family.particular, weights, 1, 0), {}};
+        // The same parameter stratum selects both the particular solution
+        // and its initial jet. Keep the fitted value on that stratum together.
+        if (family.particular.kind() == ExpressionKind::Piecewise &&
+            !same_structure(family.particular, result.particular)) {
+            const auto guard = take(family.particular.child(1));
+            detail::AssumptionScope region(context, work.conditions());
+            if (guard.shape() && guard.shape()->kind == ShapeKind::Proposition && !work.depends(guard, variable) &&
+                take(relations::truth(guard, context)).verdict() == semantics::Verdict::Undetermined) {
+                const auto selected = [&](bool truth) {
+                    const std::vector<semantics::Condition> path{{guard, Property::Truth, truth}};
+                    detail::AssumptionScope branch(context, path);
+                    return take(semantics::simplify(result.particular, context));
+                };
+                const auto first = selected(true), rest = selected(false);
+                if (first.kind() == semantics::ResultKind::Value && rest.kind() == semantics::ResultKind::Value &&
+                    !same_structure(first.expression(), rest.expression()))
+                    result.particular = take(piecewise({{first.expression(), guard}}, rest.expression(), context));
+            }
+        }
+        work.measure_output(result.particular);
         if (free) {
             const auto count = free->free_columns.size();
-            if (rows >= cols || count != cols - rows) throw Unsupported{};
             result.basis.reserve(count);
-            for (std::size_t col = 0; col < count; ++col)
+            for (std::size_t col = 0; col < count; ++col) {
                 result.basis.push_back(combine(work.zero(), free->basis, count, col));
+                work.measure_output(result.basis.back());
+            }
         }
         work.measure_conditions();
         result.conditions = work.release_conditions();
         return result;
+    };
+    return algebra::polynomial_detail::recognized<LinearFit>([&]() -> LinearFit {
+        auto result = fit(source);
+        for (const auto &extension : source.extensions) {
+            if (!extension.parameters.empty()) throw Unsupported{};
+            auto branch = fit(LinearFamily{{}, extension.value, extension.conditions});
+            if (!branch) continue;
+            if (!result || std::holds_alternative<InconsistentInitialData>(*result)) {
+                result = std::move(branch);
+            } else if (auto *curve = std::get_if<LinearFamily>(&*branch)) {
+                // Even when the fitted graphs coincide on the punctured chart,
+                // only the extension carries the domain through the singularity.
+                std::get<LinearFamily>(*result).extensions.push_back(
+                    {std::move(curve->particular), {}, std::move(curve->conditions)});
+            }
+        }
+        if (!result) throw Failure{ErrorCode::Domain, "initial point outside all solution charts"};
+        return std::move(*result);
     });
 }
 
@@ -777,11 +937,23 @@ Outcome<std::optional<LinearFamily>> linear_equation(
     std::optional<Expression> point) {
     return algebra::polynomial_detail::recognized<LinearFamily>([&] {
         using Kind = ExpressionKind;
-        strategy_detail::RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         if (coefficients.empty()) throw Failure{ErrorCode::InvalidArgument, "ODE coefficients must not be empty"};
         auto form = take(classify_higher_order(coefficients, variable, context));
         if (coefficients.size() == 2 && (!form || (point && form->kind == HigherOrderKind::Euler)))
             return weighted_first_order(coefficients, forcing, variable, std::move(point), work);
+        if (form && form->kind == HigherOrderKind::Euler && point && work.is_zero(*point)) {
+            work.variable(variable);
+            Coefficients source;
+            source.reserve(coefficients.size());
+            for (const auto &coefficient : coefficients) source.push_back(work.stored_input(coefficient));
+            forcing = work.stored_input(forcing);
+            work.require(form->coefficients.front(), Property::Nonzero);
+            auto family = linear_family(form->coefficients, forcing, variable, true, context);
+            for (const auto &condition : family.conditions)
+                if (!work.depends(condition.subject, variable)) work.append(condition);
+            return crossing_family(std::move(family), source, forcing, variable, *point, work);
+        }
         std::optional<Expression> weight;
         if (form) {
             for (const auto &condition : form->conditions) work.append(condition);
@@ -805,7 +977,10 @@ Outcome<std::optional<LinearFamily>> linear_equation(
                     work.arithmetic(Kind::Multiply, h, h));
                 auto potential = work.arithmetic(Kind::Subtract, q, correction);
                 if (work.depends(potential, variable)) potential = strategy_detail::cancelled(potential, work);
-                if (work.depends(potential, variable)) throw Unsupported{};
+                if (work.depends(potential, variable)) {
+                    if (!work.is_zero(forcing)) throw Unsupported{};
+                    return strategy_detail::kovacic(work.negative(potential), h, variable, point, work);
+                }
                 weight = strategy_detail::real_integrating_factor(h, variable, work);
                 forcing = work.arithmetic(Kind::Multiply, work.arithmetic(Kind::Divide, *weight, a), forcing);
                 form = HigherOrderClassification{HigherOrderKind::ConstantCoefficient,
@@ -825,6 +1000,14 @@ Outcome<std::optional<LinearFamily>> linear_equation(
         restore(family.particular);
         work.measure_conditions();
         family.conditions = work.release_conditions();
+        if (coefficients.size() == 2 && !point && form->kind == HigherOrderKind::Euler) {
+            ConditionalWork source(context);
+            source.variable(variable);
+            const auto a = source.stored_input(coefficients[0]);
+            const auto b = source.stored_input(coefficients[1]);
+            const auto rhs = source.stored_input(forcing);
+            return first_order_charts(std::move(family), a, b, rhs, variable, source);
+        }
         return family;
     });
 }

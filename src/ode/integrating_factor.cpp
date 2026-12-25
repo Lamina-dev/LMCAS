@@ -1,29 +1,31 @@
 #include <lmcas/ode_first_order.hpp>
 
-#include "ode_first_order_internal.hpp"
-#include "rational_projection.hpp"
+#include "first_order_internal.hpp"
+#include "calculus/integration/primitive.hpp"
+#include "algebra/rational_projection.hpp"
 #include <algorithm>
 
 namespace lmcas::ode {
 namespace {
+using calculus::ConditionalWork;
 using calculus::primitive_detail::RealPrimitiveWork;
 using algebra::polynomial_detail::Unsupported;
 using algebra::polynomial_detail::take;
 using Kind = ExpressionKind;
 using semantics::Property;
 
-IntegratingFactor finish(Expression value, RealPrimitiveWork &work, bool real) {
+IntegratingFactor finish(Expression value, ConditionalWork &work, bool real) {
     work.require(value, Property::Defined);
     work.require(value, real ? Property::Real : Property::Finite);
     work.require(value, Property::Nonzero);
     work.measure_output(value);
     work.measure_conditions();
-    return {std::move(value), work.conditions()};
+    return {std::move(value), work.release_conditions()};
 }
 } // namespace
 
 Expression strategy_detail::real_integrating_factor(const Expression &value, const Expression &x,
-    RealPrimitiveWork &work) {
+    ConditionalWork &work) {
     work.input(value);
     const auto normalized = work.expanded(value);
     std::vector<Expression> candidates{x}, terms;
@@ -46,7 +48,7 @@ Expression strategy_detail::real_integrating_factor(const Expression &value, con
     };
     collect(collect, normalized, true);
     for (const auto &h : candidates) {
-        RealPrimitiveWork trial(work.context());
+        ConditionalWork trial(work.context());
         for (const auto &condition : work.conditions()) trial.append(condition);
         try {
             trial.require(h, Property::Nonzero);
@@ -63,7 +65,7 @@ Expression strategy_detail::real_integrating_factor(const Expression &value, con
                 const auto rest = attempt.expanded(attempt.arithmetic(Kind::Subtract, normalized, term));
                 const auto factor = attempt.arithmetic(Kind::Multiply,
                     attempt.arithmetic(Kind::Power, h, *residue),
-                    exponential_factor(rest, x, attempt, true));
+                    attempt.function(Function::Exp, attempt.primitive(rest, x)));
                 if (!attempt.equal(attempt.differentiate(factor, x),
                         attempt.arithmetic(Kind::Multiply, value, factor))) continue;
                 attempt.require(factor, Property::Nonzero);
@@ -84,14 +86,22 @@ Expression strategy_detail::real_integrating_factor(const Expression &value, con
         !work.is_zero(residue)) {
         work.require(x, Property::Nonzero);
         factor = work.arithmetic(Kind::Power, x, residue);
-    } else factor = exponential_factor(value, x, work, true);
+    } else {
+        RealPrimitiveWork search(work.context());
+        const auto primitive = [&] {
+            detail::AssumptionScope scope(work.context(), work.conditions());
+            return search.primitive(value, x);
+        }();
+        for (const auto &condition : search.conditions()) work.append(condition);
+        factor = work.function(Function::Exp, primitive);
+    }
     work.require(factor, Property::Nonzero);
     work.require(factor, Property::Real);
     return factor;
 }
 
 strategy_detail::PowerReduction strategy_detail::power_reduction(
-    const Expression &m, const Expression &n, const Expression &u, RealPrimitiveWork &work) {
+    const Expression &m, const Expression &n, const Expression &u, ConditionalWork &work) {
     if (work.is_zero(n)) throw Unsupported{};
     // Project M/N without imposing N != 0. For denominator d(t)u^h,
     // numerator degrees h+1 and j give k=h+1-j. Clearing u algebraically
@@ -131,7 +141,7 @@ strategy_detail::PowerReduction strategy_detail::power_reduction(
 }
 
 Expression strategy_detail::integrating_factor(bool in_x, const Expression &m, const Expression &n,
-    const Expression &difference, const Expression &x, const Expression &y, RealPrimitiveWork &work, bool real) {
+    const Expression &difference, const Expression &x, const Expression &y, ConditionalWork &work, bool real) {
     const auto &divisor = in_x ? n : m;
     if (work.is_zero(divisor)) throw Unsupported{};
     work.require(divisor, Property::Nonzero);
@@ -150,7 +160,7 @@ Outcome<std::optional<IntegratingFactor>> integrating_factor(
     Expression m, Expression n, Expression x, Expression y, Context &context, BindingDomain domain) {
     return algebra::polynomial_detail::recognized<IntegratingFactor>([&] {
         const bool real = strategy_detail::real_domain(domain);
-        RealPrimitiveWork work(context);
+        ConditionalWork work(context);
         strategy_detail::variables(x, y, work, real);
         m = real ? work.stored_input(std::move(m)) : work.stored_scalar(std::move(m));
         n = real ? work.stored_input(std::move(n)) : work.stored_scalar(std::move(n));
@@ -159,7 +169,7 @@ Outcome<std::optional<IntegratingFactor>> integrating_factor(
             strategy_detail::general_derivative(n, x, work, real)));
         if (work.is_zero(difference)) return finish(work.one(), work, real);
         for (const bool in_x : {true, false}) {
-            RealPrimitiveWork trial(context);
+            ConditionalWork trial(context);
             for (const auto &condition : work.conditions()) trial.append(condition);
             try {
                 return finish(strategy_detail::integrating_factor(in_x, m, n, difference, x, y, trial, real), trial, real);
@@ -168,7 +178,7 @@ Outcome<std::optional<IntegratingFactor>> integrating_factor(
         for (const bool inverse : {false, true}) {
             const auto &t = inverse ? y : x, &u = inverse ? x : y;
             const auto &a = inverse ? n : m, &b = inverse ? m : n;
-            RealPrimitiveWork trial(context);
+            ConditionalWork trial(context);
             for (const auto &condition : work.conditions()) trial.append(condition);
             try {
                 const auto reduction = strategy_detail::power_reduction(a, b, u, trial);
@@ -179,7 +189,7 @@ Outcome<std::optional<IntegratingFactor>> integrating_factor(
                 const auto factor = take(algebra::cancel(take(divide(mu, b, context)), context)).expression();
                 // Certify the cancelled candidate on its own domain, not on
                 // the smaller chart used to discover it.
-                RealPrimitiveWork clean(context);
+                ConditionalWork clean(context);
                 for (const auto &condition : work.conditions()) clean.append(condition);
                 if (real) clean.input(factor);
                 else static_cast<void>(clean.stored_scalar(factor));

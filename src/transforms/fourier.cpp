@@ -1,4 +1,4 @@
-#include "transform_internal.hpp"
+#include "internal.hpp"
 
 namespace lmcas::analysis::transform_detail {
 namespace {
@@ -60,6 +60,7 @@ Transform fourier_core(const Expression &value, const Expression &variable,
     take(work.execution.step());
     if (auto result = linearity(value, variable, spectral, work, fourier_core)) return std::move(*result);
     if (!work.depends(value, variable)) constant_integral(value, work);
+    if (value.kind() == Kind::Piecewise) return compact_transform(value, variable, spectral, work, true);
     if (const auto rate = work.gaussian(value, variable)) return gaussian_image(*rate, spectral, work, false);
     if (const auto rate = work.decay(value, variable)) {
         Transform result{work.one, {}, {}};

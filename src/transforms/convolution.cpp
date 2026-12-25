@@ -1,8 +1,50 @@
-#include "transform_internal.hpp"
+#include "internal.hpp"
+
+#include <lmcas/piecewise.hpp>
+#include <lmcas/relations.hpp>
 
 namespace lmcas::analysis {
 namespace {
 using namespace transform_detail;
+
+Transform causal(const Expression &left, const Expression &right, const Expression &variable, Work &work) {
+    Transform result{work.zero, {}, {}};
+    const auto tail = [&](const Expression &value) {
+        auto pieces = work.pieces(value, variable, SignalDomain::Real, result);
+        if (pieces.size() != 1) throw Unsupported{};
+        const auto upper = pieces.front().upper.number_properties();
+        const auto lower = pieces.front().lower.number_properties();
+        if (!upper || upper->finite || (lower && !lower->finite)) throw Unsupported{};
+        return std::move(pieces.front());
+    };
+    auto first = tail(left), second = tail(right);
+    const auto split = [&](const Expression &value) {
+        auto factor = exponential_factor(value, variable, work);
+        if (!factor) return std::make_pair(work.zero, value);
+        work.premise(result.conditions, factor->first, Property::Finite);
+        return std::move(*factor);
+    };
+    auto a = split(first.value), b = split(second.value);
+    if (work.depends(a.second, variable)) {
+        std::swap(a, b);
+        std::swap(first, second);
+    }
+    if (work.depends(a.second, variable)) throw Unsupported{};
+    work.premise(result.conditions, a.second, Property::Finite);
+    work.premise(result.region, variable, Property::Real, true);
+    // Intersect the half-lines in u: second.lower <= u <= t-first.lower.
+    const auto start = work.binary(Kind::Add, first.lower, second.lower);
+    const auto end = work.is(first.lower, 0) ? variable : work.binary(Kind::Subtract, variable, first.lower);
+    const auto rate = work.is(b.first, 0) ? a.first : work.binary(Kind::Subtract, a.first, b.first);
+    auto active = work.moment(b.second, variable, second.lower, end, rate, variable, result);
+    if (!work.is(b.first, 0))
+        active = work.binary(Kind::Multiply, work.function(Function::Exp,
+            work.binary(Kind::Multiply, b.first, variable)), active);
+    if (!work.is(a.second, 1)) active = work.binary(Kind::Multiply, a.second, active);
+    const auto guard = take(relations::relation(RelationOp::GreaterEqual, variable, start, work.context()));
+    result.value = take(piecewise({{std::move(active), guard}}, work.zero, work.context()));
+    return result;
+}
 
 Transform convolution(const Expression &left, const Expression &right,
     const Expression &variable, Work &work) {
@@ -10,6 +52,8 @@ Transform convolution(const Expression &left, const Expression &right,
     if (!recursion) throw recursion.error();
     take(work.execution.step());
     if (work.is(left, 0) || work.is(right, 0)) return {work.zero, {}, {}};
+    if (left.kind() == Kind::Piecewise && right.kind() == Kind::Piecewise)
+        return causal(left, right, variable, work);
     if (left.kind() == Kind::Add || left.kind() == Kind::Subtract) {
         try {
             auto result = convolution(take(left.child(0)), right, variable, work);
@@ -76,15 +120,11 @@ Transform convolution(const Expression &left, const Expression &right,
 }
 Outcome<std::optional<Transform>> convolve(Expression left, Expression right,
     Expression variable, Context &context) {
-    return algebra::polynomial_detail::recognized<Transform>([&] {
-        transform_detail::Work work(context);
+    return transform_detail::evaluate(context, "convolution integral diverges", [&](transform_detail::Work &work) {
         work.variable(variable);
         work.input(left, variable);
         work.input(right, variable);
-        try { return work.finish(convolution(left, right, variable, work)); }
-        catch (const transform_detail::Divergent &) {
-            throw Failure{ErrorCode::Domain, "convolution integral diverges"};
-        }
+        return convolution(left, right, variable, work);
     });
 }
 } // namespace lmcas::analysis

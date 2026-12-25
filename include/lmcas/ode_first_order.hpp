@@ -11,25 +11,20 @@ namespace lmcas::ode {
  * its derivative/primitive operations. Complex includes real points; other
  * BindingDomain values are InvalidArgument. Real is the historical default. */
 
-struct ExplicitSolution {
-    Expression value;
-    std::vector<Expression> parameters;
-    std::vector<semantics::Condition> conditions;
-};
-
 /* value = C describes a LOCAL family on each connected region satisfying
  * conditions. Real families retain explicit real-domain premises; Complex
  * families retain finite-domain premises without requiring nonreal values.
- * Equilibria excluded by division are separate solutions, each subject only
- * to its own conditions. This does not assert uniqueness at a singularity. */
+ * Equilibria and constant-ratio graphs excluded by division are separate
+ * solutions, each subject only to its own conditions. This does not assert
+ * uniqueness at a singularity. */
 struct FirstIntegral {
     Expression value;
     std::vector<semantics::Condition> conditions;
     std::vector<ExplicitSolution> equilibria;
 };
 
-/* Local level curves through (point, initial), including any matching
- * equilibrium. A missing result does not establish nonexistence. */
+/* Local level curves and explicit branches through (point, initial).
+ * A missing result does not establish nonexistence. */
 struct InitialCurve {
     Expression equation;
     std::vector<Expression> parameters;
@@ -43,7 +38,9 @@ LMCAS_KERNEL_API Outcome<std::optional<std::vector<InitialCurve>>> fit_initial_c
 /* Local integral curves of m dx + n dy = 0, not necessarily graphs over x.
  * Initial data are the coordinates (x0,y0). A vertical_tangent certifies
  * n(x0,y0)=0 and m(x0,y0) != 0; a false flag makes no tangent assertion.
- * Free constants in unfitted curves are listed in parameters. */
+ * Free constants in unfitted curves are listed in parameters. For real
+ * autonomous quadratic graphs with a certified discriminant sign the fitted
+ * graph conditions restrict x to the maximal component through x0. */
 LMCAS_KERNEL_API Outcome<std::optional<std::vector<InitialCurve>>> integral_curves(
     Expression m, Expression n, Expression x, Expression y, Context &context,
     std::optional<std::pair<Expression, Expression>> initial = std::nullopt,
