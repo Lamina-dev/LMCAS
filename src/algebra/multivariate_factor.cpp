@@ -17,11 +17,11 @@ public:
         auto powers = copy(polynomial.front().powers);
         for (const auto &term : polynomial) for (std::size_t i = 0; i < powers.size(); ++i) {
             step();
-            if (compare(term.powers[i], powers[i]) < 0) powers[i] = term.powers[i];
+            if (compare(term.powers, powers, i) < 0) set_power(powers, i, power_at(term.powers, i));
         }
         for (auto &term : polynomial) for (std::size_t i = 0; i < powers.size(); ++i) {
             step();
-            if (!zero(powers[i])) term.powers[i] = take(subtract(term.powers[i], powers[i], context()));
+            if (!zero(powers, i)) set_power(term.powers, i, take(subtract(power_at(term.powers, i), power_at(powers, i), context())));
         }
         return powers;
     }
@@ -61,12 +61,12 @@ public:
     Polynomial homogenize(const Polynomial &polynomial, std::size_t x, std::optional<std::size_t> y) {
         Polynomial result;
         if (polynomial.empty()) return result;
-        const auto highest = polynomial.front().powers.front();
+        const auto highest = power_at(polynomial.front().powers, 0);
         for (const auto &term : polynomial) {
             step();
             auto powers = identity();
-            powers[x] = term.powers.front();
-            if (y) powers[*y] = take(subtract(highest, powers[x], context()));
+            set_power(powers, x, power_at(term.powers, 0));
+            if (y) set_power(powers, *y, take(subtract(highest, power_at(powers, x), context())));
             insert(result, std::move(powers), term.coefficient);
         }
         return result;
@@ -79,7 +79,7 @@ public:
         Polynomial projected;
         for (const auto &term : polynomial) {
             step();
-            auto powers = uni.identity(); powers.front() = term.powers[x];
+            auto powers = uni.identity(); set_power(powers, 0, power_at(term.powers, x));
             uni.insert(projected, std::move(powers), term.coefficient);
         }
         auto factors = take(factor_polynomial(uni.expression(projected), variable.front(), context()));
@@ -103,10 +103,10 @@ public:
             auto exponent = zero_;
             for (std::size_t i = widths.size(); i > 0; --i) {
                 step();
-                exponent = take(add(take(multiply(exponent, widths[i - 1], context())),
-                    term.powers[i - 1], context()));
+                exponent = take(add(take(multiply(exponent, power_at(widths, i - 1), context())),
+                    power_at(term.powers, i - 1), context()));
             }
-            auto powers = uni.identity(); powers.front() = std::move(exponent);
+            auto powers = uni.identity(); set_power(powers, 0, std::move(exponent));
             uni.insert(result, std::move(powers), term.coefficient);
         }
         return result;
@@ -115,12 +115,12 @@ public:
         Polynomial result;
         for (const auto &term : polynomial) {
             step();
-            auto exponent = term.powers.front();
+            auto exponent = power_at(term.powers, 0);
             auto powers = identity();
             for (std::size_t i = 0; i < widths.size(); ++i) {
                 step();
-                auto division = take(numbers::divmod(exponent, widths[i], context()));
-                powers[i] = std::move(division.remainder);
+                auto division = take(numbers::divmod(exponent, power_at(widths, i), context()));
+                set_power(powers, i, std::move(division.remainder));
                 exponent = std::move(division.quotient);
             }
             // Carries are decoded, never discarded or interpreted as separate
@@ -167,7 +167,7 @@ public:
         return std::nullopt;
     }
     void kronecker(Polynomial polynomial, Monomial widths, MultivariateFactorization &result) {
-        for (auto &width : widths) { step(); width = take(add(width, one_, context())); }
+        for (std::size_t i = 0; i < widths.size(); ++i) { step(); increment(widths, i); }
         storage(1);
         // This is a private polynomial ring, so the carrier symbol need not
         // be fresh with respect to the source variables.
@@ -240,7 +240,7 @@ public:
             const auto common = extract_monomial(polynomial);
             for (std::size_t i = 0; i < common.size(); ++i) {
                 step();
-                if (!zero(common[i])) append(result, variables_[i], common[i]);
+                if (!zero(common, i)) append(result, variables_[i], power_at(common, i));
             }
             auto degrees = identity();
             auto total_degree = zero_;
@@ -253,13 +253,13 @@ public:
                 if (compare(d, total_degree) > 0) total_degree = d;
                 for (std::size_t i = 0; i < degrees.size(); ++i) {
                     step();
-                    if (compare(term.powers[i], degrees[i]) > 0) degrees[i] = term.powers[i];
+                    if (compare(term.powers, degrees, i) > 0) set_power(degrees, i, power_at(term.powers, i));
                 }
             }
             std::size_t active = 0, x = 0, y = 0;
             for (std::size_t i = 0; i < degrees.size(); ++i) {
                 step();
-                if (!zero(degrees[i])) { if (!active) x = i; else y = i; ++active; }
+                if (!zero(degrees, i)) { if (!active) x = i; else y = i; ++active; }
             }
             if (active) {
                 if (compare(total_degree, one_) == 0) append(result, expression(polynomial), one_);
@@ -292,9 +292,9 @@ public:
         const auto two = take(integer(2, context()));
         for (std::size_t i = 0; i < powers.size(); ++i) {
             step();
-            auto division = take(numbers::divmod(term.powers[i], two, context()));
+            auto division = take(numbers::divmod(power_at(term.powers, i), two, context()));
             if (!zero(division.remainder)) return std::nullopt;
-            powers[i] = std::move(division.quotient);
+            set_power(powers, i, std::move(division.quotient));
         }
         Polynomial root;
         insert(root, std::move(powers), take(divide(numerator, denominator, context())));
@@ -335,13 +335,14 @@ public:
         std::optional<std::size_t> x, y;
         for (std::size_t i = 0; i < variables_.size(); ++i) {
             step();
-            if (!zero(left.powers[i])) { if (x) return std::nullopt; x = i; }
-            if (!zero(right.powers[i])) { if (y) return std::nullopt; y = i; }
+            if (!zero(left.powers, i)) { if (x) return std::nullopt; x = i; }
+            if (!zero(right.powers, i)) { if (y) return std::nullopt; y = i; }
         }
-        if (!x || !y || *x == *y || compare(left.powers[*x], one_) <= 0 ||
-            compare(left.powers[*x], right.powers[*y]) != 0) return std::nullopt;
-        output(variables_[*x]); output(variables_[*y]); output(left.powers[*x]);
-        return BinomialDifference{variables_[*x], variables_[*y], left.powers[*x]};
+        if (!x || !y || *x == *y) return std::nullopt;
+        auto exponent = power_at(left.powers, *x);
+        if (compare(exponent, one_) <= 0 || compare(exponent, power_at(right.powers, *y)) != 0) return std::nullopt;
+        output(variables_[*x]); output(variables_[*y]); output(exponent);
+        return BinomialDifference{variables_[*x], variables_[*y], std::move(exponent)};
     }
 };
 

@@ -6,9 +6,9 @@
 #include <lmcas/numbers.hpp>
 #include <lmcas/solve.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::algebra::polynomial_detail {
 using detail::Execution;
@@ -179,31 +179,7 @@ public:
         }();
         return normal(result(std::move(expanded)));
     }
-    void exact_tree(const Expression &value, bool rational = false) {
-        Recursion recursion(execution_);
-        if (!recursion) throw recursion.error();
-        step();
-        if (value.precision() != 0 || value.kind() == Kind::Approximate || value.kind() == Kind::RoundResult)
-            throw Unsupported{};
-        if (const auto number = value.number_properties(); number && !number->finite) throw Unsupported{};
-        if (rational) {
-            switch (value.kind()) {
-            case Kind::Number: case Kind::Symbol: rational = false; break;
-            case Kind::Add: case Kind::Subtract: case Kind::Multiply: case Kind::Divide:
-            case Kind::NaryAdd: case Kind::NaryMultiply:
-            case Kind::Negate: break;
-            case Kind::Power: {
-                const auto properties = take(value.child(1)).number_properties();
-                if (properties && properties->integer) break;
-                [[fallthrough]];
-            }
-            default:
-                if (take(detail::occurs_free(value, variable_, execution_))) throw Unsupported{};
-                rational = false;
-            }
-        }
-        for (std::size_t i = 0; i < value.child_count(); ++i) exact_tree(take(value.child(i)), rational);
-    }
+    void exact_tree(const Expression &value, bool rational = false);
     Expression coefficient(Expression value) {
         if (!(value.shape() == Shape{}) ||
             take(detail::occurs_free(value, variable_, execution_))) throw Unsupported{};
@@ -220,7 +196,6 @@ public:
     }
     Coefficients input(const Expression &value) {
         take(detail::measure(value, execution_));
-        exact_tree(value, true);
         return recognize(value);
     }
     Coefficients explicit_coefficients(Coefficients values) {
@@ -233,92 +208,15 @@ public:
         trim(values);
         return values;
     }
-    Coefficients recognize(const Expression &value) {
-        Recursion recursion(execution_);
-        if (!recursion) throw recursion.error();
-        step();
-        if (take(detail::structural_equal(value, variable_, execution_))) {
-            auto values = blank(2);
-            values[1] = one_;
-            return values;
-        }
-        if (!take(detail::occurs_free(value, variable_, execution_))) {
-            auto scalar = coefficient(value);
-            if (is_zero(scalar)) return {};
-            storage(1);
-            return {std::move(scalar)};
-        }
-        switch (value.kind()) {
-        case Kind::Add:
-        case Kind::NaryAdd:
-        case Kind::Subtract: {
-            auto left = recognize(take(value.child(0)));
-            for (std::size_t i = 1; i < value.child_count(); ++i) {
-                const auto right = recognize(take(value.child(i)));
-                left = combined(std::move(left), right, value.kind() == Kind::Subtract);
-            }
-            return left;
-        }
-        case Kind::Negate: {
-            auto values = recognize(take(value.child(0)));
-            for (auto &entry : values) { step(); entry = normal(take(negate(entry, context()))); }
-            return values;
-        }
-        case Kind::Multiply:
-        case Kind::NaryMultiply: {
-            auto values = recognize(take(value.child(0)));
-            for (std::size_t i = 1; i < value.child_count(); ++i)
-                values = convolution(values, recognize(take(value.child(i))));
-            return values;
-        }
-        case Kind::Divide: {
-            auto denominator = recognize(take(value.child(1)));
-            if (denominator.empty()) throw Failure{ErrorCode::Domain, "zero polynomial divisor"};
-            if (denominator.size() != 1) throw Unsupported{};
-            auto numerator = recognize(take(value.child(0)));
-            return scale_divide(std::move(numerator), denominator.front(), domain_);
-        }
-        case Kind::Power: {
-            const auto exponent = take(value.child(1));
-            const auto properties = exponent.number_properties();
-            if (!properties || !properties->integer || properties->signbit) throw Unsupported{};
-            const auto n = exponent_size(exponent);
-            auto base = recognize(take(value.child(0)));
-            if (!n) {
-                const auto proof = take(semantics::query(take(value.child(0)), Property::Nonzero, context()));
-                if (proof.verdict() != Verdict::Proven || !proof.conditions().empty())
-                    throw Unsupported{};
-                storage(1);
-                return {one_};
-            }
-            if (base.empty()) return {};
-            storage(sum(product(base.size() - 1, n), 1));
-            Coefficients result{one_};
-            auto remaining = n;
-            while (remaining) {
-                step();
-                if (remaining & 1U) result = convolution(result, base);
-                remaining >>= 1U;
-                if (remaining) base = convolution(base, base);
-            }
-            return result;
-        }
-        default: throw Unsupported{};
-        }
-    }
-    std::size_t exponent_size(Expression value) {
-        if (take(numbers::bit_length(value, context())) > std::numeric_limits<std::size_t>::digits)
+    Coefficients recognize(const Expression &value);
+    std::size_t exponent_size(const Expression &value) {
+        const auto *number = detail::number(value);
+        if (!number || !number->is_integer() || number->is_negative()) throw Unsupported{};
+        const auto bits = take(number->bit_length(execution_));
+        take(execution_.integer_bits(bits));
+        if (bits > std::numeric_limits<std::size_t>::digits)
             throw Failure{ErrorCode::ResourceLimit, "polynomial degree overflow"};
-        const auto two = take(integer(2, context()));
-        std::size_t result = 0, bit = 0;
-        while (!is_zero(value)) {
-            step();
-            auto division = take(numbers::divmod(value, two, context()));
-            if (!is_zero(division.remainder)) result |= std::size_t{1} << bit;
-            value = std::move(division.quotient);
-            ++bit;
-        }
-        return result;
+        return static_cast<std::size_t>(take(number->to_u64(execution_)));
     }
     Coefficients combined(Coefficients left, const Coefficients &right, bool difference = false) {
         const auto size = std::max(left.size(), right.size());
@@ -427,7 +325,10 @@ public:
         const auto leading = values.back();
         return scale_divide(std::move(values), leading, domain);
     }
+    bool coprime_image(const Coefficients &left, const Coefficients &right);
     Coefficients gcd(Coefficients left, Coefficients right, CoefficientDomain domain) {
+        if (domain == CoefficientDomain::Rational && left.size() > 2 && right.size() > 2 &&
+            coprime_image(left, right)) return {one_};
         auto factor = one_;
         if (domain == CoefficientDomain::Integer) {
             factor = take(numbers::gcd(content(left, domain), content(right, domain), context()));
@@ -450,7 +351,13 @@ public:
         for (auto &value : left) { step(); value = take(multiply(value, factor, context())); }
         return left;
     }
-    Expression output(const Coefficients &values) {
+    void cancel_common(Coefficients &numerator, Coefficients &denominator, CoefficientDomain domain);
+    Coefficients inverse_modulo(Coefficients value, const Coefficients &modulus, CoefficientDomain domain);
+    // Entry k-1 is the numerator over factor^k, of degree less than deg(factor).
+    std::vector<Coefficients> principal_part(const Coefficients &numerator, const Coefficients &denominator,
+        const Coefficients &factor, std::size_t multiplicity, CoefficientDomain domain);
+    Expression output(const Coefficients &values) { return output(values, variable_); }
+    Expression output(const Coefficients &values, const Expression &argument) {
         auto value = zero_;
         bool empty = true;
         for (std::size_t i = 0; i < values.size(); ++i) {
@@ -458,7 +365,7 @@ public:
             if (is_zero(values[i])) continue;
             auto term = normal(values[i]);
             if (i) {
-                auto monomial = i == 1 ? variable_ : take(power(variable_,
+                auto monomial = i == 1 ? argument : take(power(argument,
                     take(numbers::from_unsigned(i, context())), context()));
                 term = term.number_properties() && take(numeric_equal(term, one_, context())) ?
                     std::move(monomial) : take(multiply(std::move(term), std::move(monomial), context()));
@@ -553,32 +460,40 @@ public:
         if (!determinant) throw Unsupported{};
         return expanded(std::move(*determinant));
     }
-    std::vector<solve::PolynomialRoot> roots(Coefficients values, solve::RootDomain domain);
+    std::vector<solve::PolynomialRoot> roots(Coefficients values, solve::RootDomain domain,
+                                              bool monic_square_free = false);
     template<class F>
     void square_free_factors(Coefficients values, F emit) {
         if (values.size() < 2) return;
-        auto f = monic(std::move(values), CoefficientDomain::Rational);
+        const auto field = domain_ == CoefficientDomain::Symbolic ? domain_ : CoefficientDomain::Rational;
+        auto f = monic(std::move(values), field);
         auto derivative = differentiated(f);
-        auto repeated = gcd(copy(f), std::move(derivative), CoefficientDomain::Rational);
-        auto remaining = division(std::move(f), repeated, false, CoefficientDomain::Rational).quotient;
+        const auto quotient = [&](Coefficients dividend, const Coefficients &divisor) {
+            auto result = division(std::move(dividend), divisor, false, field);
+            if (!result.remainder.empty()) throw Unsupported{};
+            return std::move(result.quotient);
+        };
+        auto repeated = gcd(copy(f), std::move(derivative), field);
+        if (repeated.size() == 1) {
+            emit(std::move(f), 1);
+            return;
+        }
+        auto remaining = quotient(std::move(f), repeated);
         std::size_t multiplicity = 1;
         while (remaining.size() > 1) {
             step();
-            auto common = gcd(copy(remaining), copy(repeated), CoefficientDomain::Rational);
-            auto factor = division(std::move(remaining), common, false, CoefficientDomain::Rational).quotient;
+            auto common = gcd(copy(remaining), copy(repeated), field);
+            auto factor = quotient(std::move(remaining), common);
             if (factor.size() > 1) emit(std::move(factor), multiplicity);
             remaining = std::move(common);
-            repeated = division(std::move(repeated), remaining, false, CoefficientDomain::Rational).quotient;
+            repeated = quotient(std::move(repeated), remaining);
             multiplicity = sum(multiplicity, 1);
         }
     }
     void measure_output(const Expression &value) {
-        Recursion recursion(execution_);
-        if (!recursion) throw recursion.error();
-        step();
-        output_nodes_ = sum(output_nodes_, 1);
+        take(detail::measure(value, execution_));
+        output_nodes_ = sum(output_nodes_, detail::ExpressionAccess::get(value)->occurrences);
         take(execution_.nodes(output_nodes_));
-        for (std::size_t i = 0; i < value.child_count(); ++i) measure_output(take(value.child(i)));
     }
     void measure_output(const Condition &condition) {
         take(semantics::detail::measure_condition(condition, execution_, output_nodes_));
@@ -595,6 +510,9 @@ public:
     }
 
 private:
+    struct Input;
+    bool inspect(const Expression &value, bool rational, Input &input);
+    Coefficients project(const Expression &value, Input &input);
     Execution execution_;
     Expression variable_;
     CoefficientDomain domain_;

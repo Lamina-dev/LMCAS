@@ -37,6 +37,20 @@ struct SquareFreeSplit {
  * the reduction. Basis dimension equals the number of factors. */
 LMCAS_KERNEL_API Outcome<std::optional<FiniteFactorization>> berlekamp_factor(
     Expression polynomial, Expression variable, std::optional<std::uint64_t> prime, Context &context);
+
+/* Factor the reduction in F_p[x], including degree drops and inseparable
+ * factors. Rational denominators must be units modulo p. */
+LMCAS_KERNEL_API Outcome<std::optional<PolynomialFactorization>> factor_mod(
+    Expression expression, Expression variable, std::uint64_t prime, Context &context);
+/* F_p[a]/(m)[x], with m irreducible after reduction modulo p. */
+LMCAS_KERNEL_API Outcome<std::optional<PolynomialFactorization>> factor_mod_extension(
+    Expression expression, Expression variable, std::uint64_t prime, Expression generator,
+    Expression minimal_polynomial, Context &context);
+/* Q[a]/(m)[x], with a a separate symbol and m irreducible over Q.
+ * The unit and monic factors use representatives of degree below deg(m) in a. */
+LMCAS_KERNEL_API Outcome<std::optional<PolynomialFactorization>> factor_extension(
+    Expression expression, Expression variable, Expression generator, Expression minimal_polynomial,
+    Context &context);
 /* Z[x] input. Requires m>1, unit leading coefficients, deg(f)=deg(g)+deg(h),
  * deg(s)<deg(h), deg(t)<deg(g), f=g*h and s*g+t*h=1 modulo m.
  * Returns both identities modulo m^2, with symmetric integer coefficients. */

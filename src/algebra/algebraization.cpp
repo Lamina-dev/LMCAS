@@ -1,7 +1,7 @@
 #include <lmcas/algebraization.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
 
 #include <unordered_map>
 #include <unordered_set>

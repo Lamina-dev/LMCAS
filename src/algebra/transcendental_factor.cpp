@@ -3,9 +3,9 @@
 #include <lmcas/multivariate_factor.hpp>
 #include <lmcas/numbers.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::algebra {
 namespace {

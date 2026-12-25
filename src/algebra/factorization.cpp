@@ -1,8 +1,10 @@
 #include <lmcas/factorization.hpp>
-#include <lmcas/modular.hpp>
 #include <lmcas/numbers.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "polynomial_resultant.hpp"
+#include "sparse_polynomial.hpp"
+#include <lmcas/modular.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -98,6 +100,19 @@ public:
     }
     Expression invert(const Expression &a) const {
         return take(algebra::inverse(take(residue(a, modulus, context)), context)).value();
+    }
+    void project(Poly &value) const {
+        for (auto &c : value) {
+            require(execution.step());
+            auto parts = take(numbers::rational_parts(c, context));
+            auto d = reduce(parts.denominator);
+            if (zero(d)) domain("denominator is zero modulo the prime");
+            c = mul_scalar(parts.numerator, invert(d));
+        }
+        trim(value, execution);
+    }
+    Poly shifted(const Poly &value, const Expression &c) const {
+        return add(value, {c}, true);
     }
     Poly reduced(const Poly &value) const {
         collection(value.size(), execution);
@@ -241,8 +256,8 @@ public:
     Expression zero_value, one;
 };
 
-std::vector<Poly> nullspace(const Poly &f, std::uint64_t prime, ModularPolynomials &ring) {
-    const auto degree = f.size() - 1;
+template<class Fill>
+std::vector<Poly> fixed_space(std::size_t degree, ModularPolynomials &ring, Fill fill) {
     if (degree == 1) {
         collection(1, ring.execution);
         return {{ring.one}};
@@ -251,17 +266,9 @@ std::vector<Poly> nullspace(const Poly &f, std::uint64_t prime, ModularPolynomia
         throw Failure{ErrorCode::ResourceLimit, "Berlekamp matrix is too large"};
     collection(degree * degree, ring.execution);
     std::vector<Poly> matrix(degree, Poly(degree, ring.zero_value));
-    const auto xp = ring.power({ring.zero_value, ring.one}, prime, f);
-    Poly column{ring.one};
-    for (std::size_t j = 0; j < degree; ++j) {
-        require(ring.execution.step());
-        for (std::size_t i = 0; i < column.size(); ++i) {
-            require(ring.execution.step());
-            matrix[i][j] = column[i];
-        }
+    fill(matrix);
+    for (std::size_t j = 0; j < degree; ++j)
         matrix[j][j] = ring.sub_scalar(matrix[j][j], ring.one);
-        if (j + 1 < degree) column = ring.divide(ring.multiply(column, xp), f).second;
-    }
     collection(degree, ring.execution);
     std::vector<std::size_t> pivots;
     pivots.reserve(degree);
@@ -310,33 +317,354 @@ std::vector<Poly> nullspace(const Poly &f, std::uint64_t prime, ModularPolynomia
     return basis;
 }
 
-std::vector<Poly> split(const Poly &f, const std::vector<Poly> &basis,
-                        std::uint64_t prime, ModularPolynomials &ring) {
+std::vector<Poly> nullspace(const Poly &f, std::uint64_t prime, ModularPolynomials &ring) {
+    const auto degree = f.size() - 1;
+    return fixed_space(degree, ring, [&](std::vector<Poly> &matrix) {
+        const auto xp = ring.power({ring.zero_value, ring.one}, prime, f);
+        Poly column{ring.one};
+        for (std::size_t j = 0; j < degree; ++j) {
+            require(ring.execution.step(column.size()));
+            for (std::size_t i = 0; i < column.size(); ++i) matrix[i][j] = column[i];
+            if (j + 1 < degree) column = ring.divide(ring.multiply(column, xp), f).second;
+        }
+    });
+}
+
+template<class Polynomial, class Ring>
+std::vector<Polynomial> split(const Polynomial &f, const std::vector<Polynomial> &basis,
+                              std::uint64_t prime, Ring &ring) {
     collection(basis.size(), ring.execution);
-    std::vector<Poly> factors{f};
+    std::vector<Polynomial> factors{f};
     factors.reserve(basis.size());
     for (const auto &vector : basis) {
         require(ring.execution.step());
         if (factors.size() == basis.size()) break;
         if (vector.size() <= 1) continue;
-        for (std::uint64_t c = 0; c < prime && factors.size() < basis.size(); ++c) {
+        for (std::size_t i = 0; i < factors.size() && factors.size() < basis.size(); ++i) {
             require(ring.execution.step());
-            const auto shifted = ring.add(vector, {take(numbers::from_unsigned(c, ring.context))}, true);
-            const auto count = factors.size();
-            for (std::size_t i = 0; i < count && factors.size() < basis.size(); ++i) {
+            if (factors[i].size() <= 2) continue;
+            auto image = ring.divide(vector, factors[i]).second;
+            if (image.size() <= 1) continue;
+            // A nonconstant fixed element takes distinct prime-field values
+            // on at least two components. For odd p, translated quadratic
+            // residues separate any two values without enumerating their roots.
+            for (std::uint64_t c = 0; c < prime; ++c) {
                 require(ring.execution.step());
-                if (factors[i].size() <= 2) continue;
+                auto shifted = ring.shifted(image, take(numbers::from_unsigned(c, ring.execution.context())));
+                if (prime > 2)
+                    shifted = ring.shifted(ring.power(std::move(shifted), (prime - 1) / 2, factors[i]), ring.one);
                 auto divisor = ring.gcd(factors[i], shifted);
                 if (divisor.size() <= 1 || divisor.size() == factors[i].size()) continue;
                 auto quotient = ring.divide(factors[i], divisor).first;
                 factors[i] = std::move(divisor);
                 factors.push_back(std::move(quotient));
+                if (factors.size() == basis.size() || factors[i].size() <= 2) break;
+                image = ring.divide(image, factors[i]).second;
+                if (image.size() <= 1) break;
             }
         }
     }
     if (factors.size() != basis.size())
         throw Failure{ErrorCode::InternalInvariant, "Berlekamp splitting did not reach nullity"};
     return factors;
+}
+
+// Separate the multiplicities visible to the derivative. In characteristic
+// p the residual factor is a p-th power, not necessarily a constant.
+template<class Polynomial, class Ring, class Emit>
+Polynomial separable_layers(Polynomial f, Ring &ring, Emit emit) {
+    auto repeated = ring.gcd(f, ring.derivative(f));
+    if (repeated.size() == 1) {
+        emit(std::move(f), 1);
+        return repeated;
+    }
+    auto remaining = ring.divide(f, repeated).first;
+    for (std::size_t i = 1; remaining.size() > 1; ++i) {
+        auto common = ring.gcd(remaining, repeated);
+        auto layer = ring.divide(remaining, common).first;
+        if (layer.size() > 1) emit(std::move(layer), i);
+        remaining = std::move(common);
+        repeated = ring.divide(repeated, remaining).first;
+    }
+    return repeated;
+}
+
+template<class Polynomial, class Ring, class Root, class Emit>
+void finite_layers(Polynomial f, std::uint64_t prime, Ring &ring, Root root, Emit emit) {
+    std::size_t scale = 1;
+    while (f.size() > 1) {
+        auto residual = separable_layers(std::move(f), ring, [&](const Polynomial &layer, std::size_t count) {
+            emit(layer, count * scale);
+        });
+        if (residual.size() <= 1) break;
+        // The degree of a nonconstant p-th power bounds the stride. The
+        // original degree bounds every accumulated multiplicity.
+        const auto stride = static_cast<std::size_t>(prime);
+        scale *= stride;
+        f.clear();
+        f.reserve((residual.size() - 1) / stride + 1);
+        for (std::size_t i = 0; i < residual.size(); i += stride) {
+            require(ring.execution.step());
+            f.push_back(root(std::move(residual[i])));
+        }
+    }
+}
+
+using polynomial_detail::PolynomialWork;
+using polynomial_detail::RingPolynomial;
+constexpr auto rational = CoefficientDomain::Rational;
+
+PolynomialFactorization rational_factors(const Expression &f, PolynomialWork &work) {
+    auto result = take(factor_polynomial(f, work.variable(), work.context()));
+    if (!result || result->completeness != FactorizationCompleteness::Complete)
+        throw polynomial_detail::Unsupported{};
+    return std::move(result->factorization);
+}
+
+// Elements of K[a]/(m) are reduced coefficient vectors; the outer index
+// of a RingPolynomial is the exponent of x.
+class ExtensionField {
+public:
+    ExtensionField(PolynomialWork &work, Poly modulus, ModularPolynomials *base = nullptr)
+        : execution(work.context()), one(work.one()), work(work), modulus(std::move(modulus)), base(base) {}
+
+    Execution execution;
+    const Expression &one;
+
+    Poly reduce(Poly value) {
+        if (value.size() < modulus.size()) return value;
+        if (base) return base->divide(value, modulus).second;
+        return work.division(std::move(value), modulus, false, rational).remainder;
+    }
+    Poly product(const Poly &a, const Poly &b) {
+        return reduce(base ? base->multiply(a, b) : work.convolution(a, b));
+    }
+    Poly inverse(const Poly &value) {
+        if (base) return base->bezout(value, modulus).first;
+        return work.inverse_modulo(value, modulus, rational);
+    }
+    void trim(RingPolynomial &f) {
+        while (!f.empty() && f.back().empty()) {
+            work.step();
+            f.pop_back();
+        }
+    }
+    RingPolynomial input(const Expression &value, const Expression &x) {
+        const std::vector<Expression> variables{x, work.variable()};
+        sparse_detail::SparseWork sparse(variables, MonomialOrder::Lex, work.context());
+        RingPolynomial f;
+        for (const auto &term : sparse.input(value)) {
+            const auto i = work.exponent_size(sparse.power_at(term.powers, 0));
+            const auto j = work.exponent_size(sparse.power_at(term.powers, 1));
+            if (i >= f.size()) {
+                work.storage(work.sum(i, 1));
+                f.resize(i + 1);
+            }
+            if (f[i].empty()) f[i] = work.blank(work.sum(j, 1));
+            f[i][j] = term.coefficient;
+        }
+        for (auto &c : f) {
+            if (base) base->project(c);
+            c = reduce(std::move(c));
+        }
+        trim(f);
+        return f;
+    }
+    Expression output(const RingPolynomial &f, const Expression &x) {
+        auto values = work.blank(f.size());
+        for (std::size_t i = 0; i < f.size(); ++i) values[i] = work.output(f[i]);
+        return work.output(values, x);
+    }
+    RingPolynomial monic(RingPolynomial f) {
+        auto inv = inverse(f.back());
+        for (auto &c : f) c = product(c, inv);
+        return f;
+    }
+    RingPolynomial derivative(const RingPolynomial &f) {
+        work.storage(f.size() - 1);
+        RingPolynomial result(f.size() - 1);
+        for (std::size_t i = 1; i < f.size(); ++i)
+            result[i - 1] = product(f[i], {unsigned_value(i, work.context())});
+        trim(result);
+        return result;
+    }
+    std::pair<RingPolynomial, RingPolynomial> divide(RingPolynomial a, const RingPolynomial &b) {
+        if (a.size() < b.size()) return {RingPolynomial{}, std::move(a)};
+        auto inv = inverse(b.back());
+        work.storage(a.size() - b.size() + 1);
+        RingPolynomial q(a.size() - b.size() + 1);
+        while (a.size() >= b.size()) {
+            work.step();
+            auto offset = a.size() - b.size();
+            q[offset] = product(a.back(), inv);
+            a.pop_back();
+            for (std::size_t j = 0; j + 1 < b.size(); ++j) {
+                auto term = product(q[offset], b[j]);
+                auto &entry = a[offset + j];
+                entry = base ? base->add(entry, term, true) : work.combined(std::move(entry), term, true);
+            }
+            trim(a);
+        }
+        return {std::move(q), std::move(a)};
+    }
+    RingPolynomial gcd(RingPolynomial a, RingPolynomial b) {
+        while (!b.empty()) {
+            if (b.size() == 1) return {{work.one()}};
+            auto r = divide(std::move(a), b).second;
+            a = std::move(b);
+            b = std::move(r);
+        }
+        return monic(std::move(a));
+    }
+    RingPolynomial shifted(RingPolynomial f, const Expression &c) {
+        if (f.empty()) f.emplace_back();
+        f[0] = base->shifted(f[0], c);
+        trim(f);
+        return f;
+    }
+    RingPolynomial multiply_mod(const RingPolynomial &a, const RingPolynomial &b, const RingPolynomial &f) {
+        if (a.empty() || b.empty()) return {};
+        work.storage(work.sum(a.size(), b.size() - 1));
+        RingPolynomial result(a.size() + b.size() - 1);
+        for (std::size_t i = 0; i < a.size(); ++i)
+            for (std::size_t j = 0; j < b.size(); ++j)
+                result[i + j] = base->add(result[i + j], product(a[i], b[j]));
+        return divide(std::move(result), f).second;
+    }
+    RingPolynomial power(RingPolynomial a, std::uint64_t exponent, const RingPolynomial &f) {
+        RingPolynomial result{{one}};
+        while (exponent) {
+            work.step();
+            if (exponent & 1) result = multiply_mod(result, a, f);
+            exponent >>= 1;
+            if (exponent) a = multiply_mod(a, a, f);
+        }
+        return result;
+    }
+    std::vector<RingPolynomial> finite_factors(const RingPolynomial &f, std::uint64_t p) {
+        if (f.size() == 2) return {f};
+        // Use the absolute Frobenius on the F_p basis x^i a^j. Its
+        // fixed elements have values in F_p even for non-prime fields.
+        const auto d = modulus.size() - 1;
+        const auto n = f.size() - 1;
+        auto vectors = fixed_space(work.product(n, d), *base, [&](std::vector<Poly> &matrix) {
+            const auto xp = power({{}, {one}}, p, f);
+            const auto ap = base->power({work.zero(), one}, p, modulus);
+            RingPolynomial column{{one}};
+            for (std::size_t i = 0; i < n; ++i) {
+                Poly scalar{one};
+                for (std::size_t j = 0; j < d; ++j) {
+                    for (std::size_t k = 0; k < column.size(); ++k) {
+                        auto value = product(column[k], scalar);
+                        for (std::size_t r = 0; r < value.size(); ++r)
+                            matrix[k * d + r][i * d + j] = std::move(value[r]);
+                    }
+                    if (j + 1 < d) scalar = product(scalar, ap);
+                }
+                if (i + 1 < n) column = multiply_mod(column, xp, f);
+            }
+        });
+        std::vector<RingPolynomial> basis;
+        basis.reserve(vectors.size());
+        for (auto &v : vectors) {
+            auto &b = basis.emplace_back((v.size() - 1) / d + 1);
+            for (std::size_t i = 0; i < v.size(); ++i) b[i / d].push_back(std::move(v[i]));
+            for (auto &c : b) algebra::trim(c, execution);
+        }
+        return split(f, basis, p, *this);
+    }
+    Poly frobenius_root(Poly value, std::uint64_t p) {
+        for (std::size_t j = 1; j < modulus.size() - 1; ++j)
+            value = base->power(std::move(value), p, modulus);
+        return value;
+    }
+    void translate(RingPolynomial &f, const Poly &shift) {
+        for (std::size_t i = f.size(); i > 1; --i)
+            for (std::size_t j = i - 1; j < f.size(); ++j)
+                f[j - 1] = work.combined(std::move(f[j - 1]), product(shift, f[j]));
+    }
+    Poly norm(const RingPolynomial &f) {
+        // Transpose to Q[x][a] for Res_a(m, f).
+        work.storage(work.product(modulus.size(), f.size()));
+        RingPolynomial m(modulus.size()), g(modulus.size() - 1);
+        for (std::size_t i = 0; i < modulus.size(); ++i)
+            if (!zero(modulus[i])) m[i] = {modulus[i]};
+        for (std::size_t i = 0; i < f.size(); ++i) {
+            for (std::size_t j = 0; j < f[i].size(); ++j) {
+                if (zero(f[i][j])) continue;
+                g[j].resize(i + 1, work.zero());
+                g[j][i] = f[i][j];
+            }
+        }
+        trim(g);
+        return polynomial_detail::ring_resultant(m, g, work);
+    }
+    template<class Emit>
+    void split_layer(RingPolynomial f, PolynomialWork &x, Emit emit) {
+        if (f.size() == 2) {
+            emit(f);
+            return;
+        }
+        // Trager (1976): only finitely many shifts make conjugate roots
+        // coincide. For square-free norm, each rational factor lifts to
+        // one irreducible factor by gcd, with the translation undone.
+        const auto a = reduce({work.zero(), work.one()});
+        for (std::size_t s = 0;; s = work.sum(s, 1)) {
+            auto n = norm(f);
+            if (x.gcd(n, x.differentiated(n), rational).size() > 1) {
+                translate(f, a);
+                continue;
+            }
+            auto factors = rational_factors(x.output(n), x);
+            auto back = product(a, {take(lmcas::negate(unsigned_value(s, work.context()), work.context()))});
+            for (const auto &item : factors.factors) {
+                auto values = x.input(item.expression);
+                work.storage(values.size());
+                RingPolynomial h(values.size());
+                for (std::size_t i = 0; i < values.size(); ++i)
+                    if (!zero(values[i])) h[i] = {std::move(values[i])};
+                auto g = gcd(f, std::move(h));
+                if (g.size() <= 1)
+                    throw Failure{ErrorCode::InternalInvariant, "empty norm factor lift"};
+                if (!back.empty()) translate(g, back);
+                emit(g);
+            }
+            return;
+        }
+    }
+private:
+    PolynomialWork &work;
+    Poly modulus;
+    ModularPolynomials *base;
+};
+
+PolynomialFactorization extension_factors(const Expression &expression, PolynomialWork &x,
+    PolynomialWork &a, ExtensionField &field, std::optional<std::uint64_t> prime) {
+    RingPolynomial f;
+    try { f = field.input(expression, x.variable()); }
+    catch (const sparse_detail::Unsupported &) { throw polynomial_detail::Unsupported{}; }
+    PolynomialFactorization result{f.empty() ? a.zero() : a.output(f.back()), {}, {}};
+    x.measure_output(result.coefficient);
+    if (f.size() <= 1) return result;
+    auto append = [&](const RingPolynomial &factor, std::size_t count) {
+        auto value = field.output(factor, x.variable());
+        x.measure_output(value);
+        x.storage(result.factors.size() + 1);
+        result.factors.push_back({std::move(value), count});
+    };
+    f = field.monic(std::move(f));
+    if (prime) {
+        finite_layers(std::move(f), *prime, field,
+            [&](Poly c) { return field.frobenius_root(std::move(c), *prime); },
+            [&](const RingPolynomial &layer, std::size_t count) {
+                for (const auto &factor : field.finite_factors(layer, *prime)) append(factor, count);
+            });
+    } else {
+        separable_layers(std::move(f), field, [&](RingPolynomial layer, std::size_t count) {
+            field.split_layer(std::move(layer), x, [&](const RingPolynomial &factor) { append(factor, count); });
+        });
+    }
+    return result;
 }
 
 struct Pair { Poly g, h, s, t; Expression modulus; };
@@ -511,6 +839,68 @@ Outcome<std::optional<FiniteFactorization>> berlekamp_factor(
             for (const auto &vector : result.nullspace_basis) measure_output(vector, output_nodes, execution);
             return std::optional<FiniteFactorization>{std::move(result)};
         }
+    });
+}
+
+Outcome<std::optional<PolynomialFactorization>> factor_mod(
+    Expression expression, Expression variable, std::uint64_t prime, Context &context) {
+    return guarded([&]() -> Outcome<std::optional<PolynomialFactorization>> {
+        Execution execution(context);
+        prime_required(prime, context);
+        auto input = take(coefficients(expression, variable, CoefficientDomain::Rational, context));
+        if (!input) return std::optional<PolynomialFactorization>{};
+        ModularPolynomials ring(take(numbers::from_unsigned(prime, context)), execution);
+        auto &f = input->coefficients;
+        ring.project(f);
+        PolynomialFactorization result{f.empty() ? ring.zero_value : f.back(), {}, std::move(input->conditions)};
+        std::size_t nodes = 0;
+        measure_output(result.coefficient, nodes, execution);
+        if (f.size() > 1) finite_layers(ring.monic(f), prime, ring, [](Expression c) { return c; },
+            [&](const Poly &layer, std::size_t count) {
+                auto basis = nullspace(layer, prime, ring);
+                for (auto &factor : split(layer, basis, prime, ring)) {
+                    auto value = build(std::move(factor), variable, context);
+                    measure_output(value, nodes, execution);
+                    require(execution.terms(result.factors.size() + 1));
+                    result.factors.push_back({std::move(value), count});
+                }
+            });
+        return std::optional<PolynomialFactorization>{std::move(result)};
+    });
+}
+
+Outcome<std::optional<PolynomialFactorization>> factor_mod_extension(
+    Expression expression, Expression variable, std::uint64_t prime, Expression generator,
+    Expression minimal_polynomial, Context &context) {
+    return polynomial_detail::recognized<PolynomialFactorization>([&] {
+        Execution execution(context);
+        prime_required(prime, context);
+        PolynomialWork x(variable, rational, context), a(generator, rational, context);
+        ModularPolynomials base(take(numbers::from_unsigned(prime, context)), execution);
+        auto modulus = a.input(minimal_polynomial);
+        base.project(modulus);
+        if (modulus.size() <= 1) domain("expected a nonconstant minimal polynomial modulo the prime");
+        modulus = base.monic(modulus);
+        if (base.gcd(modulus, base.derivative(modulus)).size() != 1 ||
+            nullspace(modulus, prime, base).size() != 1)
+            domain("minimal polynomial must be irreducible modulo the prime");
+        ExtensionField field(a, std::move(modulus), &base);
+        return extension_factors(expression, x, a, field, prime);
+    });
+}
+
+Outcome<std::optional<PolynomialFactorization>> factor_extension(
+    Expression expression, Expression variable, Expression generator, Expression minimal_polynomial,
+    Context &context) {
+    return polynomial_detail::recognized<PolynomialFactorization>([&] {
+        PolynomialWork x(variable, rational, context), a(generator, rational, context);
+        auto modulus = a.input(minimal_polynomial);
+        if (modulus.size() <= 1) domain("expected a nonconstant minimal polynomial");
+        auto factors = rational_factors(minimal_polynomial, a);
+        if (factors.factors.size() != 1 || factors.factors.front().multiplicity != 1)
+            domain("minimal polynomial must be irreducible");
+        ExtensionField field(a, a.monic(std::move(modulus), rational));
+        return extension_factors(expression, x, a, field, std::nullopt);
     });
 }
 

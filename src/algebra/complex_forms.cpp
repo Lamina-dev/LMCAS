@@ -2,9 +2,9 @@
 #include <lmcas/numbers.hpp>
 #include <lmcas/relations.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 #include <lmmc/decimal_digits.h>
 
@@ -360,6 +360,31 @@ Outcome<semantics::Result> perpendicular_bisector_locus(
         const auto left = work.function(Function::Abs, work.arithmetic(Kind::Subtract, variable, a));
         const auto right = work.function(Function::Abs, work.arithmetic(Kind::Subtract, variable, b));
         return work.finish(take(relations::relation(RelationOp::Equal, left, right, context)));
+    });
+}
+
+Outcome<semantics::Result> distance_ratio_locus(
+    Expression a, Expression b, Expression ratio, Expression variable, Context &context) {
+    return run<semantics::Result>(context, [&](Forms &work) {
+        work.scalar(a);
+        work.scalar(b);
+        work.scalar(ratio);
+        work.variable(variable);
+        work.premise(ratio, Property::Nonnegative);
+        const auto distance = [&](Expression x, Expression y) {
+            return work.function(Function::Abs, work.arithmetic(Kind::Subtract, x, y));
+        };
+        const auto square = work.arithmetic(Kind::Multiply, ratio, ratio);
+        const auto divisor = work.arithmetic(Kind::Subtract, work.index(1), square);
+        const auto proof = take(semantics::query(divisor, Property::Nonzero, context));
+        if (!proof.conditions().empty() || proof.verdict() != Verdict::Proven)
+            return work.finish(take(relations::relation(RelationOp::Equal, distance(variable, a),
+                work.arithmetic(Kind::Multiply, ratio, distance(variable, b)), context)));
+        const auto center = work.arithmetic(Kind::Divide, work.arithmetic(Kind::Subtract, a,
+            work.arithmetic(Kind::Multiply, square, b)), divisor);
+        const auto radius = work.arithmetic(Kind::Divide, work.arithmetic(Kind::Multiply, ratio, distance(a, b)),
+            work.function(Function::Abs, divisor));
+        return work.finish(take(relations::relation(RelationOp::Equal, distance(variable, center), radius, context)));
     });
 }
 

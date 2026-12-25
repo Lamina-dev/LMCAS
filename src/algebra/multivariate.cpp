@@ -41,7 +41,8 @@ public:
             if (compare(current, total) > 0) total = std::move(current);
             for (std::size_t i = 0; i < degrees.size(); ++i) {
                 step();
-                if (compare(term.powers[i], degrees[i]) > 0) degrees[i] = term.powers[i];
+                auto exponent = power_at(term.powers, i);
+                if (compare(exponent, degrees[i]) > 0) degrees[i] = std::move(exponent);
             }
         }
         std::size_t active = 0;
@@ -59,13 +60,14 @@ public:
         auto highest = zero_;
         for (const auto &term : polynomial) {
             step();
-            if (compare(term.powers[*index], highest) > 0) highest = term.powers[*index];
+            auto exponent = power_at(term.powers, *index);
+            if (compare(exponent, highest) > 0) highest = std::move(exponent);
         }
         Polynomial result;
         for (auto &term : polynomial) {
             step();
-            if (compare(term.powers[*index], highest) != 0) continue;
-            term.powers[*index] = zero_;
+            if (compare(power_at(term.powers, *index), highest) != 0) continue;
+            set_power(term.powers, *index, zero_);
             insert(result, std::move(term.powers), std::move(term.coefficient));
         }
         return result;
@@ -98,10 +100,10 @@ public:
             std::size_t next = 0;
             for (std::size_t i = 0; i < variables_.size(); ++i) {
                 step();
-                if (!values[i]) powers[next++] = term.powers[i];
-                else if (!zero(term.powers[i])) {
+                if (!values[i]) set_power(powers, next++, power_at(term.powers, i));
+                else if (!zero(term.powers, i)) {
                     if (zero(*values[i])) { coefficient = zero_; break; }
-                    coefficient = take(multiply(coefficient, take(power(*values[i], term.powers[i], context())), context()));
+                    coefficient = take(multiply(coefficient, take(power(*values[i], power_at(term.powers, i), context())), context()));
                 }
             }
             retained.insert(result, std::move(powers), std::move(coefficient));
@@ -115,7 +117,7 @@ public:
         for (const auto &term : polynomial) {
             for (std::size_t i = 0; i < variables_.size(); ++i) {
                 step();
-                if (zero(term.powers[i])) continue;
+                if (zero(term.powers, i)) continue;
                 if (active && *active != i)
                     throw Failure{ErrorCode::Domain, "polynomial has more than one active variable"};
                 active = i;
@@ -129,7 +131,7 @@ public:
         // Lex order puts the largest exponent first once only one variable is active.
         std::vector<Expression> coefficients;
         auto limit = take(numbers::from_unsigned(coefficients.max_size() - 1, context()));
-        const auto &highest = polynomial.front().powers[*active];
+        const auto highest = power_at(polynomial.front().powers, *active);
         if (compare(highest, limit) > 0)
             throw Failure{ErrorCode::ResourceLimit, "dense polynomial storage overflow"};
         const auto count = sum(static_cast<std::size_t>(take(detail::number(highest)->to_i64(execution_))), 1);
@@ -137,7 +139,7 @@ public:
         coefficients.assign(count, zero_);
         for (const auto &term : polynomial) {
             step();
-            const auto index = static_cast<std::size_t>(take(detail::number(term.powers[*active])->to_i64(execution_)));
+            const auto index = static_cast<std::size_t>(take(detail::number(power_at(term.powers, *active))->to_i64(execution_)));
             coefficients[index] = term.coefficient;
         }
         output(variables_[*active]);

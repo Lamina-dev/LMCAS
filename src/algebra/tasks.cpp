@@ -4,9 +4,9 @@
 #include <lmcas/solve.hpp>
 #include <lmcas/transcendental_factor.hpp>
 
-#include "algebra_tasks_internal.hpp"
+#include "tasks_internal.hpp"
 #include "polynomial_internal.hpp"
-#include "semantics_internal.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::algebra {
 namespace {

@@ -9,6 +9,7 @@ using namespace sparse_detail;
 class GcdWork : public SparseWork {
 public:
     using SparseWork::SparseWork;
+    explicit GcdWork(const SparseWork &work) : SparseWork(work) {}
 
     Expression finish(const Polynomial &polynomial) {
         auto result = expression(polynomial);
@@ -19,7 +20,8 @@ public:
         auto result = zero_;
         for (const auto &term : polynomial) {
             step();
-            if (compare(term.powers[index], result) > 0) result = term.powers[index];
+            auto exponent = power_at(term.powers, index);
+            if (compare(exponent, result) > 0) result = std::move(exponent);
         }
         return result;
     }
@@ -27,7 +29,7 @@ public:
         auto index = variables_.size();
         for (const auto &term : polynomial) for (std::size_t i = 0; i < variables_.size(); ++i) {
             step();
-            if (zero(term.powers[i])) continue;
+            if (zero(term.powers, i)) continue;
             if (index != variables_.size() && index != i) return {index, true};
             index = i;
         }
@@ -64,7 +66,7 @@ public:
         std::vector<Coefficient> result;
         for (const auto &term : polynomial) {
             step();
-            const auto &exponent = term.powers[index];
+            const auto exponent = power_at(term.powers, index);
             auto it = result.begin();
             while (it != result.end() && compare(it->exponent, exponent) < 0) { step(); ++it; }
             if (it == result.end() || compare(it->exponent, exponent) != 0) {
@@ -72,7 +74,7 @@ public:
                 it = result.insert(it, Coefficient{exponent, {}});
             }
             auto powers = copy(term.powers);
-            powers[index] = zero_;
+            set_power(powers, index, zero_);
             insert(it->polynomial, std::move(powers), term.coefficient);
         }
         return result;
@@ -100,9 +102,9 @@ public:
         Polynomial result;
         for (const auto &term : polynomial) {
             step();
-            if (compare(term.powers[index], highest) != 0) continue;
+            if (compare(power_at(term.powers, index), highest) != 0) continue;
             auto powers = copy(term.powers);
-            powers[index] = zero_;
+            set_power(powers, index, zero_);
             insert(result, std::move(powers), term.coefficient);
         }
         return result;
@@ -116,7 +118,7 @@ public:
             if (compare(da, db) < 0) break;
             auto la = leading(a, index, da);
             const auto shift = take(subtract(da, db, context()));
-            for (auto &term : la) { step(); term.powers[index] = shift; }
+            for (auto &term : la) { step(); set_power(term.powers, index, shift); }
             auto subtractand = multiply_polynomials(la, b);
             a = multiply_polynomials(lb, a);
             for (auto &term : subtractand) {
@@ -157,22 +159,11 @@ public:
         monic(result);
         return result;
     }
-    Polynomial derivative(const Polynomial &polynomial, std::size_t index) {
-        Polynomial result;
-        for (const auto &term : polynomial) {
-            step();
-            if (zero(term.powers[index])) continue;
-            auto powers = copy(term.powers);
-            powers[index] = take(subtract(powers[index], one_, context()));
-            insert(result, std::move(powers), take(multiply(term.coefficient, term.powers[index], context())));
-        }
-        return result;
-    }
     MultivariateSquareFreeDecomposition square_free(Polynomial polynomial, std::optional<std::size_t> index) {
         if (!index || zero(main_degree(polynomial, *index))) return {finish(polynomial), {}};
         auto coefficient = coefficient_gcd(polynomial, *index);
         polynomial = quotient(std::move(polynomial), coefficient);
-        auto repeated = gcd(copy(polynomial), derivative(polynomial, *index));
+        auto repeated = gcd(copy(polynomial), partial(polynomial, *index));
         auto remaining = quotient(std::move(polynomial), repeated);
         std::vector<Expression> components;
         while (!scalar(remaining)) {
@@ -195,6 +186,10 @@ public:
     }
 };
 } // namespace
+
+Polynomial SparseWork::monic_gcd(Polynomial a, Polynomial b) {
+    return GcdWork(*this).gcd(std::move(a), std::move(b));
+}
 
 Outcome<std::optional<Expression>> multivariate_gcd(Expression a, Expression b,
     const std::vector<Expression> &variables, MonomialOrder order, Context &context) {

@@ -1,5 +1,6 @@
 #include "algebraic_data.hpp"
-#include "expression_internal.hpp"
+#include "algebraic_internal.hpp"
+#include "core/expression_internal.hpp"
 #include "polynomial_resultant.hpp"
 
 #include <algorithm>
@@ -224,17 +225,37 @@ Polynomial binary_polynomial(Kind operation, const Polynomial &left, const Polyn
 } // namespace
 
 Expression AlgebraicRoot::isolated_value(std::shared_ptr<const AlgebraicPolynomial> polynomial,
-                                         std::size_t index, Execution &execution) {
+                                         std::size_t index, Execution &execution,
+                                         std::unique_ptr<const AlgebraicImage> image) {
     if (const auto *real = std::get_if<RealRootInterval>(&(*polynomial->roots)[index]))
-        return real_value(*real, execution);
+        return real_value(*real, execution, std::move(image));
     std::uint64_t hash = index;
     for (const auto &coefficient : polynomial->coefficients) {
         take(execution.step());
         hash ^= structural_hash(coefficient) + UINT64_C(0x9e3779b97f4a7c15) + (hash << 6) + (hash >> 2);
     }
     auto root = AlgebraicRoot(std::make_shared<const AlgebraicRootData>(std::move(polynomial), index, hash,
-        AlgebraicProperties{false, false, 0}, std::nullopt, false));
+        AlgebraicProperties{false, false, 0}, std::nullopt, false, std::nullopt, std::move(image)));
     return take(make_compound(Kind::AlgebraicRoot, {}, 0, 0, 0, execution, std::move(root)));
+}
+
+Outcome<Expression> AlgebraicRoot::conjugate(Execution &execution) const {
+    return guarded([&]() -> Outcome<Expression> {
+        try {
+            const auto &real = data_->complex_interval(execution.context()).real;
+            const auto &roots = *data_->polynomial->roots;
+            // Conjugation reverses the block with this exact real coordinate.
+            const auto in_block = [&](std::size_t i) {
+                take(execution.step());
+                const auto *other = std::get_if<ComplexRootInterval>(&roots[i]);
+                return other && compare_real_roots(real, other->real, execution.context()) == 0;
+            };
+            auto first = index(), last = index();
+            while (first && in_block(first - 1)) --first;
+            while (last + 1 < roots.size() && in_block(last + 1)) ++last;
+            return isolated_value(data_->polynomial, first + (last - index()), execution);
+        } catch (const Failure &failure) { return failure; }
+    });
 }
 
 bool AlgebraicRoot::vanishes(const std::vector<Expression> &polynomial, Execution &execution) const {
@@ -287,16 +308,21 @@ Outcome<Expression> AlgebraicRoot::rational_function(std::vector<Expression> num
                 return quotient(polynomial_box(numerator, argument, work), polynomial_box(denominator, argument, work), work);
             };
             const auto refine_input = [&] { refine(input, work); };
+            const auto witness = [&] {
+                auto source = take(make_compound(Kind::AlgebraicRoot, {}, 0, 0, 0, execution, *this));
+                return std::make_unique<AlgebraicImage>(AlgebraicImage{
+                    std::move(source), std::move(numerator), std::move(denominator)});
+            };
             if (properties().real) {
                 auto roots = isolate_real_roots(defining, execution.context());
                 const auto index = select_root(roots, image, refine_input, work);
-                return real_value(std::move(roots[index]), execution);
+                return real_value(std::move(roots[index]), execution, witness());
             }
             auto roots = isolate_roots(defining, execution.context());
             const auto index = select_root(roots, image, refine_input, work);
             auto polynomial = std::make_shared<AlgebraicPolynomial>(std::move(defining));
             polynomial->roots = std::move(roots);
-            return isolated_value(std::move(polynomial), index, execution);
+            return isolated_value(std::move(polynomial), index, execution, witness());
         } catch (const Failure &failure) { return failure; }
     });
 }
@@ -318,6 +344,10 @@ Outcome<Expression> AlgebraicRoot::binary(Kind operation, const Expression &left
             if (b && b->data_->real && same_structure(b->data_->real->lower, b->data_->real->upper))
                 return binary(operation, left, b->data_->real->lower, execution);
             if (!a && !b) return detail::binary(operation, left, right, execution);
+            if ((a && a->image()) || (b && b->image())) {
+                auto input = take(detail::binary(operation, left, right, execution));
+                if (auto value = take(selected_root_image(input, execution))) return *value;
+            }
             const auto zero = take(integer(0, execution.context())), one = take(integer(1, execution.context()));
             if (!a) {
                 if (operation == Kind::Add) return b->rational_function({left, one}, {one}, execution);

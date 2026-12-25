@@ -1,6 +1,6 @@
 #pragma once
 
-#include "algebraic_internal.hpp"
+#include "algebraic_root.hpp"
 #include "root_isolation.hpp"
 #include <mutex>
 
@@ -26,15 +26,20 @@ struct AlgebraicRootData {
     std::uint64_t hash;
     AlgebraicProperties properties;
     std::optional<algebra::root_detail::RealRootInterval> real;
+    std::optional<Expression> presentation;
+    // A witness for arithmetic, independent of the canonical polynomial and root index.
+    std::unique_ptr<const AlgebraicImage> image;
     mutable std::mutex rationality_mutex;
     mutable std::optional<bool> rationality;
 
     AlgebraicRootData(std::shared_ptr<const AlgebraicPolynomial> defining, std::size_t ordinal,
                       std::uint64_t identity_hash, AlgebraicProperties facts,
                       std::optional<algebra::root_detail::RealRootInterval> interval,
-                      std::optional<bool> rational = std::nullopt)
+                      std::optional<bool> rational = std::nullopt,
+                      std::optional<Expression> form = std::nullopt,
+                      std::unique_ptr<const AlgebraicImage> origin = {})
         : polynomial(std::move(defining)), index(ordinal), hash(identity_hash),
-          properties(facts), real(std::move(interval)),
+          properties(facts), real(std::move(interval)), presentation(std::move(form)), image(std::move(origin)),
           rationality(facts.integer ? std::optional<bool>{true} :
               !facts.real ? std::optional<bool>{false} : rational) {}
 

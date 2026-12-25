@@ -22,7 +22,8 @@ struct RealRootInterval {
 /* A nonsingleton interval is open and isolates exactly one simple root.
  * A singleton records an exact rational root. All roots of one input share
  * immutable polynomial/Sturm data, and ordinal follows increasing real order. */
-std::vector<RealRootInterval> isolate_real_roots(const Polynomial &polynomial, Context &context);
+std::vector<RealRootInterval> isolate_real_roots(const Polynomial &polynomial, Context &context,
+                                                  bool monic_square_free = false);
 std::size_t real_root_count(const Polynomial &polynomial, Context &context);
 /* Counts roots strictly inside (lower, upper). */
 std::size_t real_root_count(const Polynomial &polynomial, const Expression &lower,

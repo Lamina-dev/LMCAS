@@ -68,23 +68,28 @@ RemainderChain chain_for(Polynomial first, Polynomial second, PolynomialWork &wo
     while (true) {
         work.step();
         auto division = work.division(work.copy(chain[chain.size() - 2]), chain.back(),
-            false, rational_domain);
+            true, CoefficientDomain::Integer);
         if (division.remainder.empty()) break;
-        for (auto &value : division.remainder) {
-            work.step();
-            value = take(negate(value, work.context()));
+        // Sturm needs a positive multiple of the negative field remainder.
+        if (!division.multiplier.number_properties()->signbit) {
+            for (auto &value : division.remainder) {
+                work.step();
+                value = take(negate(value, work.context()));
+            }
         }
         append(positive_scale(std::move(division.remainder), work));
     }
     return chain;
 }
 
-std::size_t variations(const RemainderChain &chain, const Expression &point, PolynomialWork &work) {
+std::size_t variations(const RemainderChain &chain, const Expression &point, PolynomialWork &work,
+                       bool *endpoint = nullptr) {
     std::size_t result = 0;
     int previous = 0;
     for (const auto &values : chain) {
         work.step();
         const auto sign = sign_at(values, point, work);
+        if (endpoint && &values == &chain.front()) *endpoint = !sign;
         if (!sign) continue;
         if (previous && sign != previous) ++result;
         previous = sign;
@@ -98,8 +103,8 @@ std::size_t open_count(const RemainderChain &chain, const Expression &lower,
     if (order > 0) throw Failure{ErrorCode::InvalidArgument, "root interval bounds must be ordered"};
     if (!order || chain.front().size() < 2) return 0;
     const auto left = variations(chain, lower, work);
-    const auto right = variations(chain, upper, work);
-    const auto endpoint = sign_at(chain.front(), upper, work) == 0 ? 1U : 0U;
+    bool endpoint = false;
+    const auto right = variations(chain, upper, work, &endpoint);
     if (left < right || left - right < endpoint)
         throw Failure{ErrorCode::InternalInvariant, "negative Sturm root count"};
     return left - right - endpoint;
@@ -359,9 +364,12 @@ std::size_t real_root_count(const Polynomial &polynomial, const Expression &lowe
     return open_count(chain, lower, upper, work);
 }
 
-std::vector<RealRootInterval> isolate_real_roots(const Polynomial &polynomial, Context &context) {
+std::vector<RealRootInterval> isolate_real_roots(const Polynomial &polynomial, Context &context,
+                                                  bool monic_square_free) {
     auto work = work_for(context);
-    auto chain = sturm_chain(polynomial, work);
+    auto chain = monic_square_free ?
+        chain_for(work.copy(polynomial), work.differentiated(polynomial), work) :
+        sturm_chain(polynomial, work);
     if (chain.front().size() < 2) return {};
     work.storage(1);
     const auto data = std::make_shared<const RealRootData>(RealRootData{std::move(chain)});
@@ -373,19 +381,20 @@ std::vector<RealRootInterval> isolate_real_roots(const Polynomial &polynomial, C
     }
     const auto upper = root_bound(values, work);
     const auto lower = take(negate(upper, context));
-    const auto count = open_count(data->chain, lower, upper, work);
+    const auto initial = variations(data->chain, lower, work);
+    const auto count = initial - variations(data->chain, upper, work);
     if (!count) return {};
     work.storage(work.product(count, 3));
     std::vector<RealRootInterval> result;
     result.reserve(count);
-    struct Pending { Expression lower; Expression upper; std::size_t count; };
+    struct Pending { Expression lower; Expression upper; std::size_t count, variations; };
     std::vector<Pending> pending;
-    const auto append = [&](Expression left, Expression right, std::size_t roots) {
+    const auto append = [&](Expression left, Expression right, std::size_t roots, std::size_t changes) {
         if (!roots) return;
         work.storage(work.product(work.sum(pending.size(), 1), 3));
-        pending.push_back({std::move(left), std::move(right), roots});
+        pending.push_back({std::move(left), std::move(right), roots, changes});
     };
-    append(lower, upper, count);
+    append(lower, upper, count, initial);
     while (!pending.empty()) {
         work.step();
         auto current = std::move(pending.back());
@@ -395,15 +404,15 @@ std::vector<RealRootInterval> isolate_real_roots(const Polynomial &polynomial, C
             continue;
         }
         const auto middle = midpoint(current.lower, current.upper, values, work);
-        const auto left = open_count(data->chain, current.lower, middle, work);
-        const auto exact = sign_at(values, middle, work) == 0 ? 1U : 0U;
-        if (left > current.count || current.count - left < exact)
+        bool exact = false;
+        const auto changes = variations(data->chain, middle, work, &exact);
+        const auto through = current.variations - changes;
+        if (through > current.count || through < exact)
             throw Failure{ErrorCode::InternalInvariant, "Sturm subdivision lost a root"};
-        const auto right = current.count - left - exact;
-        // Stack order gives increasing roots without comparing or copying data.
-        append(middle, std::move(current.upper), right);
-        if (exact) append(middle, middle, 1);
-        append(std::move(current.lower), middle, left);
+        // V(a)-V(b) counts (a,b]. The pending intervals exclude both endpoints.
+        append(middle, std::move(current.upper), current.count - through, changes);
+        if (exact) append(middle, middle, 1, changes);
+        append(std::move(current.lower), middle, through - exact, current.variations);
     }
     if (result.size() != count)
         throw Failure{ErrorCode::InternalInvariant, "Sturm isolation lost a root"};

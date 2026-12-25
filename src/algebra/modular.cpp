@@ -1,7 +1,7 @@
 #include <lmcas/modular.hpp>
 #include <lmcas/numbers.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 
 namespace lmcas::algebra {
 namespace detail {
@@ -319,12 +319,13 @@ Outcome<std::optional<std::uint64_t>> next_prime(std::uint64_t after, Context &c
         if (after < 2) return std::optional<std::uint64_t>{2};
         constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
         if (after == maximum) return std::optional<std::uint64_t>{};
+        require(execution.nodes(1));
         auto candidate = after + 1;
         if (candidate % 2 == 0) ++candidate;
         for (;;) {
             require(execution.step());
-            const auto prime = take(numbers::from_unsigned(candidate, context));
-            if (take(numbers::is_prime(prime, context)).verdict() == semantics::Verdict::Proven)
+            const auto prime = take(lmcas::detail::Number::unsigned_integer(candidate, execution));
+            if (take(prime.integer_prime(execution)).value_or(false))
                 return std::optional<std::uint64_t>{candidate};
             if (candidate > maximum - 2) return std::optional<std::uint64_t>{};
             candidate += 2;
