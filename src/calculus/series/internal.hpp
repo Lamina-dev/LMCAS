@@ -4,7 +4,8 @@
 #include <lmcas/calculus.hpp>
 #include <lmcas/rules.hpp>
 
-#include "polynomial_internal.hpp"
+#include "algebra/polynomial_internal.hpp"
+#include "calculus/power_log.hpp"
 
 namespace lmcas::analysis::series_detail {
 using algebra::polynomial_detail::take;
@@ -15,6 +16,7 @@ using semantics::Condition;
 using semantics::Property;
 using semantics::Verdict;
 using Coefficients = std::vector<Expression>;
+void falling_coefficients(Coefficients &a, detail::Execution &execution);
 
 class Work {
 public:
@@ -123,8 +125,30 @@ private:
     std::size_t output_nodes = 0;
 };
 
+/* Consecutive coefficients at zero. Ei, E1 and Ci have a separate log
+ * term, whose argument and branch are checked by the calling germ. */
+class SpecialSeries {
+public:
+    SpecialSeries(Function function, Context &context);
+    Expression next();
+private:
+    Function function_;
+    Context &context_;
+    std::size_t degree_ = 0;
+    Expression weight_;
+    Expression factor_;
+};
+
+/** A real germ in the positive distance coordinate, already scoped by the caller. */
+Outcome<std::optional<semantics::Result>> scale_limit(
+    const Expression &value, const Expression &variable, Context &context);
+std::vector<detail::IntegralOrder> integral_orders(
+    const Expression &density, const Expression &variable, Context &context);
+
 struct Geometric { Expression coefficient; Expression base; };
-std::optional<Geometric> geometric(const Expression &value, const Expression &index, Work &work);
+/* A weighted product may retain an index-dependent coefficient of q^n. */
+std::optional<Geometric> geometric(const Expression &value, const Expression &index, Work &work,
+                                   bool weighted = false);
 std::optional<int> unit_comparison(const Expression &base, Work &work);
 
 struct Alternating { Expression amplitude; bool odd; };

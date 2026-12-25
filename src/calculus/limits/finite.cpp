@@ -1,9 +1,11 @@
-#include "limit_internal.hpp"
+#include "internal.hpp"
+#include "calculus/series/internal.hpp"
+#include <lmcas/expansions.hpp>
 
-#include "expression_internal.hpp"
-#include "semantics_internal.hpp"
-#include "piecewise_internal.hpp"
-#include "scope.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/internal.hpp"
+#include "semantics/piecewise_internal.hpp"
+#include "semantics/scope.hpp"
 #include <lmcas/relations.hpp>
 #include <lmcas/rules.hpp>
 #include <lmcas/algebra.hpp>
@@ -29,7 +31,7 @@ void take(Outcome<void> result) {
 }
 
 struct Undecided {};
-struct MoreTerms {};
+struct MoreTerms { std::optional<Expression> remainder; };
 struct NoLimit {};
 
 /* On a real side t > 0. Terms are t^power * log(t)^logarithms, ordered
@@ -319,6 +321,7 @@ public:
                 if (!regular_gamma(a)) throw Undecided{};
                 break;
             case Function::LogGamma:
+            case Function::E1:
             case Function::Ci:
                 if (query(a, point_.domain == BindingDomain::Real ?
                     Property::Positive : Property::PrincipalLogInterior) != Verdict::Proven) throw Undecided{};
@@ -493,6 +496,20 @@ public:
             case Function::Conjugate:
             case Function::Arg: throw Undecided{};
             case Function::Atan: return inverse_tangent(expand(children[0]));
+            case Function::Erf: case Function::Erfc: case Function::Si:
+            case Function::LambertW: case Function::EllipticK: case Function::EllipticE:
+                return analytic(*value.function(), expand(children[0]), true);
+            case Function::Ei: case Function::E1: case Function::Ci: {
+                auto argument = expand(children[0]);
+                small(argument);
+                if (point_.domain != BindingDomain::Real) throw Undecided{};
+                const auto &[monomial, coefficient] = leading(argument);
+                if (monomial.logarithms || query(coefficient, Property::Positive) != Verdict::Proven)
+                    throw Undecided{};
+                auto log = logarithm(argument);
+                return sum(analytic(*value.function(), std::move(argument), true), log,
+                    *value.function() == Function::E1);
+            }
             case Function::Asin:
             case Function::Acos: throw Undecided{};
             default: throw Undecided{};
@@ -508,7 +525,7 @@ public:
         catch (const Undecided &) {}
         conditions_ = &conditions;
         const auto series = expand(body);
-        if (series.remainder && compare(*series.remainder, zero_) <= 0) throw MoreTerms{};
+        if (series.remainder && compare(*series.remainder, zero_) <= 0) throw MoreTerms{series.remainder};
         AssumptionScope scope(context(), conditions);
         for (const auto &[monomial, coefficient] : series.terms) {
             const auto order = compare(monomial.power, zero_);
@@ -688,7 +705,7 @@ private:
         if (is_zero(coefficient)) return;
         if (series.remainder && compare(monomial.power, *series.remainder) >= 0) return;
         if (compare(monomial.power, cutoff_) >= 0) {
-            truncate(series, cutoff_);
+            truncate(series, monomial.power);
             return;
         }
         const auto found = series.terms.find(monomial);
@@ -994,11 +1011,16 @@ private:
         argument.terms.erase(logarithm);
         return scale(analytic(Function::Exp, std::move(argument)), one_, &exponent);
     }
-    Series analytic(Function function, Series argument) {
+    Series analytic(Function function, Series argument, bool at_zero = false) {
         const auto center = constant_term(argument);
         argument.terms.erase({zero_, 0});
         small(argument);
-        const auto at_center = call(function, center);
+        std::optional<analysis::series_detail::SpecialSeries> special;
+        if (at_zero) {
+            if (!is_zero(center)) throw Undecided{};
+            special.emplace(function, context());
+        }
+        const auto at_center = special ? special->next() : call(function, center);
         Series result(execution_);
         insert(result, {zero_, 0}, at_center);
         if (argument.terms.empty() && !argument.remainder) return result;
@@ -1011,6 +1033,10 @@ private:
             take(execution_.step());
             term = product(term, argument);
             if (reaches(term, bound)) break;
+            if (special) {
+                result = sum(std::move(result), scale(term, special->next()), false);
+                continue;
+            }
             n = arithmetic(Kind::Add, n, one_);
             factorial = arithmetic(Kind::Multiply, factorial, n);
             cycle = (cycle + 1) % 4;
@@ -1066,9 +1092,13 @@ Expression side_limit(const Expression &body, const LimitPoint &point, int side,
         take(execution.step());
         try {
             return Expansion(point, side, cutoff, execution).limit(body, conditions);
-        } catch (const MoreTerms &) {
+        } catch (const MoreTerms &more) {
             conditions.erase(conditions.begin() + previous, conditions.end());
+            // A pole shifts the unknown tail to the left. Recover that
+            // loss in addition to growing the original window.
             cutoff = take(binary(Kind::Add, cutoff, cutoff, execution));
+            if (more.remainder)
+                cutoff = take(binary(Kind::Subtract, cutoff, *more.remainder, execution));
         }
     }
 }
@@ -1117,6 +1147,21 @@ Outcome<std::optional<calculus::LimitResult>> finite_limit(
             if (!conditions.empty()) return std::optional<calculus::LimitResult>{};
             return std::optional<calculus::LimitResult>{calculus::LimitDoesNotExist{}};
         } catch (const Undecided &) {
+            if (point.domain == BindingDomain::Complex) {
+                auto germ = analysis::laurent_series(body, point.variable, point.at, 0, 0, context);
+                if (!germ) return germ.error();
+                if (germ.value() && germ.value()->conditions.empty() &&
+                    germ.value()->singularity == analysis::LaurentSingularity::Pole)
+                    return std::optional<calculus::LimitResult>{calculus::LimitDoesNotExist{}};
+                if (germ.value() && (germ.value()->singularity == analysis::LaurentSingularity::Regular ||
+                    germ.value()->singularity == analysis::LaurentSingularity::Removable)) {
+                    auto &expansion = *germ.value();
+                    const auto kind = expansion.conditions.empty() ? semantics::ResultKind::Value :
+                        semantics::ResultKind::Conditional;
+                    return std::optional<calculus::LimitResult>{Access::result(kind,
+                        std::move(expansion.value), std::move(expansion.conditions))};
+                }
+            }
             return std::optional<calculus::LimitResult>{};
         } catch (const Failure &failure) {
             if (!conditions.empty() && failure.code == ErrorCode::Domain)

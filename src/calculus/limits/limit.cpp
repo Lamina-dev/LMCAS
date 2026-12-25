@@ -1,8 +1,9 @@
-#include "limit_internal.hpp"
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
-#include "integral_internal.hpp"
+#include "internal.hpp"
+#include "algebra/sparse_polynomial.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
+#include "calculus/integration/integral_internal.hpp"
 
 #include <lmcas/rules.hpp>
 
@@ -84,6 +85,104 @@ std::optional<LimitResult> integral_average_limit(
     return LimitResult{Access::result(conditions.empty() ? ResultKind::Value : ResultKind::Conditional,
         product.expression(), std::move(conditions))};
 }
+
+using algebra::sparse_detail::Polynomial;
+using algebra::sparse_detail::SparseWork;
+
+// Graded order puts the lowest homogeneous form at the back. A sum of
+// even monomials of one sign with every pure power dominates ||x||^degree.
+bool definite_form(const Polynomial &polynomial, const Expression &degree, SparseWork &work) {
+    if (work.zero(degree)) return true;
+    const auto negative = polynomial.back().coefficient.number_properties()->signbit;
+    std::size_t pure = 0;
+    for (auto it = polynomial.rbegin(); it != polynomial.rend(); ++it) {
+        if (work.compare(work.degree(it->powers), degree)) break;
+        if (it->coefficient.number_properties()->signbit != negative) return false;
+        std::size_t active = 0;
+        for (std::size_t i = 0; i < it->powers.size(); ++i) {
+            if (work.zero(it->powers, i)) continue;
+            const auto power = work.power_at(it->powers, i);
+            if (!take(numbers::trailing_zeros(power, work.context()))) return false;
+            ++active;
+        }
+        if (active == 1) ++pure;
+    }
+    return pure == polynomial.back().powers.size();
+}
+
+std::optional<LimitResult> homogeneous_limit(
+    const Polynomial &numerator, const Polynomial &denominator, SparseWork &work) {
+    const auto value = [](Expression result) -> LimitResult {
+        return Access::result(ResultKind::Value, std::move(result), {});
+    };
+    auto &context = work.context();
+    const auto degree = work.degree(denominator.back().powers);
+    if (numerator.empty()) return value(take(integer(0, context)));
+    const auto order = work.degree(numerator.back().powers);
+    const auto comparison = work.compare(order, degree);
+    if (comparison > 0) {
+        if (definite_form(denominator, degree, work)) return value(take(integer(0, context)));
+        return std::nullopt;
+    }
+    if (comparison < 0) {
+        if (!definite_form(denominator, degree, work) || !definite_form(numerator, order, work))
+            return std::nullopt;
+        const auto negative = numerator.back().coefficient.number_properties()->signbit !=
+            denominator.back().coefficient.number_properties()->signbit;
+        return value(take(infinity(negative ? InfinitySign::Negative : InfinitySign::Positive, context)));
+    }
+    // Equal orders require proportional leading forms on the open set of
+    // directions where the denominator's leading form is nonzero.
+    const auto ratio = take(divide(numerator.back().coefficient, denominator.back().coefficient, context));
+    auto a = numerator.rbegin(), b = denominator.rbegin();
+    const auto leading = [&](auto it, auto end) {
+        return it != end && !work.compare(work.degree(it->powers), degree);
+    };
+    for (; leading(a, numerator.rend()); ++a, ++b) {
+        if (!leading(b, denominator.rend()) || work.compare(a->powers, b->powers) ||
+            work.compare(a->coefficient, take(multiply(ratio, b->coefficient, context))))
+            return LimitResult{LimitDoesNotExist{}};
+    }
+    if (leading(b, denominator.rend())) return LimitResult{LimitDoesNotExist{}};
+    if ((a == numerator.rend() && b == denominator.rend()) || definite_form(denominator, degree, work))
+        return value(ratio);
+    return std::nullopt;
+}
+
+std::optional<LimitResult> conflicting_paths(
+    const Expression &body, const std::vector<Expression> &variables, Execution &execution) {
+    auto &context = execution.context();
+    const auto t = take(detail::fresh_variable("__path", {&body}, execution));
+    const auto zero = take(integer(0, context));
+    std::optional<Expression> previous;
+    std::vector<Rule> rules;
+    rules.reserve(variables.size());
+    // Agreement along any finite collection of lines cannot prove convergence.
+    for (std::size_t axis = 0; axis <= variables.size(); ++axis) {
+        take(execution.step());
+        rules.clear();
+        for (std::size_t i = 0; i < variables.size(); ++i)
+            rules.push_back(take(rule(variables[i], axis == variables.size() || axis == i ? t : zero, context)));
+        try {
+            const auto path = take(substitute(body, rules, context));
+            const auto answer = take(calculus::limit(take(lmcas::limit(path,
+                {t, zero, BindingDomain::Real, LimitDirection::Both}, context)), context));
+            const auto *result = std::get_if<Result>(&answer);
+            if (!result) return LimitResult{LimitDoesNotExist{}};
+            if (result->kind() != ResultKind::Value || !result->conditions().empty()) continue;
+            if (previous) {
+                const auto equal = take(detail::numeric_identity(*previous, result->expression(), execution));
+                if (equal && !*equal) return LimitResult{LimitDoesNotExist{}};
+            } else {
+                previous = result->expression();
+            }
+        } catch (const Failure &failure) {
+            // An entire line can be outside the domain of a quotient.
+            if (failure.code != ErrorCode::Domain) throw;
+        }
+    }
+    return std::nullopt;
+}
 } // namespace
 
 Outcome<LimitResult> limit(Expression input, Context &context) {
@@ -149,6 +248,50 @@ Outcome<LimitResult> limit(Expression input, Context &context) {
             }
             if (result && finished(*result, local, execution)) return std::move(*result);
             return LimitResult{Access::result(ResultKind::Unevaluated, std::move(input), {})};
+        } catch (const Failure &failure) { return failure; }
+    });
+}
+
+Outcome<std::optional<LimitResult>> joint_limit(Expression value,
+    const std::vector<Expression> &variables, const std::vector<Expression> &point, Context &context) {
+    return detail::guarded([&]() -> Outcome<std::optional<LimitResult>> {
+        try {
+            Execution execution(context);
+            take(detail::measure(value, execution));
+            if (variables.empty() || point.size() != variables.size() ||
+                (value.shape() && value.shape()->kind != ShapeKind::Scalar))
+                return Failure{ErrorCode::InvalidArgument, "joint limit requires a scalar and matching coordinates"};
+            SparseWork work(variables, algebra::MonomialOrder::GradedLex, context);
+            std::vector<Rule> shift;
+            for (std::size_t i = 0; i < point.size(); ++i) {
+                take(detail::measure(point[i], execution));
+                const auto number = point[i].number_properties();
+                if (!number || point[i].precision() || !number->finite || !(variables[i].shape() == Shape{}))
+                    return std::optional<LimitResult>{};
+                if (!number->zero)
+                    shift.push_back(take(rule(variables[i], take(add(variables[i], point[i], context)), context)));
+            }
+            if (value.precision()) return std::optional<LimitResult>{};
+            const auto evaluate = [&](const auto &self, std::size_t i) -> std::optional<LimitResult> {
+                detail::Recursion recursion(execution);
+                if (!recursion) throw recursion.error();
+                if (i < variables.size()) {
+                    detail::AssumptionScope coordinate(context, variables[i], BindingDomain::Real);
+                    return self(self, i + 1);
+                }
+                if (!shift.empty()) value = take(substitute(value, shift, context));
+                const bool quotient = value.kind() == ExpressionKind::Divide;
+                try {
+                    const auto denominator = work.input(quotient ? take(value.child(1)) : take(integer(1, context)));
+                    if (denominator.empty()) throw Failure{ErrorCode::Domain, "zero polynomial denominator"};
+                    const auto numerator = work.input(quotient ? take(value.child(0)) : value);
+                    if (auto result = homogeneous_limit(numerator, denominator, work)) return result;
+                } catch (const algebra::sparse_detail::Unsupported &) {
+                    // Nonpolynomial restrictions may still have exact one-variable limits.
+                }
+                return conflicting_paths(value, variables, execution);
+            };
+            return evaluate(evaluate, 0);
         } catch (const Failure &failure) { return failure; }
     });
 }

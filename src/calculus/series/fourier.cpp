@@ -1,7 +1,7 @@
 #include <lmcas/expansions.hpp>
 
-#include "series_internal.hpp"
-#include "semantics_internal.hpp"
+#include "internal.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::analysis {
 namespace {
@@ -72,6 +72,66 @@ Result finish(Expression value, Work &work) {
     return semantics::detail::SemanticAccess::result(kind, std::move(value), std::move(work.conditions));
 }
 } // namespace
+
+Outcome<std::optional<FourierCoefficients>> fourier_coefficients(
+    Expression value, Expression variable, Expression period, Expression index, Context &context) {
+    return recognized<FourierCoefficients>([&] {
+        Work work(context);
+        work.input(value);
+        work.variable(variable);
+        work.input(period);
+        work.variable(index);
+        if (work.same(index, variable) || work.depends(period, variable) ||
+            work.depends(period, index) || work.depends(value, index))
+            throw Failure{ErrorCode::InvalidArgument, "Fourier coordinates must be independent"};
+        if (period.precision() || value.precision()) throw Unsupported{};
+        work.require(period, Property::Finite);
+        work.require(period, Property::Positive);
+        work.require(index, Property::PositiveInteger);
+        auto polynomial = [&] {
+            detail::AssumptionScope binding(context, variable, BindingDomain::Real);
+            return take(algebra::coefficients(value, variable, algebra::CoefficientDomain::Symbolic, context));
+        }();
+        if (!polynomial || !polynomial->conditions.empty()) throw Unsupported{};
+        for (const auto &c : polynomial->coefficients) work.require(c, Property::Real);
+
+        const auto two = take(integer(2, context));
+        const auto half = work.arithmetic(Kind::Divide, period, two);
+        const auto pi = take(apply(Function::Acos, work.negative(work.one), context));
+        const auto frequency = work.arithmetic(Kind::Multiply, pi, index);
+        const auto jump = work.arithmetic(Kind::Multiply, work.negative(two),
+            work.arithmetic(Kind::Power, work.negative(work.one), index));
+        auto mean = work.zero, cosine = work.zero, sine = work.zero, endpoint = work.zero;
+        auto moment = work.zero, scale = work.one;
+        for (std::size_t j = 0; j < polynomial->coefficients.size(); ++j) {
+            work.step();
+            // On [-1,1] integration by parts alternates cosine and sine
+            // moments. Only odd powers contribute a boundary jump.
+            if (j) {
+                auto term = work.arithmetic(Kind::Multiply, take(numbers::from_unsigned(j, context)), moment);
+                moment = work.arithmetic(Kind::Divide, j % 2 ?
+                    work.arithmetic(Kind::Add, jump, term) : work.negative(term), frequency);
+                scale = work.arithmetic(Kind::Multiply, scale, half);
+            }
+            const auto c = work.coefficient_product(Kind::Multiply, polynomial->coefficients[j], scale);
+            if (work.is_zero(c)) continue;
+            auto &harmonic = j % 2 ? sine : cosine;
+            harmonic = work.arithmetic(Kind::Add, harmonic, work.arithmetic(Kind::Multiply, c, moment));
+            if (j % 2 == 0) {
+                mean = work.arithmetic(Kind::Add, mean,
+                    work.arithmetic(Kind::Divide, c, take(numbers::from_unsigned(j + 1, context))));
+                endpoint = work.arithmetic(Kind::Add, endpoint, c);
+            }
+        }
+        work.output(mean);
+        work.output(cosine);
+        work.output(sine);
+        work.output(endpoint);
+        work.finish();
+        return FourierCoefficients{std::move(mean), std::move(cosine), std::move(sine),
+            std::move(endpoint), std::move(work.conditions)};
+    });
+}
 
 Outcome<std::optional<Result>> fourier_series(Expression value, Expression variable,
     Expression period, std::size_t harmonics, Context &context) {

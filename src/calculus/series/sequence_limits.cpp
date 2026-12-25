@@ -1,7 +1,10 @@
 #include <lmcas/series.hpp>
+#include <lmcas/linear_algebra.hpp>
+#include <algorithm>
 
-#include "series_internal.hpp"
-#include "limit_internal.hpp"
+#include "internal.hpp"
+#include "calculus/gosper.hpp"
+#include "calculus/limits/internal.hpp"
 
 namespace lmcas::analysis {
 namespace series_detail {
@@ -200,6 +203,117 @@ Outcome<std::optional<SequenceLimit>> extreme(
     });
 }
 } // namespace
+
+Outcome<std::optional<RecurrenceSolution>> linear_recurrence(
+    const std::vector<Expression> &coefficients, Expression forcing, const std::vector<Expression> &initial,
+    Expression first, Expression index, Context &context) {
+    return recognized<RecurrenceSolution>([&] {
+        Work work(context);
+        work.variable(index);
+        work.coefficients(coefficients);
+        work.coefficients(initial);
+        work.input(first);
+        work.input(forcing);
+        if (initial.empty() || initial.size() != coefficients.size())
+            throw Failure{ErrorCode::InvalidArgument, "recurrence needs one initial value per lag"};
+        const auto constant = [&](const Expression &value) {
+            if (work.depends(value, index))
+                throw Failure{ErrorCode::InvalidArgument, "recurrence data depend on the index"};
+            if (value.precision()) throw Unsupported{};
+            work.require(value, Property::Finite);
+        };
+        constant(first);
+        for (const auto &value : initial) constant(value);
+        const auto dependent = [&](const Expression &value) { return work.depends(value, index); };
+        const bool variable = dependent(forcing) || std::any_of(coefficients.begin(), coefficients.end(), dependent);
+        if (!variable) {
+            constant(forcing);
+            for (const auto &value : coefficients) constant(value);
+        }
+        work.require(first, Property::Integer);
+        const auto n = work.arithmetic(Kind::Subtract, index, first);
+        work.require(n, Property::Natural);
+        detail::AssumptionScope premises(context, work.conditions);
+        auto result = variable
+            ? calculus::rational_recurrence(coefficients, forcing, initial, first, index, context)
+            : companion_recurrence(coefficients, forcing, initial, n, index, context);
+        work.output(result.value);
+        if (result.limit) work.output(*result.limit);
+        work.finish();
+        result.conditions = std::move(work.conditions);
+        return result;
+    });
+}
+
+RecurrenceSolution series_detail::companion_recurrence(const Coefficients &coefficients,
+    const Expression &forcing, const Coefficients &initial, const Expression &n,
+    const Expression &index, Context &context) {
+    Work work(context);
+
+    // Shift by the equilibrium when it exists. Otherwise a final constant
+    // coordinate carries the forcing through the same companion power.
+    const auto order = coefficients.size();
+    auto fixed = work.zero;
+    bool affine = !work.is_zero(forcing);
+    if (affine) {
+        auto delta = work.one;
+        for (const auto &a : coefficients) delta = work.arithmetic(Kind::Subtract, delta, a);
+        if (work.query(delta, Property::Nonzero) == Verdict::Proven) {
+            fixed = work.arithmetic(Kind::Divide, forcing, delta);
+            affine = false;
+        }
+    }
+    const auto size = order + affine;
+    if (size > work.execution.limits().max_expansion_terms / size)
+        throw Failure{ErrorCode::ResourceLimit, "recurrence matrix exceeds the expansion budget"};
+    work.storage(size * size);
+    Coefficients entries(size * size, work.zero);
+    for (std::size_t i = 0; i + 1 < order; ++i) entries[i * size + i + 1] = work.one;
+    std::reverse_copy(coefficients.begin(), coefficients.end(), entries.begin() + (order - 1) * size);
+    if (affine) {
+        entries[order * size - 1] = forcing;
+        entries.back() = work.one;
+    }
+    const auto companion = take(matrix(size, size, std::move(entries), context));
+    auto power = take(linear_algebra::natural_power(companion, n, context));
+    if (!power) throw Unsupported{};
+    auto value = affine ? take(power->child(order)) : fixed;
+    for (std::size_t i = 0; i < order; ++i) {
+        work.step();
+        auto offset = work.arithmetic(Kind::Subtract, initial[i], fixed);
+        if (!work.is_zero(offset))
+            value = work.arithmetic(Kind::Add, value, work.coefficient_product(Kind::Multiply,
+                take(power->child(i)), std::move(offset)));
+    }
+
+    std::optional<Expression> limit;
+    if (!work.depends(value, index)) limit = value;
+    else if (!affine && order == 1) {
+        if (unit_comparison(coefficients.front(), work) == -1) limit = fixed;
+    } else if (!affine) {
+        auto spectrum = take(linear_algebra::eigenvalues(companion, context));
+        bool stable = spectrum.has_value(), unit = false;
+        for (std::size_t i = 0; stable && i < order; ++i) {
+            const auto root = take(spectrum->child(i));
+            if (!unit && work.same(root, work.one)) unit = true;
+            else stable = unit_comparison(root, work) == -1;
+        }
+        if (stable && !unit) limit = fixed;
+        if (stable && unit) {
+            // The left eigenvector of a simple unit root preserves its
+            // weighted sum of the state as all other modes decay.
+            auto weight = work.one, total = work.zero, sum = work.zero;
+            for (std::size_t i = 0; i < order; ++i) {
+                total = work.arithmetic(Kind::Add, total, weight);
+                sum = work.arithmetic(Kind::Add, sum,
+                    work.arithmetic(Kind::Multiply, weight, initial[order - i - 1]));
+                weight = work.arithmetic(Kind::Subtract, weight, coefficients[i]);
+            }
+            limit = work.arithmetic(Kind::Divide, sum, total);
+        }
+    }
+    return {std::move(value), std::move(limit), {}};
+}
 
 Outcome<std::optional<SequenceLimit>> lim_sup(Expression term, Expression index, Context &context) {
     return extreme(std::move(term), std::move(index), true, context);

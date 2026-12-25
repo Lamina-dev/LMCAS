@@ -1,6 +1,6 @@
 #include <lmcas/series.hpp>
 
-#include "series_internal.hpp"
+#include "internal.hpp"
 
 namespace lmcas::analysis {
 namespace {
@@ -134,6 +134,115 @@ Outcome<std::vector<Expression>> compose_series(
 Outcome<std::vector<Expression>> compose_series(
     const std::vector<Expression> &f, const std::vector<Expression> &g, Context &context) {
     return compose(f, g, std::nullopt, context);
+}
+
+namespace {
+Expression product_range(std::size_t first, std::size_t last, Work &work) {
+    detail::Recursion recursion(work.execution);
+    if (!recursion) throw recursion.error();
+    if (first == last) return take(numbers::from_unsigned(first, work.context()));
+    const auto middle = first + (last - first) / 2;
+    return take(multiply(product_range(first, middle, work),
+        product_range(middle + 1, last, work), work.context()));
+}
+
+// For f = ax + bx^(d+1), Lagrange inversion leaves one binomial term.
+// Advance the Fuss-Catalan factor by a ratio of balanced integer products.
+void revert_binomial(const Coefficients &f, std::size_t d, Coefficients &result, Work &work) {
+    const auto exponent = take(numbers::from_unsigned(d + 1, work.context()));
+    const auto scale = work.arithmetic(Kind::Multiply, work.negative(f[d + 1]),
+        work.arithmetic(Kind::Power, result[1], exponent));
+    auto factor = work.one;
+    auto power = result[1];
+    for (std::size_t k = d + 1, r = 1; k < result.size(); k += d, ++r) {
+        work.step();
+        if (r > 1) {
+            const auto top = k + r - 1;
+            const auto numerator = product_range(top - d, top, work);
+            const auto denominator = take(multiply(take(numbers::from_unsigned(r, work.context())),
+                product_range(k - d + 1, k, work), work.context()));
+            factor = take(divide(take(multiply(factor, numerator, work.context())), denominator, work.context()));
+        }
+        power = work.coefficient_product(Kind::Multiply, power, scale);
+        result[k] = work.coefficient_product(Kind::Multiply, power, factor);
+    }
+}
+
+// Lagrange's [x^k]g = [x^(k-1)](x/f)^k / k. Group powers in square-root
+// blocks (Johansson); between full convolutions only one diagonal is needed.
+void revert_dense(const Coefficients &f, Coefficients &result, Work &work) {
+    const auto n = result.size() - 1;
+    std::size_t block = 1;
+    while (block < n / block) ++block;
+    work.storage(block);
+    std::vector<Coefficients> powers;
+    powers.reserve(block);
+    auto &unit = powers.emplace_back(n, work.zero);
+    unit[0] = result[1];
+    for (std::size_t k = 1; k < n; ++k) {
+        auto sum = work.zero;
+        for (std::size_t j = 1; j <= k && j + 1 < f.size(); ++j) {
+            work.step();
+            sum = work.arithmetic(Kind::Add, sum, work.arithmetic(Kind::Multiply, f[j + 1], unit[k - j]));
+        }
+        unit[k] = work.arithmetic(Kind::Divide, work.negative(sum), f[1]);
+    }
+    for (std::size_t j = 1; j < block; ++j)
+        powers.push_back(convolution(powers.back(), unit, n, work));
+    Coefficients giant;
+    for (std::size_t start = 0; start < n; start += block) {
+        for (std::size_t j = 0; j < block && start + j < n; ++j) {
+            const auto degree = start + j;
+            if (!degree) continue;
+            auto coefficient = powers[j][degree];
+            if (start) {
+                const auto &high = start == block ? powers.back() : giant;
+                coefficient = work.zero;
+                for (std::size_t i = 0; i <= degree; ++i) {
+                    work.step();
+                    coefficient = work.arithmetic(Kind::Add, coefficient,
+                        work.arithmetic(Kind::Multiply, high[i], powers[j][degree - i]));
+                }
+            }
+            result[degree + 1] = work.arithmetic(Kind::Divide, coefficient,
+                take(numbers::from_unsigned(degree + 1, work.context())));
+        }
+        if (start && start + block < n)
+            giant = convolution(start == block ? powers.back() : giant, powers.back(), n, work);
+    }
+}
+} // namespace
+
+Outcome<algebra::PolynomialCoefficients> revert_series(
+    const std::vector<Expression> &f, std::size_t order, Context &context) {
+    return detail::guarded([&]() -> Outcome<algebra::PolynomialCoefficients> {
+        try {
+            Work work(context);
+            order_check(order, work);
+            work.coefficients(f);
+            if (f.size() < 2 || !work.is_zero(f.front()))
+                throw Failure{ErrorCode::Domain, "series reversion requires f(0) = 0 and a linear term"};
+            for (const auto &value : f) work.require(value, Property::Finite);
+            work.require(f[1], Property::Nonzero);
+            Coefficients result(order, work.zero);
+            if (order > 1) result[1] = work.arithmetic(Kind::Divide, work.one, f[1]);
+            const auto count = std::min(f.size(), order);
+            const auto first = valuation(f, 2, work);
+            if (first < count) {
+                if (valuation(f, first + 1, work) >= count)
+                    revert_binomial(f, first - 1, result, work);
+                else
+                    revert_dense(f, result, work);
+            }
+            work.finish();
+            return algebra::PolynomialCoefficients{finish(std::move(result), work), std::move(work.conditions)};
+        } catch (const Failure &failure) { return failure; }
+    });
+}
+
+Outcome<algebra::PolynomialCoefficients> revert_series(
+    const std::vector<Expression> &f, Context &context) {
+    return revert_series(f, f.size(), context);
 }
 
 } // namespace lmcas::analysis
