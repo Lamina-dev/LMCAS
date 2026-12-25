@@ -15,6 +15,9 @@ def main():
     if sp.__version__ != "1.14.0" or mp.__version__ != "1.3.0":
         raise ValueError("requires sympy==1.14.0 and mpmath==1.3.0")
     row = json.load(sys.stdin)
+    if row["case"].startswith(("dag_", "shape_")):
+        print(json.dumps({"status": "UNRESOLVED", "reason": "generated workload has no expanded text"}))
+        return 0
     variable = sp.Symbol(row["variable"], real=True)
     parameter = sp.Symbol("a", positive=True) if row["positive_parameter"] else sp.Symbol("a", real=True)
     relations = {"eq": sp.Eq, "ne": sp.Ne, "lt": sp.Lt, "le": sp.Le, "gt": sp.Gt, "ge": sp.Ge}

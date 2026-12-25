@@ -48,6 +48,22 @@ def main():
         fixture.write_text('import json\nprint(json.dumps(dict(phase="production",case="fixture",status="VALUE",repetition=0)))\n')
         succeeded = subprocess.run(command, capture_output=True, text=True, check=False)
         assert succeeded.returncode == 0, succeeded.stderr
+        fixture.write_text('import json,sys,time\n'
+            'case=sys.argv[sys.argv.index("--case")+1]\n'
+            'print(json.dumps(dict(phase="stage",stage="basis",case=case,status="VALUE",repetition=0)),flush=True)\n'
+            'if case=="fixture":\n'
+            '    print("{",end="",flush=True)\n'
+            '    time.sleep(10)\n'
+            'print(json.dumps(dict(phase="production",case=case,status="VALUE",repetition=0)))\n')
+        limited = subprocess.run(command + ["--timeout", "1", "--case", "other", "--jobs", "2"],
+            capture_output=True, text=True, check=False, timeout=6)
+        assert limited.returncode == 124, (limited.stdout, limited.stderr)
+        rows = [json.loads(line) for line in limited.stdout.splitlines()]
+        assert [row["phase"] for row in rows] == ["process", "stage", "process", "stage", "production"], rows
+        assert rows[0]["status"] == "TIMEOUT" and rows[0]["timeout_seconds"] == 1, rows
+        assert rows[1]["case"] == "fixture" and rows[1]["stage"] == "basis", rows
+        assert not rows[2]["timed_out"] and rows[-1]["case"] == "other", rows
+        fixture.write_text('import json\nprint(json.dumps(dict(phase="production",case="fixture",status="VALUE",repetition=0)))\n')
         verifier = pathlib.Path(directory) / "verifier.py"
         verifier.write_text('import json,sys\njson.load(sys.stdin)\nprint(json.dumps(dict(status="MISMATCH")))\nsys.exit(9)\n')
         verified = subprocess.run(command + ["--verify-command-json", json.dumps([sys.executable, str(verifier)])],

@@ -67,9 +67,10 @@ jobs:
             flags+=(-DCMAKE_OSX_ARCHITECTURES="$ARCH" -DCMAKE_OTOOL="$(xcrun --find otool)"
                     -DCMAKE_INSTALL_NAME_TOOL="$(xcrun --find install_name_tool)")
           fi
-          cmake --preset strict-debug -B build/ci -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-            -DLMMP_ASM=${{ matrix.asm }} -DLMCAS_KERNEL_BUILD_SHARED="$SHARED" \
-            -DLMMC_DECIMAL_BUILD_SHARED="$SHARED" -DLMMC_NUMERIC_BUILD_SHARED="$SHARED" "${flags[@]}"
+          flags+=(-DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DLMMP_ASM=${{ matrix.asm }}
+                  -DLMMC_DECIMAL_BUILD_SHARED="$SHARED" -DLMMC_NUMERIC_BUILD_SHARED="$SHARED")
+          cmake --preset strict-debug -B build/ci -DLMCAS_KERNEL_BUILD_SHARED="$SHARED" "${flags[@]}"
+          cmake -S "$LMMC" --preset strict-debug -B build/lmmc -DBUILD_TESTING=OFF -DLMMC_BUILD_TESTS=OFF "${flags[@]}"
       - name: Build
         run: cmake --build build/ci
       - name: Build libmpdec
@@ -82,12 +83,10 @@ jobs:
           echo "LMMC_DECIMAL_REFERENCE_LIBRARY=$ref" >> "$env_file"
       - name: Test
         run: ctest --test-dir build/ci --output-on-failure --no-tests=error --timeout 0
-      - name: Test installed libraries
-        run: |
-          args=()
-          if [[ -n $ARCH ]]; then args+=(--arch "$ARCH"); fi
-          python3 "$LMMC/cmake/check_package.py" --project kernel --config "$BUILD_TYPE" \
-            --build-dir build/ci --work-dir "$RUNNER_TEMP/check" "${args[@]}"
+      - name: Test installed LMMC libraries
+        run: >-
+          python3 "$LMMC/cmake/check_package.py" --project numeric --config "$BUILD_TYPE" --arch "$ARCH"
+          --build-dir build/lmmc --work-dir "$RUNNER_TEMP/check"
 
   packages:
     name: Install ${{ matrix.project }}
@@ -95,16 +94,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [kernel, numeric, decimal]
+        project: [numeric, decimal]
     steps:
       - *checkout
       - name: Configure
         run: |
           src="$LMMC/src/${{ matrix.project }}"
-          if [[ ${{ matrix.project }} == kernel ]]; then src=.; fi
           cmake -S "$src" -B build/package -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF -DCMAKE_INSTALL_LIBDIR=lib -DLMMP_ASM=AUTO \
-            -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON -DLMCAS_KERNEL_WARNINGS_AS_ERRORS=ON
+            -DBUILD_TESTING=OFF -DLMMC_BUILD_TESTS=OFF -DCMAKE_INSTALL_LIBDIR=lib -DLMMP_ASM=AUTO \
+            -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMC_NUMERIC_WARNINGS_AS_ERRORS=ON
       - name: Build and test from a relocated prefix
         run: >-
           python3 "$LMMC/cmake/check_package.py" --project ${{ matrix.project }} --config Release
@@ -193,7 +191,7 @@ jobs:
           flags=()
           if [[ -f build/dectest.zip ]]; then flags+=(-DLMMC_DECIMAL_DECTEST_ARCHIVE="$PWD/build/dectest.zip"); fi
           cmake -S "$LMMC/src/decimal" -B build/decimal -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-            -DBUILD_TESTING=ON -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=GENERIC "${flags[@]}"
+            -DBUILD_TESTING=ON -DLMMC_BUILD_TESTS=ON -DLMMC_DECIMAL_WARNINGS_AS_ERRORS=ON -DLMMP_ASM=GENERIC "${flags[@]}"
       - name: Build
         run: cmake --build build/decimal
       - name: Test

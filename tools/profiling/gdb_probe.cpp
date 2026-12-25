@@ -1,6 +1,6 @@
 #include <lmcas/text.hpp>
 #include <lmcas/semantics.hpp>
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 
 namespace lmcas {
 void profile_stop(const Expression &value, const detail::Number &number,

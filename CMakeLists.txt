@@ -2,8 +2,10 @@ cmake_minimum_required(VERSION 3.26)
 project(LMCAS LANGUAGES C CXX)
 
 include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
-option(BUILD_TESTING "Build SDK tests" OFF)
+option(BUILD_TESTING "Build tests" OFF)
+option(LMCAS_BUILD_TESTS "Build kernel tests" ${PROJECT_IS_TOP_LEVEL})
+option(LMCAS_BUILD_CLI "Build the kernel command line tool" ${PROJECT_IS_TOP_LEVEL})
+option(LMCAS_BUILD_MIGRATION_TOOLS "Build the offline migration tool" ${PROJECT_IS_TOP_LEVEL})
 include(CTest)
 configure_file(Doxyfile.in Doxyfile @ONLY)
 option(LMCAS_KERNEL_BUILD_SHARED "Build the shared CAS kernel" ON)
@@ -16,47 +18,62 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib")
 add_subdirectory(LMMC)
 
-set(_kernel_sources src/context.cpp src/number.cpp src/expression.cpp src/parse.cpp src/codec.cpp
-    src/binary64.cpp src/nary_arithmetic.cpp
-    src/functions.cpp src/functions_circular.cpp src/functions_special.cpp src/functions_numeric.cpp
-    src/rounding.cpp src/semantics.cpp src/rules.cpp src/integral.cpp src/integral_transform.cpp
-    src/calculus_differentials.cpp src/calculus_inverse.cpp src/limit.cpp src/limit_finite.cpp src/limit_escape.cpp
-    src/calculus_continuity.cpp src/calculus_asymptotes.cpp src/calculus_antiderivative.cpp src/calculus_evaluate.cpp
-    src/summation.cpp
-    src/series_arithmetic.cpp src/series_convergence.cpp src/series_sequence_limits.cpp
-    src/series_laurent.cpp src/series_asymptotic.cpp src/series_fourier.cpp
-    src/transform_support.cpp src/transform_laplace.cpp src/transform_inverse_laplace.cpp
-    src/transform_fourier.cpp src/transform_convolution.cpp src/transform_z.cpp
-    src/complex_analysis.cpp src/complex_forms.cpp
-    src/geometry_affine.cpp src/differential_geometry.cpp
-    src/geometry_surface.cpp
-    src/integral_domain.cpp
-    src/geometric_calculus.cpp src/vector_integrals.cpp
-    src/polynomial_resultant.cpp
-    src/algebraic_arithmetic.cpp
-    src/polynomial_system.cpp src/extrema.cpp
-    src/ode_linear.cpp src/ode_reduction.cpp src/ode_system.cpp src/number_ode.cpp
-    src/number_calculus.cpp src/numeric_roots.cpp src/numeric_root_search.cpp
-    src/numeric_fft.cpp src/numeric_interpolation.cpp
-    src/number_optimization.cpp
-    src/number_statistics.cpp src/statistics_exact.cpp src/random.cpp
-    src/numeric_linear_algebra.cpp src/tensor.cpp
-    src/sparse.cpp src/sparse_arithmetic.cpp src/sparse_solve.cpp src/sparse_numeric.cpp
-    src/ode_first_order.cpp src/ode_integrating_factor.cpp src/ode_classification.cpp src/real_primitive.cpp
-    src/real_primitive_elementary.cpp src/real_primitive_rational.cpp
-    src/numbers.cpp src/remainder.cpp src/scalar_tasks.cpp src/expand.cpp src/differentiation.cpp
-    src/modular.cpp src/linear_algebra.cpp
-    src/algebra_tasks.cpp src/equivalence_profiles.cpp
-    src/parametric_system.cpp src/parametric_roots.cpp
-    src/semantic_properties.cpp src/semantic_assumptions.cpp
-    src/semantic_periodicity.cpp src/assumption_scopes.cpp src/assumption_codec.cpp
-    src/rational.cpp src/polynomial.cpp src/factorization.cpp src/ideals.cpp src/multivariate.cpp
-    src/multivariate_gcd.cpp src/algebraization.cpp src/factor_polynomial.cpp
-    src/algebraic.cpp src/algebraic_reduce.cpp src/root_real.cpp src/root_complex.cpp
-    src/solve_polynomial.cpp src/multivariate_factor.cpp src/collections.cpp src/expression_order.cpp
-    src/transcendental_factor.cpp src/solve_transcendental.cpp
-    src/sets.cpp src/real_order.cpp src/inequalities.cpp src/number_domains.cpp src/parametric_inequalities.cpp
-    src/relations.cpp src/units.cpp src/quantity.cpp src/geometry_vectors.cpp src/aggregate.cpp src/piecewise.cpp)
+set(_kernel_sources
+    src/core/aggregate.cpp src/core/collections.cpp src/core/context.cpp src/core/expression.cpp
+    src/core/expression_order.cpp src/core/functions.cpp src/core/nary_arithmetic.cpp src/core/number.cpp
+    src/core/numbers.cpp src/core/remainder.cpp src/core/scalar_tasks.cpp
+    src/parsing/codec.cpp src/parsing/parse.cpp
+    src/numeric/binary64.cpp src/numeric/fft.cpp src/numeric/functions_circular.cpp
+    src/numeric/functions_numeric.cpp src/numeric/functions_special.cpp src/numeric/interpolation.cpp
+    src/numeric/optimization.cpp src/numeric/root_search.cpp src/numeric/roots.cpp src/numeric/rounding.cpp
+    src/semantics/api.cpp src/semantics/assumption_codec.cpp src/semantics/assumption_scopes.cpp
+    src/semantics/assumptions.cpp src/semantics/bindings.cpp src/semantics/calls.cpp
+    src/semantics/domain.cpp src/semantics/equivalence.cpp src/semantics/equivalence_profiles.cpp
+    src/semantics/facts.cpp src/semantics/inference.cpp src/semantics/logarithms.cpp
+    src/semantics/normalization.cpp src/semantics/number_domains.cpp src/semantics/periodicity.cpp
+    src/semantics/piecewise.cpp src/semantics/properties.cpp src/semantics/radicals.cpp
+    src/semantics/real_order.cpp src/semantics/reasoning.cpp src/semantics/relations.cpp
+    src/semantics/rewrite.cpp src/semantics/rules.cpp src/semantics/sets.cpp src/semantics/trigonometry.cpp
+    src/calculus/integration/algebraic.cpp src/calculus/integration/antiderivative.cpp
+    src/calculus/integration/differential.cpp src/calculus/integration/elementary.cpp
+    src/calculus/integration/exponential.cpp src/calculus/integration/hermite.cpp
+    src/calculus/integration/integral.cpp src/calculus/integration/integral_domain.cpp
+    src/calculus/integration/integral_interval.cpp src/calculus/integration/primitive.cpp
+    src/calculus/integration/rational.cpp
+    src/transforms/convolution.cpp src/transforms/fourier.cpp
+    src/transforms/inverse_laplace.cpp src/transforms/laplace.cpp src/transforms/support.cpp
+    src/transforms/z.cpp
+    src/calculus/asymptotes.cpp src/calculus/complex_analysis.cpp src/calculus/continuity.cpp
+    src/calculus/differentials.cpp src/calculus/differentiation.cpp src/calculus/evaluate.cpp
+    src/calculus/extrema.cpp src/calculus/inverse.cpp src/calculus/numeric.cpp src/calculus/summation.cpp
+    src/calculus/gosper.cpp src/calculus/zeilberger.cpp
+    src/calculus/limits/finite.cpp src/calculus/limits/infinity.cpp src/calculus/limits/limit.cpp
+    src/calculus/series/arithmetic.cpp src/calculus/series/asymptotic.cpp
+    src/calculus/series/convergence.cpp src/calculus/series/fourier.cpp src/calculus/series/laurent.cpp
+    src/calculus/series/puiseux.cpp src/calculus/series/sequence_limits.cpp
+    src/algebra/algebraic.cpp src/algebra/algebraic_arithmetic.cpp src/algebra/algebraic_reduce.cpp
+    src/algebra/algebraization.cpp src/algebra/complex_forms.cpp src/algebra/expand.cpp
+    src/algebra/factor_polynomial.cpp src/algebra/factorization.cpp src/algebra/ideal_f4.cpp
+    src/algebra/ideal_f5.cpp src/algebra/ideal_modular.cpp src/algebra/ideals.cpp src/algebra/modular.cpp
+    src/algebra/multivariate.cpp src/algebra/multivariate_factor.cpp src/algebra/multivariate_gcd.cpp
+    src/algebra/polynomial.cpp src/algebra/polynomial_resultant.cpp src/algebra/rational.cpp
+    src/algebra/root_complex.cpp src/algebra/root_real.cpp src/algebra/rur.cpp src/algebra/tasks.cpp
+    src/algebra/transcendental_factor.cpp
+    src/geometry/affine.cpp src/geometry/calculus.cpp src/geometry/differential.cpp
+    src/geometry/surface.cpp src/geometry/vector_integrals.cpp src/geometry/vectors.cpp
+    src/equations/equation.cpp src/equations/inequalities.cpp src/equations/parametric_inequalities.cpp
+    src/equations/parametric_roots.cpp src/equations/parametric_system.cpp src/equations/polynomial.cpp
+    src/equations/polynomial_system.cpp src/equations/solution_region.cpp src/equations/solution_set.cpp
+    src/equations/transcendental.cpp
+    src/ode/classification.cpp src/ode/first_order.cpp src/ode/integrating_factor.cpp
+    src/ode/kovacic.cpp src/ode/linear.cpp
+    src/ode/numeric.cpp src/ode/reduction.cpp src/ode/solution.cpp src/ode/system.cpp
+    src/statistics/exact.cpp src/statistics/numeric.cpp src/statistics/random.cpp
+    src/linear_algebra/exact.cpp src/linear_algebra/numeric.cpp src/linear_algebra/sparse.cpp
+    src/linear_algebra/sparse_arithmetic.cpp src/linear_algebra/sparse_numeric.cpp
+    src/linear_algebra/sparse_eigen.cpp
+    src/linear_algebra/sparse_solve.cpp src/linear_algebra/sparse_svd.cpp src/linear_algebra/tensor.cpp
+    src/units/quantity.cpp src/units/units.cpp)
 if(LMCAS_KERNEL_BUILD_SHARED)
     add_library(lmcas_kernel SHARED ${_kernel_sources})
 else()
@@ -65,16 +82,15 @@ else()
 endif()
 add_library(LMCASKernel::kernel ALIAS lmcas_kernel)
 set_target_properties(lmcas_kernel PROPERTIES
-    EXPORT_NAME kernel CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(lmcas_kernel PRIVATE LMCAS_KERNEL_BUILD)
 if(LMCAS_KERNEL_PROFILE)
-    target_sources(lmcas_kernel PRIVATE src/profile.cpp)
+    target_sources(lmcas_kernel PRIVATE src/core/profile.cpp)
     target_compile_definitions(lmcas_kernel PRIVATE LMCAS_KERNEL_PROFILE)
 endif()
 target_include_directories(lmcas_kernel
-    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE src)
 target_link_libraries(lmcas_kernel PRIVATE LMMCDecimal::decimal LMMCNumeric::numeric)
 target_compile_options(lmcas_kernel PRIVATE -Wall -Wextra -Wpedantic)
@@ -102,72 +118,60 @@ elseif(LMCAS_KERNEL_BUILD_SHARED AND APPLE)
     set_property(TARGET lmcas_kernel APPEND PROPERTY LINK_DEPENDS "${_exports}")
 endif()
 
-add_executable(lmcas_cli tools/cli.cpp tools/cli_ode.cpp tools/cli_analysis.cpp tools/cli_geometry.cpp tools/cli_calculus.cpp tools/cli_numeric.cpp tools/cli_solve.cpp tools/cli_sampling.cpp tools/cli_optimization.cpp tools/cli_statistics.cpp tools/cli_random.cpp tools/cli_decomposition.cpp tools/cli_matrix_operations.cpp tools/cli_tensor.cpp tools/cli_sparse.cpp)
-target_link_libraries(lmcas_cli PRIVATE LMCASKernel::kernel)
-target_compile_features(lmcas_cli PRIVATE cxx_std_17)
-add_executable(lmcas_migrate tools/migrate.cpp tools/offline_migration.cpp)
-target_link_libraries(lmcas_migrate PRIVATE LMCASKernel::kernel)
-target_compile_features(lmcas_migrate PRIVATE cxx_std_17)
-if(APPLE)
-    set_target_properties(lmcas_cli lmcas_migrate PROPERTIES INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
-elseif(UNIX)
-    set_target_properties(lmcas_cli lmcas_migrate PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+set(_kernel_tools)
+if(LMCAS_BUILD_CLI)
+    add_executable(lmcas_cli tools/cli.cpp tools/cli_help.cpp tools/cli_ode.cpp tools/cli_analysis.cpp
+        tools/cli_geometry.cpp tools/cli_calculus.cpp tools/cli_numeric.cpp tools/cli_solve.cpp
+        tools/cli_sampling.cpp tools/cli_optimization.cpp tools/cli_statistics.cpp tools/cli_random.cpp
+        tools/cli_decomposition.cpp tools/cli_matrix_operations.cpp tools/cli_tensor.cpp tools/cli_sparse.cpp)
+    list(APPEND _kernel_tools lmcas_cli)
 endif()
+if(LMCAS_BUILD_MIGRATION_TOOLS)
+    add_executable(lmcas_migrate tools/migrate.cpp tools/offline_migration.cpp)
+    list(APPEND _kernel_tools lmcas_migrate)
+endif()
+if(WIN32 AND _kernel_tools)
+    set(_tool_dlls)
+    foreach(_library IN ITEMS lmmc_numeric lmmc_decimal liblmmp)
+        get_target_property(_type ${_library} TYPE)
+        if(_type STREQUAL "SHARED_LIBRARY")
+            list(APPEND _tool_dlls $<TARGET_FILE:${_library}>)
+        endif()
+    endforeach()
+    if(_tool_dlls)
+        list(GET _kernel_tools 0 _first_tool)
+        add_custom_target(lmcas_tool_dlls
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_tool_dlls} $<TARGET_FILE_DIR:${_first_tool}>
+            VERBATIM)
+    endif()
+endif()
+foreach(_tool IN LISTS _kernel_tools)
+    target_link_libraries(${_tool} PRIVATE LMCASKernel::kernel)
+    target_compile_features(${_tool} PRIVATE cxx_std_17)
+    if(TARGET lmcas_tool_dlls)
+        add_dependencies(${_tool} lmcas_tool_dlls)
+    endif()
+    if(APPLE)
+        set_target_properties(${_tool} PROPERTIES INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
+    elseif(UNIX)
+        set_target_properties(${_tool} PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    endif()
+endforeach()
 
-install(TARGETS lmcas_kernel EXPORT LMCASKernelTargets
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(TARGETS lmcas_cli lmcas_migrate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES include/lmcas/export.hpp include/lmcas/outcome.hpp include/lmcas/context.hpp
-    include/lmcas/expression.hpp include/lmcas/text.hpp include/lmcas/functions.hpp include/lmcas/semantics.hpp
-    include/lmcas/rules.hpp include/lmcas/calculus.hpp include/lmcas/numbers.hpp include/lmcas/algebra.hpp
-    include/lmcas/scalar_tasks.hpp include/lmcas/equivalence.hpp include/lmcas/parametric_system.hpp
-    include/lmcas/modular.hpp include/lmcas/linear_algebra.hpp include/lmcas/rational.hpp include/lmcas/polynomial.hpp
-    include/lmcas/factorization.hpp include/lmcas/ideals.hpp include/lmcas/multivariate.hpp
-    include/lmcas/algebraization.hpp include/lmcas/algebraic.hpp
-    include/lmcas/solve.hpp include/lmcas/multivariate_factor.hpp include/lmcas/collections.hpp
-    include/lmcas/transcendental_factor.hpp include/lmcas/transcendental.hpp
-    include/lmcas/sets.hpp include/lmcas/inequalities.hpp include/lmcas/relations.hpp include/lmcas/units.hpp
-    include/lmcas/quantity.hpp include/lmcas/geometry.hpp include/lmcas/piecewise.hpp include/lmcas/ode.hpp
-    include/lmcas/numeric_ode.hpp include/lmcas/ode_first_order.hpp include/lmcas/ode_classification.hpp
-    include/lmcas/ode_system.hpp include/lmcas/ode_reduction.hpp
-    include/lmcas/numeric_function.hpp include/lmcas/numeric_quadrature.hpp include/lmcas/numeric_root.hpp
-    include/lmcas/fft.hpp include/lmcas/interpolation.hpp
-    include/lmcas/numeric_optimization.hpp
-    include/lmcas/statistics.hpp include/lmcas/random.hpp
-    include/lmcas/numeric_linear_algebra.hpp include/lmcas/tensor.hpp
-    include/lmcas/sparse.hpp include/lmcas/sparse_iterative.hpp
-    include/lmcas/summation.hpp
-    include/lmcas/series.hpp include/lmcas/transforms.hpp
-    include/lmcas/expansions.hpp
-    include/lmcas/affine_geometry.hpp include/lmcas/differential_geometry.hpp include/lmcas/complex_analysis.hpp
-    include/lmcas/surface_geometry.hpp
-    include/lmcas/geometric_calculus.hpp include/lmcas/vector_integrals.hpp
-    include/lmcas/polynomial_system.hpp include/lmcas/extrema.hpp
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/lmcas)
-install(EXPORT LMCASKernelTargets NAMESPACE LMCASKernel::
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/LMCASKernel)
-configure_package_config_file(cmake/LMCASKernelConfig.cmake.in
-    "${CMAKE_CURRENT_BINARY_DIR}/LMCASKernelConfig.cmake"
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/LMCASKernel)
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/LMCASKernelConfig.cmake"
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/LMCASKernel)
-
-if(BUILD_TESTING)
-    enable_testing()
+if(BUILD_TESTING AND LMCAS_BUILD_TESTS)
     get_filename_component(_kernel_compiler_directory "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    foreach(_name context number expression text semantics complex functions elementary_functions special_functions special_function_semantics special_function_calculus function_algorithm_consumers rounding symbolic rules infinity integral summation series_arithmetic series_convergence series_sequence_limits series_laurent series_asymptotic series_fourier transforms complex_analysis complex_forms geometry_affine differential_geometry geometry_surface geometric_calculus vector_integrals integers expand differentiation elementary_calculus calculus_differentials calculus_inverse calculus_fields calculus_continuity limit_finite limit_tail limit_graph ode_linear ode_reduction_linear numeric_ode numeric_calculus ode_first_order ode_integrating_factor ode_classification modular linear_algebra rational polynomial factorization ideals matrix_decomposition multivariate multivariate_gcd matrix_spectral matrix_eigensystems matrix_condition algebraization factor_polynomial algebraic_real algebraic_complex algebraic_boundary polynomial_solutions polynomial_system extrema multivariate_factor collections sets real_endpoints inequalities number_domains parametric_inequalities relations units quantity geometry_vectors piecewise
-                  primitive_graph primitive_elementary primitive_rational primitive_partial
-                  transcendental_factor transcendental numeric_root_search fft interpolation numeric_optimization statistics random
-                  matrix_operations numeric_linear_algebra tensor sparse sparse_iterative
-                  binary64 nary_arithmetic binding_graph assumption_properties offline_migration)
+    set(_kernel_test_environment
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:lmcas_kernel>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmc_numeric>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmc_decimal>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmp>;PATH=path_list_prepend:${_kernel_compiler_directory}")
+    add_subdirectory(tests)
+    foreach(_name context semantics calculus_inverse limit_graph binary64 rounding algebraic_boundary
+                  numeric_ode numeric_calculus numeric_optimization numeric_root_search
+                  primitive_elementary primitive_rational primitive_partial offline_migration)
         add_executable(test_kernel_${_name} tests/test_${_name}.cpp)
         target_compile_features(test_kernel_${_name} PRIVATE cxx_std_17)
         target_include_directories(test_kernel_${_name} PRIVATE src include)
         if(_name STREQUAL "context")
             # Private owner tests compile their implementation instead of exporting internals.
-            target_sources(test_kernel_${_name} PRIVATE src/context.cpp)
+            target_sources(test_kernel_${_name} PRIVATE src/core/context.cpp)
             target_compile_definitions(test_kernel_${_name} PRIVATE LMCAS_KERNEL_STATIC_DEFINE)
             target_link_libraries(test_kernel_${_name} PRIVATE LMMCDecimal::decimal)
         else()
@@ -185,52 +189,46 @@ if(BUILD_TESTING)
             add_test(NAME test_kernel_${_name} COMMAND test_kernel_${_name})
         endif()
         set_tests_properties(test_kernel_${_name} PROPERTIES TIMEOUT 0
-            ENVIRONMENT_MODIFICATION
-                "PATH=path_list_prepend:$<TARGET_FILE_DIR:lmcas_kernel>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmc_numeric>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmc_decimal>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmp>;PATH=path_list_prepend:${_kernel_compiler_directory}")
+            ENVIRONMENT_MODIFICATION "${_kernel_test_environment}")
     endforeach()
+    if(NOT LMCAS_KERNEL_BUILD_SHARED)
+        target_link_libraries(test_kernel_semantics PRIVATE LMMCDecimal::decimal)
+    endif()
     target_link_libraries(test_kernel_binary64 PRIVATE LMMCDecimal::decimal)
     target_link_libraries(test_kernel_algebraic_boundary PRIVATE LMMCDecimal::decimal)
     target_link_libraries(test_kernel_numeric_calculus PRIVATE LMMCDecimal::decimal)
     target_link_libraries(test_kernel_numeric_ode PRIVATE LMMCDecimal::decimal)
     target_link_libraries(test_kernel_numeric_optimization PRIVATE LMMCDecimal::decimal)
     find_package(Threads REQUIRED)
-    target_link_libraries(test_kernel_sparse PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_geometry_affine PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_differential_geometry PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_geometry_surface PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_geometric_calculus PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_vector_integrals PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_polynomial_system PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_extrema PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_polynomial_solutions PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_transcendental PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_transcendental_factor PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_real_endpoints PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_inequalities PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_number_domains PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_parametric_inequalities PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_calculus_differentials PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_matrix_eigensystems PRIVATE Threads::Threads)
     target_link_libraries(test_kernel_calculus_inverse PRIVATE Threads::Threads)
     target_link_libraries(test_kernel_rounding PRIVATE Threads::Threads LMMCDecimal::decimal)
-    target_link_libraries(test_kernel_limit_finite PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_elementary_calculus PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_ode_linear PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_calculus_fields PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_calculus_continuity PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_relations PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_units PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_quantity PRIVATE Threads::Threads)
-    target_link_libraries(test_kernel_geometry_vectors PRIVATE Threads::Threads)
-    find_package(Python3 COMPONENTS Interpreter REQUIRED)
-    add_test(NAME test_kernel_cli COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py" "$<TARGET_FILE:lmcas_cli>")
-    add_test(NAME test_kernel_migrate_command COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_migrate.py" "$<TARGET_FILE:lmcas_migrate>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/migration")
-    set_tests_properties(test_kernel_cli test_kernel_migrate_command PROPERTIES TIMEOUT 0
-        ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:lmcas_kernel>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmc_numeric>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmc_decimal>;PATH=path_list_prepend:$<TARGET_FILE_DIR:lmmp>;PATH=path_list_prepend:${_kernel_compiler_directory}")
+    set_tests_properties(test_kernel_numeric_calculus PROPERTIES LABELS math-quick)
+    set(_command_tests)
+    if(_kernel_tools)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    endif()
+    if(LMCAS_BUILD_CLI)
+        add_executable(test_kernel_requests tests/corpus/requests.cpp)
+        target_compile_features(test_kernel_requests PRIVATE cxx_std_17)
+        target_link_libraries(test_kernel_requests PRIVATE LMCASKernel::kernel)
+        add_test(NAME test_kernel_corpus COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus/replay.py"
+            --api "$<TARGET_FILE:test_kernel_requests>" --cli "$<TARGET_FILE:lmcas_cli>")
+        set_tests_properties(test_kernel_corpus PROPERTIES LABELS corpus)
+        add_test(NAME test_kernel_cli COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.py" "$<TARGET_FILE:lmcas_cli>")
+        list(APPEND _command_tests test_kernel_cli test_kernel_corpus)
+    endif()
+    if(LMCAS_BUILD_MIGRATION_TOOLS)
+        add_test(NAME test_kernel_migrate_command COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_migrate.py" "$<TARGET_FILE:lmcas_migrate>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/migration")
+        list(APPEND _command_tests test_kernel_migrate_command)
+    endif()
+    if(_command_tests)
+        set_tests_properties(${_command_tests} PROPERTIES TIMEOUT 0
+            ENVIRONMENT_MODIFICATION "${_kernel_test_environment}")
+    endif()
 endif()
 
 if(LMCAS_KERNEL_BUILD_BENCHMARKS)
@@ -245,7 +243,8 @@ if(LMCAS_KERNEL_BUILD_BENCHMARKS)
     if(LMCAS_KERNEL_PROFILE)
         target_compile_definitions(lmcas_benchmark PRIVATE LMCAS_KERNEL_PROFILE)
     endif()
-    if(BUILD_TESTING)
+    if(BUILD_TESTING AND LMCAS_BUILD_TESTS)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
         find_package(Threads REQUIRED)
         add_executable(test_kernel_profile tools/profiling/test_profile.cpp)
         target_include_directories(test_kernel_profile PRIVATE src)
