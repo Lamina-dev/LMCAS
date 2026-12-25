@@ -10,6 +10,7 @@ struct SparseOptions {
     std::optional<std::string_view> rows, columns, epsilon, right, row, column, scalar, method;
     std::optional<std::string_view> absolute_tolerance, relative_tolerance, maximum_iterations;
     std::optional<std::string_view> restart, preconditioner, drop_tolerance, maximum_fill, initial;
+    std::optional<std::string_view> maximum_sweeps, tolerance;
 };
 bool sparse_operation(std::string_view mode) noexcept;
 bool sparse_option(SparseOptions &options, std::string_view mode,

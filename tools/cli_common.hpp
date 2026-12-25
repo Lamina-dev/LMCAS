@@ -110,9 +110,8 @@ inline std::string conditional(std::string output, const std::vector<lmcas::sema
     return output;
 }
 
-inline std::string display_result(const lmcas::semantics::Result &value, lmcas::Context &context,
-                                 std::int64_t precision = 0) {
-    auto output = display_value(value.expression(), context, precision);
+inline std::string format_result(std::string output, const lmcas::semantics::Result &value,
+                                 lmcas::Context &context) {
     if (value.kind() != lmcas::semantics::ResultKind::Unevaluated)
         return conditional(std::move(output), value.conditions(), context);
     output.insert(0, "unevaluated(");
@@ -122,6 +121,11 @@ inline std::string display_result(const lmcas::semantics::Result &value, lmcas::
     }
     output += ')';
     return output;
+}
+
+inline std::string display_result(const lmcas::semantics::Result &value, lmcas::Context &context,
+                                  std::int64_t precision = 0) {
+    return format_result(display_value(value.expression(), context, precision), value, context);
 }
 
 } // namespace lmcas_cli

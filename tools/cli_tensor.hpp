@@ -8,7 +8,7 @@
 namespace lmcas_cli {
 struct TensorOptions {
     std::optional<std::string_view> right, shape, indices, axes, left_axes, right_axes;
-    std::optional<std::string_view> axis, operation, begin, end;
+    std::optional<std::string_view> axis, operation, begin, end, keepdims;
 };
 bool tensor_operation(std::string_view mode) noexcept;
 bool tensor_option(TensorOptions &options, std::string_view mode,

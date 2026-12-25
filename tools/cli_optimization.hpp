@@ -16,6 +16,8 @@ struct OptimizationOptions {
     std::string_view maximum_trials;
     std::string_view lbfgs_memory;
     std::string_view initial_damping;
+    std::string_view lower;
+    std::string_view upper;
 };
 
 bool optimization_option(OptimizationOptions &options, std::string_view mode,

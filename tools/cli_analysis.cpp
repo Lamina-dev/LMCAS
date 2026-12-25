@@ -26,8 +26,15 @@ const char *method_name(lmcas::analysis::ConvergenceMethod method) {
     case ConvergenceMethod::Ratio: return "ratio";
     case ConvergenceMethod::Term: return "term";
     case ConvergenceMethod::Leibniz: return "leibniz";
+    case ConvergenceMethod::Raabe: return "raabe";
+    case ConvergenceMethod::Comparison: return "comparison";
+    case ConvergenceMethod::Root: return "root";
     }
     throw Failure{lmcas::ErrorCode::InternalInvariant, "unknown convergence method"};
+}
+std::string render_series(const lmcas::analysis::SeriesExpansion &series, Context &context) {
+    return conditional("series(" + take(lmcas::display(series.value, context)) +
+        ",O(" + take(lmcas::display(series.remainder, context)) + "))", series.conditions, context);
 }
 } // namespace
 
@@ -48,6 +55,16 @@ Outcome<std::string> analysis_command(std::string_view mode, const Expression &i
     if (mode == "sum" || mode == "product") {
         const auto result = take(mode == "sum" ? sum(input, context) : product(input, context));
         return display_result(result, context);
+    }
+    if (mode == "revert_series") {
+        const auto input_coefficients = vector_entries(input);
+        auto result = take(order ? revert_series(input_coefficients, *order, context) :
+            revert_series(input_coefficients, context));
+        const auto size = result.coefficients.size();
+        const auto values = take(lmcas::vector(std::move(result.coefficients), context));
+        auto text = take(lmcas::display(values, context));
+        if (!order) text = "series(" + text + ",O(x^" + std::to_string(size) + "))";
+        return conditional(std::move(text), result.conditions, context);
     }
     if (mode == "add_series" || mode == "multiply_series" || mode == "compose_series") {
         const auto left = vector_entries(input), rhs = vector_entries(*right);
@@ -81,6 +98,9 @@ Outcome<std::string> analysis_command(std::string_view mode, const Expression &i
         const auto result = take(mode == "lim_sup" ? lim_sup(input, variables.front(), context) :
             lim_inf(input, variables.front(), context));
         if (result) return conditional(take(lmcas::display(result->value, context)), result->conditions, context);
+    } else if (mode == "compare_scales") {
+        const auto result = take(compare_scales(input, *right, variables.front(), context));
+        if (result) return display_result(*result, context);
     } else if (mode == "laurent_series") {
         const auto result = take(laurent_series(input, variables.front(), *right, *negative_order, *order, context));
         if (result) {
@@ -96,11 +116,31 @@ Outcome<std::string> analysis_command(std::string_view mode, const Expression &i
                 ",pole_order(" + std::to_string(result->pole_order) + "),residue(" +
                 take(lmcas::display(result->residue, context)) + "))", result->conditions, context);
         }
-    } else if (mode == "series" || mode == "asymptotic_series") {
-        const auto result = take(mode == "series" ? series(input, variables.front(), *order, context) :
-            series_at_infinity(input, variables.front(), *order, context));
-        if (result) return conditional("series(" + take(lmcas::display(result->value, context)) +
-            ",O(" + take(lmcas::display(result->remainder, context)) + "))", result->conditions, context);
+    } else if (mode == "intersection_multiplicity") {
+        const auto curves = vector_entries(input), point = vector_entries(*right);
+        if (curves.size() != 2 || point.size() != 2)
+            return Failure{lmcas::ErrorCode::InvalidArgument, "expected two plane curves and a coordinate pair"};
+        const auto result = take(intersection_multiplicity(curves[0], curves[1], variables[0],
+            variables[1], point[0], point[1], context));
+        if (result) return conditional(take(lmcas::display(result->expression, context)), result->conditions, context);
+    } else if (mode == "puiseux") {
+        const auto result = take(puiseux(input, variables[0], variables[1], *right, *order, context));
+        if (result) {
+            std::string branches = "branches(";
+            for (const auto &branch : *result) {
+                if (&branch != &result->front()) branches += ',';
+                branches += render_series(branch, context);
+            }
+            return branches + ')';
+        }
+    } else if (mode == "series" || mode == "asymptotic_series" || mode == "differentiate_series" ||
+               mode == "integrate_series" || mode == "inverse_series") {
+        const auto expand = mode == "series" ? series :
+            mode == "differentiate_series" ? differentiate_series :
+            mode == "integrate_series" ? integrate_series :
+            mode == "inverse_series" ? inverse_series : series_at_infinity;
+        const auto result = take(expand(input, variables.front(), *order, context));
+        if (result) return render_series(*result, context);
     } else if (mode == "series_coefficient") {
         const auto result = take(series_coefficient(input, variables.front(),
             take(lmcas::integer(0, context)), *right, context));

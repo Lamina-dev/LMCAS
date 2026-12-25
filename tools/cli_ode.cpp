@@ -73,13 +73,14 @@ std::string branch(std::string output, const Expression &value,
     return conditional(std::move(output), conditions, context);
 }
 
-std::string render(const lmcas::ode::FirstIntegral &integral, Context &context) {
+std::string render(const lmcas::ode::FirstIntegral &integral, Context &context, bool homogeneous) {
     auto output = branch("first_integral(local,", integral.value, {}, integral.conditions, context);
     if (integral.equilibria.empty()) return output;
     output.insert(0, "branches(");
     for (const auto &solution : integral.equilibria) {
         output += ',';
-        output += branch("equilibrium(", solution.value, solution.parameters, solution.conditions, context);
+        output += branch(homogeneous ? "constant_ratio(" : "equilibrium(",
+            solution.value, solution.parameters, solution.conditions, context);
     }
     return output + ')';
 }
@@ -141,10 +142,13 @@ std::string render(const lmcas::ode::HigherOrderClassification &classification, 
 const char *stop_name(lmcas::ode::Stop value) noexcept {
     switch (value) {
     case lmcas::ode::Stop::Complete: return "complete";
+    case lmcas::ode::Stop::Event: return "event";
     case lmcas::ode::Stop::StepLimit: return "step_limit";
     case lmcas::ode::Stop::StepSizeLimit: return "step_size_limit";
     case lmcas::ode::Stop::RoundoffLimit: return "roundoff_limit";
     case lmcas::ode::Stop::NewtonLimit: return "newton_limit";
+    case lmcas::ode::Stop::SingularJacobian: return "singular_jacobian";
+    case lmcas::ode::Stop::Stagnation: return "stagnation";
     }
     return "?";
 }
@@ -173,6 +177,9 @@ std::string render(const lmcas::ode::Solution &solution, Context &context) {
         "),rhs_evaluations(" + std::to_string(solution.rhs_evaluations) +
         "),jacobian_evaluations(" + std::to_string(solution.jacobian_evaluations) +
         "),time_derivative_evaluations(" + std::to_string(solution.time_derivative_evaluations) + ')';
+    output += ",local_error_norm(";
+    output += solution.local_error_norm ? take(lmcas::display(*solution.local_error_norm, context)) : "none";
+    output += ')';
     char status[32];
     std::snprintf(status, sizeof status, ",status(0x%04x))", static_cast<unsigned>(solution.numeric_status));
     output += status;
@@ -272,7 +279,15 @@ Outcome<std::string> ode_command(std::string_view mode, const Expression &input,
             mode == "ode_linear_first_order" ? lmcas::ode::linear_first_order(input, *right, x, context, domain) :
             lmcas::ode::variation_of_parameters(input, *right, *third, x, context, domain));
         if (result) {
-            if (!point) return render(*result, context);
+            if (!point) {
+                auto output = render(*result, context);
+                if (result->extensions.empty()) return output;
+                output.insert(0, "branches(");
+                for (const auto &extension : result->extensions)
+                    output += ',' + branch("explicit(local,", extension.value, extension.parameters,
+                        extension.conditions, context);
+                return output + ')';
+            }
             auto fit = take(lmcas::ode::fit_initial_conditions(*result, x, *point, data, context, domain));
             if (fit) return render(*fit, context);
         }
@@ -299,7 +314,7 @@ Outcome<std::string> ode_command(std::string_view mode, const Expression &input,
             mode == "ode_bernoulli" ? lmcas::ode::bernoulli(input, *right, *options.exponent, variables[0], variables[1], context, domain) :
             lmcas::ode::exact_equation(input, *right, variables[0], variables[1], context, domain));
         if (result) {
-            if (!point) return render(*result, context);
+            if (!point) return render(*result, context, mode == "ode_homogeneous");
             auto curves = take(lmcas::ode::fit_initial_conditions(*result, variables[0], variables[1],
                 *point, data.front(), context, domain));
             if (curves) return render(*curves, context);

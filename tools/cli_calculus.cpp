@@ -61,9 +61,7 @@ Outcome<std::string> calculus_command(std::string_view mode, const Expression &i
     std::int64_t precision, Context &context) try {
     using namespace lmcas::calculus;
     std::optional<lmcas::semantics::Result> result;
-    if (mode == "antiderivative") result = take(input.kind() == lmcas::ExpressionKind::Primitive ?
-        antiderivative(input, context) : antiderivative(input, variables.front(), context));
-    else if (mode == "curvature") result = take(curvature(input, variables.front(), context));
+    if (mode == "curvature") result = take(curvature(input, variables.front(), context));
     else if (mode == "curvature_parametric")
         result = take(curvature_parametric(input, *right, variables.front(), context));
     else if (mode == "arc_length") result = take(arc_length(input, domains.front(), context));

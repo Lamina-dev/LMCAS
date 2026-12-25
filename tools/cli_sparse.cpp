@@ -27,6 +27,7 @@ sp::IterativeMethod method(std::string_view value) {
     if (value == "gmres") return sp::IterativeMethod::GMRES;
     if (value == "minres") return sp::IterativeMethod::MINRES;
     if (value == "lsqr") return sp::IterativeMethod::LSQR;
+    if (value == "lsmr") return sp::IterativeMethod::LSMR;
     throw Failure{ErrorCode::InvalidArgument, "unknown iterative method"};
 }
 sp::Preconditioner preconditioner(std::string_view value) {
@@ -62,6 +63,8 @@ bool sparse_operation(std::string_view mode) noexcept {
         mode == "sparse_diagonal" || mode == "sparse_element" || mode == "sparse_transpose" ||
         mode == "sparse_add" || mode == "sparse_subtract" || mode == "sparse_product" ||
         mode == "sparse_multiply" || mode == "sparse_scale" || mode == "sparse_norm" ||
+        mode == "sparse_stored_count" || mode == "sparse_nonzero_count" || mode == "sparse_lu" || mode == "sparse_qr" ||
+        mode == "sparse_rank" || mode == "sparse_svd" || mode == "sparse_diagnostics" ||
         mode == "sparse_solve" || mode == "sparse_same_structure" || mode == "sparse_hash" || iterative(mode);
 }
 bool sparse_option(SparseOptions &options, std::string_view mode,
@@ -78,6 +81,9 @@ bool sparse_option(SparseOptions &options, std::string_view mode,
         if (option == "--column") return set(options.column, value);
     }
     if (option == "--scalar" && mode == "sparse_scale") return set(options.scalar, value);
+    if (option == "--maximum-sweeps" && (mode == "sparse_svd" || mode == "sparse_diagnostics"))
+        return set(options.maximum_sweeps, value);
+    if (option == "--tolerance" && mode == "sparse_diagnostics") return set(options.tolerance, value);
     if (iterative(mode)) {
         if (option == "--absolute-tolerance") return set(options.absolute_tolerance, value);
         if (option == "--relative-tolerance") return set(options.relative_tolerance, value);
@@ -104,6 +110,7 @@ Outcome<std::string> sparse_command(std::string_view mode, const Expression &inp
             {"rows", &options.rows}, {"columns", &options.columns}, {"epsilon", &options.epsilon},
             {"right", &options.right}, {"row", &options.row}, {"column", &options.column},
             {"scalar", &options.scalar}, {"method", &options.method},
+            {"maximum_sweeps", &options.maximum_sweeps}, {"tolerance", &options.tolerance},
             {"absolute_tolerance", &options.absolute_tolerance}, {"relative_tolerance", &options.relative_tolerance},
             {"maximum_iterations", &options.maximum_iterations}, {"restart", &options.restart},
             {"preconditioner", &options.preconditioner}, {"drop_tolerance", &options.drop_tolerance},
@@ -126,6 +133,39 @@ Outcome<std::string> sparse_command(std::string_view mode, const Expression &inp
     if (!matrix) return pending();
     if (mode == "sparse_from_dense" || mode == "sparse_from_triplets") return displayed(*matrix, context, precision);
     if (mode == "sparse_hash") return std::to_string(sp::structural_hash(*matrix));
+    if (mode == "sparse_stored_count") return std::to_string(matrix->stored_entries());
+    if (mode == "sparse_nonzero_count" || mode == "sparse_rank") {
+        const auto count = take(mode == "sparse_rank" ? sp::rank(*matrix, context) : sp::nonzero_count(*matrix, context));
+        return count ? std::to_string(*count) : pending();
+    }
+    if (mode == "sparse_svd" || mode == "sparse_diagnostics") {
+        const auto sweeps = integer(options.maximum_sweeps, "--maximum-sweeps");
+        if (mode == "sparse_svd") {
+            const auto result = take(sp::svd(*matrix, sweeps, precision, context));
+            return "svd(left=" + displayed(result.left, context, precision) +
+                ",singular_values=" + display_value(result.singular_values, context, precision) +
+                ",right_transpose=" + displayed(result.right_transpose, context, precision) +
+                ",sweeps=" + std::to_string(result.iterations) + ")";
+        }
+        const auto result = take(sp::diagnostics(*matrix, argument(options.tolerance, "--tolerance"),
+            sweeps, precision, context));
+        return "diagnostics(rank=" + std::to_string(result.effective_rank) +
+            ",cutoff=" + display_value(result.cutoff, context, precision) +
+            ",condition=" + display_value(result.condition_number, context, precision) + ")";
+    }
+    if (mode == "sparse_lu") {
+        auto factor = take(sp::lu(*matrix, context));
+        if (!factor) return pending();
+        return "lu(permutation=" + displayed(factor->permutation, context, precision) +
+            ",lower=" + displayed(factor->lower, context, precision) +
+            ",upper=" + displayed(factor->upper, context, precision) + ")";
+    }
+    if (mode == "sparse_qr") {
+        auto factor = take(sp::qr(*matrix, context));
+        if (!factor) return pending();
+        return "qr(orthogonal=" + displayed(factor->orthogonal, context, precision) +
+            ",upper=" + displayed(factor->upper, context, precision) + ")";
+    }
     std::optional<Expression> result;
     std::optional<sp::Matrix> sparse_result;
     if (mode == "sparse_to_dense") result = take(sp::to_dense(*matrix, context));
@@ -140,10 +180,12 @@ Outcome<std::string> sparse_command(std::string_view mode, const Expression &inp
         if (mode == "sparse_multiply") result = take(sp::multiply(*matrix, std::move(right), context));
         else if (mode == "sparse_solve") {
             const auto algorithm = required(options.method, "--method");
-            if (algorithm != "lu" && algorithm != "cholesky")
-                return Failure{ErrorCode::InvalidArgument, "sparse direct method requires lu or cholesky"};
-            result = take(sp::solve(*matrix, std::move(right),
-                algorithm == "lu" ? sp::DirectMethod::LU : sp::DirectMethod::Cholesky, context));
+            sp::DirectMethod direct;
+            if (algorithm == "lu") direct = sp::DirectMethod::LU;
+            else if (algorithm == "cholesky") direct = sp::DirectMethod::Cholesky;
+            else if (algorithm == "qr") direct = sp::DirectMethod::QR;
+            else return Failure{ErrorCode::InvalidArgument, "sparse direct method requires lu, cholesky or qr"};
+            result = take(sp::solve(*matrix, std::move(right), direct, context));
         } else if (iterative(mode)) {
             auto settings = take(sp::default_options(matrix->columns(), context));
             if (options.absolute_tolerance) settings.absolute_tolerance = argument(options.absolute_tolerance, "--absolute-tolerance");
@@ -162,12 +204,20 @@ Outcome<std::string> sparse_command(std::string_view mode, const Expression &inp
                 return sp::iterative_solve(operation, problem, precision, context);
             };
             auto answer = take(solved());
-            return "iterative(solution=" + display_value(answer.solution, context, precision) +
+            auto output = "iterative(solution=" + display_value(answer.solution, context, precision) +
                 ",converged=" + (answer.converged ? "true" : "false") +
                 ",iterations=" + std::to_string(answer.iterations) +
                 ",initial_residual=" + display_value(answer.initial_residual_norm, context, precision) +
                 ",final_residual=" + display_value(answer.final_residual_norm, context, precision) +
-                ",status=" + std::to_string(answer.numeric_status) + ")";
+                ",termination=" + sp::termination_name(answer.termination) +
+                ",solution_norm=" + display_value(answer.solution_norm, context, precision);
+            if (answer.normal_residual_norm)
+                output += ",normal_residual=" + display_value(*answer.normal_residual_norm, context, precision);
+            if (answer.operator_norm_estimate)
+                output += ",operator_norm_estimate=" + display_value(*answer.operator_norm_estimate, context, precision);
+            if (answer.condition_estimate)
+                output += ",condition_estimate=" + display_value(*answer.condition_estimate, context, precision);
+            return output + ",status=" + std::to_string(answer.numeric_status) + ")";
         } else {
             auto other = take(sp::from_dense(std::move(right), epsilon, context));
             if (!other) return pending();

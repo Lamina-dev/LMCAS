@@ -43,6 +43,7 @@ numeric::QuadratureMethod quadrature_method(std::string_view name) {
     if (name == "simpson") return M::Simpson;
     if (name == "legendre") return M::Legendre;
     if (name == "adaptive_simpson") return M::AdaptiveSimpson;
+    if (name == "gauss_kronrod") return M::GaussKronrod;
     if (name == "romberg") return M::Romberg;
     if (name == "tanh_sinh") return M::TanhSinh;
     if (name == "hermite") return M::Hermite;
@@ -78,6 +79,7 @@ const char *stop(numeric::RootStop value) {
     case S::SecantLimit: return "secant_limit";
     case S::RoundoffLimit: return "roundoff_limit";
     case S::StepSizeLimit: return "step_size_limit";
+    case S::Stagnation: return "stagnation";
     }
     throw Failure{ErrorCode::InternalInvariant, "unknown root stop"};
 }
@@ -86,7 +88,8 @@ std::string render(const numeric::QuadratureEstimate &value, Context &context) {
     result += ",value=" + (value.value ? display_value(*value.value, context) : "none");
     result += ",error=" + (value.absolute_error ? display_value(*value.absolute_error, context) : "none");
     return result + ",evaluations=" + std::to_string(value.evaluations) +
-        ",refinements=" + std::to_string(value.refinements) + ')';
+        ",refinements=" + std::to_string(value.refinements) +
+        ",error_kind=" + (!value.absolute_error ? "none" : value.evaluations ? "estimated" : "exact") + ')';
 }
 std::string render(const numeric::RootEstimate &value, Context &context) {
     std::string result = std::string("numeric_root(") + stop(value.stop);
@@ -97,7 +100,8 @@ std::string render(const numeric::RootEstimate &value, Context &context) {
     } else result += ",point=none";
     return result + ",iterations=" + std::to_string(value.iterations) +
         ",evaluations=" + std::to_string(value.function_evaluations) +
-        ",derivative_evaluations=" + std::to_string(value.derivative_evaluations) + ')';
+        ",derivative_evaluations=" + std::to_string(value.derivative_evaluations) +
+        ",converged=" + (value.converged() ? "true" : "false") + ')';
 }
 numeric::RootControls controls(const NumericOptions &options, Context &context) {
     return {parsed(options.residual_tolerance, "--ftol", context),
@@ -154,14 +158,16 @@ Outcome<std::string> numeric_command(std::string_view mode, const Expression &in
         const bool gaussian = method == numeric::QuadratureMethod::Legendre ||
             method == numeric::QuadratureMethod::Hermite || method == numeric::QuadratureMethod::Laguerre;
         const bool adaptive = !fixed && !gaussian;
+        const bool depth = method == numeric::QuadratureMethod::AdaptiveSimpson ||
+            method == numeric::QuadratureMethod::GaussKronrod;
         const bool weighted = method == numeric::QuadratureMethod::Hermite || method == numeric::QuadratureMethod::Laguerre;
         numeric::QuadratureControls selected{
             fixed ? required(options.panels, "--panels") : 0,
             gaussian ? required(options.order, "--order") : 0,
             adaptive ? std::optional<Expression>(parsed(options.absolute_tolerance, "--atol", context)) : std::nullopt,
             adaptive ? std::optional<Expression>(parsed(options.relative_tolerance, "--rtol", context)) : std::nullopt,
-            method == numeric::QuadratureMethod::AdaptiveSimpson ? required(options.maximum_depth, "--max-depth") : 0,
-            adaptive && method != numeric::QuadratureMethod::AdaptiveSimpson ? required(options.maximum_levels, "--max-levels") : 0,
+            depth ? required(options.maximum_depth, "--max-depth") : 0,
+            adaptive && !depth ? required(options.maximum_levels, "--max-levels") : 0,
             required(options.maximum_evaluations, "--max-evaluations")};
         numeric::QuadratureProblem request{method, std::move(selected), take(numeric::scalar_function(input, variable, context)),
             weighted ? std::nullopt : std::optional<Expression>(parsed(options.lower, "--lower", context)),

@@ -1,6 +1,8 @@
 #include <lmcas/text.hpp>
 #include <lmcas/calculus.hpp>
 #include <lmcas/algebra.hpp>
+#include <lmcas/rules.hpp>
+#include <lmcas/semantics.hpp>
 #include <lmcas/linear_algebra.hpp>
 #include <lmcas/numbers.hpp>
 #include <lmcas/solve.hpp>
@@ -12,6 +14,7 @@
 #include <lmcas/geometry.hpp>
 
 #include "cli_common.hpp"
+#include "cli_help.hpp"
 #include "cli_ode.hpp"
 #include "cli_analysis.hpp"
 #include "cli_geometry.hpp"
@@ -71,179 +74,58 @@ int fail(const lmcas::Failure &failure) noexcept {
     return 1;
 }
 
-int usage() noexcept {
-    std::fputs("usage: lmcas_cli {eval|encode|decode|truth|unit_factor|dot|cross|project|scalar_project|mixed|integrate|differentiate|limit|continuity_at|asymptotes|implicit_differentiate|total_differential|jacobian|hessian|divergence|curl|laplacian|directional_derivative|preimages|inverse_derivative|expand|det|inv|rank|rref|nullspace|matmul|solve_left|solve_right|eigenvalues|roots|factor|inequality|parametric_inequality|set_normalize|set_union|set_intersection|set_difference|set_symmetric_difference|set_complement|set_contains|set_subset|set_empty|set_entire_line} TEXT [--right TEXT] [--third TEXT] [--variable NAME] [--parameter NAME] [--domain real|complex] [--relation gt|ge|lt|le] [--order COUNT] [--precision DIGITS] [--status]\n"
-               "TEXT '-' reads standard input; binary matrix/set tasks, vector geometry and inverse calculus require --right. Mixed products also require --third. Roots and preimages require one --variable and --domain; inverse derivatives use one --variable and the unique real preimage. Continuity uses one --variable and --right point; asymptotes uses one --variable. Field derivatives use ordered --variable coordinates; directional derivatives require --right direction and accept positive --order (default 1). Inequalities require one --variable and --relation against zero. Implicit differentiation requires independent and dependent --variable in that order; total differentials and factor accept repeated --variable. Parametric inequalities accept repeated --parameter. --precision approximates value results and rounds final matrix/vector components; factor and proof queries retain exact contracts.\n",
-               stderr);
-    std::fputs("ODE commands (all accept --status and TEXT '-' on stdin):\n"
-               "  symbolic ODE initial data: [--initial-time TEXT --initial-state VECTOR]\n"
-               "  ode_constant_coefficients|ode_euler|ode_linear COEFFICIENT_VECTOR --right FORCING --variable X\n"
-               "  ode_laplace COEFFICIENT_VECTOR --right FORCING --variable T --variable S --initial-time 0 --initial-state VECTOR\n"
-               "  ode_system MATRIX --variable T\n"
-               "  ode_reduce RHS --variable X --variable Y --variable VELOCITY\n"
-               "  ode_curve M --right N --variable X --variable Y\n"
-               "  ode_linear_first_order P --right Q --variable X\n"
-               "  ode_variation Y1 --right Y2 --third FORCING --variable X\n"
-               "  ode_separable|ode_homogeneous RHS --variable X --variable Y\n"
-               "  ode_bernoulli P --right Q --variable X --variable Y --exponent INT64\n"
-               "  ode_exact M --right N --variable X --variable Y\n"
-               "  ode_integrating_factor M --right N --variable X --variable Y\n"
-               "  ode_classify_first_order RHS --variable X --variable Y\n"
-               "  ode_recognize_first_order RHS --strategy separable|linear|homogeneous|bernoulli --variable X --variable Y\n"
-               "  ode_recognize_exact M --right N --variable X --variable Y\n"
-               "    These first-order symbolic commands accept --domain real|complex (default real).\n"
-               "  ode_classify_higher_order COEFFICIENT_VECTOR --variable X\n"
-               "  ode_recognize_higher_order COEFFICIENT_VECTOR --strategy constant|euler --variable X\n"
-               "  ode_ivp RHS_VECTOR --variable T --variable Y... --initial-time TEXT --initial-state VECTOR\n"
-               "    --times VECTOR --method euler|rk4|cash_karp|implicit_euler|trapezoidal|sdirk4|grk4t\n"
-               "    --precision POSITIVE --step TEXT --atol TEXT --rtol TEXT --max-steps UNSIGNED --max-newton UNSIGNED\n"
-               "    [--min-step TEXT] [--max-step TEXT] [--safety TEXT]\n"
-               "ODE coefficients descend by derivative order. Frobenius order may be zero; Bernoulli exponents 0 and 1 fail.\n"
-               "IVP variables are distinct and ordered time then state; vectors use vector(...). Minimum step defaults to exact zero;\n"
-               "absent maximum step is unbounded and absent safety uses the native default 0.9. Symbolic ODE tasks reject --precision.\n",
-               stderr);
-    std::fputs("Series and transform commands (all accept --status and TEXT '-' on stdin):\n"
-               "  sum|product SCOPED_EXPRESSION\n"
-               "  add_series COEFFICIENT_VECTOR --right COEFFICIENT_VECTOR\n"
-               "  multiply_series|compose_series COEFFICIENT_VECTOR --right COEFFICIENT_VECTOR [--order POSITIVE]\n"
-               "  Omit --order for prefixes with unknown tails.\n"
-               "  convergence_radius TERM_OR_COMPLETE_COEFFICIENT_VECTOR --variable INDEX\n"
-               "  convergence_test|lim_sup|lim_inf TERM --variable INDEX\n"
-               "  laplace|inverse_laplace|fourier|inverse_fourier|z_transform TEXT --variable INPUT --variable OUTPUT\n"
-               "  convolve TEXT --right TEXT --variable X\n"
-               "  laurent_series TEXT --variable Z --right CENTER --negative-order N --order N\n"
-               "  series|asymptotic_series TEXT --variable X --order N\n"
-               "  series_coefficient TEXT --variable X --right INDEX\n"
-               "  implicit_differentiate VECTOR --variable X --variable Y...\n"
-               "  jordan MATRIX\n"
-               "  fourier_series TEXT --variable X --right PERIOD --order HARMONICS\n"
-               "Coefficient order is the positive count retained; expansion orders are nonnegative.\n"
-               "These tasks reject --precision.\n",
-               stderr);
-    std::fputs("Complex commands: real_part, imag_part, conjugate, modulus, argument;\n"
-               "  complex_add|complex_subtract|complex_multiply|complex_divide|polar_form TEXT --right TEXT\n"
-               "  nth_roots TEXT --order N; quadratic_roots A --right B --third C\n"
-               "  circle_locus|perpendicular_bisector_locus TEXT --right TEXT --variable Z\n"
-               "  residue|cauchy_integral TEXT --right CENTER --variable Z [--order N for cauchy_integral]\n"
-               "  is_analytic TEXT --variable Z\n"
-               "Geometry commands:\n"
-               "  line_from_points POINT --right POINT; plane_from_points POINT --right POINT --third POINT\n"
-               "  line_plane_intersection LINE --right PLANE; point_plane_distance POINT --right PLANE\n"
-               "  skew_lines_distance LINE --right LINE; dihedral_angle PLANE --right PLANE; angle VECTOR --right VECTOR\n"
-               "  lie_derivative TEXT --right FIELD --variable X ... --order N\n"
-               "  exterior_derivative COEFFICIENTS --variable X ... --order DEGREE\n"
-               "  surface_normal|tangent_plane TEXT --right POINT --variable X --variable Y --variable Z\n"
-               "LINE is matrix(2,3,point...,direction...); PLANE is vector(nx,ny,nz,constant).\n"
-               "Numeric results accept --precision.\n", stderr);
-    std::fputs("Geometric calculus and finite-system commands (all accept --status and TEXT '-' on stdin):\n"
-               "  antiderivative|curvature|inflection_candidates|inflection_points TEXT --variable X\n"
-               "  curvature_parametric X_OF_T --right Y_OF_T --variable T\n"
-               "  arc_length|volume_of_revolution TEXT --integration-domain 'vector(X,LOWER,UPPER)'\n"
-               "  surface_area_of_revolution TEXT --integration-domain 'vector(X,LOWER,UPPER)' --axis independent|dependent\n"
-               "  integrate_multiple TEXT [--integration-domain 'vector(X,LOWER,UPPER)' ...]\n"
-               "  curve_integral_scalar|curve_integral_vector FIELD --right PARAMETRIZATION --variable X --variable Y [--variable Z]\n"
-               "    --integration-domain 'vector(T,LOWER,UPPER)'\n"
-               "  surface_integral_scalar|surface_integral_vector|stokes_theorem FIELD --right PARAMETRIZATION\n"
-               "    --variable X --variable Y --variable Z --integration-domain OUTER --integration-domain INNER\n"
-               "  greens_theorem FIELD --variable X --variable Y --integration-domain OUTER --integration-domain INNER\n"
-               "  greens_theorem_area PARAMETRIZATION --integration-domain 'vector(T,LOWER,UPPER)'\n"
-               "  divergence_theorem FIELD --variable X --variable Y --variable Z\n"
-               "    --integration-domain OUTERMOST --integration-domain MIDDLE --integration-domain INNERMOST\n"
-               "  polynomial_system EQUATION_VECTOR --variable X ... --domain real|complex\n"
-               "  find_extrema TEXT --variable X ...\n"
-               "  lagrange_candidates OBJECTIVE --right CONSTRAINT_VECTOR --variable X ...\n"
-               "Domains are vector(variable,lower,upper). integrate_multiple takes inner-first domains (possibly none);\n"
-               "surface/theorem domains are outer-first. Divergence domains match the coordinate order.\n"
-               "Parametrizations and vector fields use vector(...); system equations and constraints denote zero.\n"
-               "inflection_points requires a concavity change; inflection_candidates lists regular zeros of f''.\n"
-               "Extrema include coordinates, real family parameters and classification. Empty candidate sets are complete;\n"
-               "unknown tasks remain unevaluated. Polynomial systems return finite_solutions(...) or no_solutions.\n"
-               "Numeric scalar tasks accept final-rounding --precision; both inflection commands, polynomial_system,\n"
-               "find_extrema and lagrange_candidates reject it. Theorem commands compute formulas, not topological hypotheses.\n",
-               stderr);
-    std::fputs("Decimal numerical commands require --variable X and --precision POSITIVE:\n"
-               "  quadrature TEXT --method trapezoid|simpson|legendre|adaptive_simpson|romberg|tanh_sinh|hermite|laguerre\n"
-               "    --max-evaluations COUNT [--lower TEXT --upper TEXT]\n"
-               "    fixed: --panels COUNT; Gaussian: --order COUNT; adaptive: --atol TEXT --rtol TEXT\n"
-               "    adaptive Simpson: --max-depth COUNT; Romberg/tanh-sinh: --max-levels COUNT\n"
-               "  numeric_root TEXT --method bisection|newton|secant [--lower TEXT --upper TEXT]\n"
-               "    [--initial TEXT] [--second-initial TEXT] [--derivative TEXT | --derivative-step TEXT]\n"
-               "  numeric_roots TEXT [--initial TEXT] [--max-roots COUNT] [--derivative-step TEXT]\n"
-               "    Both root commands require --ftol TEXT --step-atol TEXT --step-rtol TEXT\n"
-               "    --min-derivative TEXT --max-iterations COUNT.\n"
-               "Bounds are required except for weighted Gaussian rules. Numerical stops retain completed estimates;\n"
-               "error estimates describe numerical estimators. numeric_roots distinguishes complete polynomial roots\n"
-               "from a local Newton attempt. All three commands accept --status and TEXT '-' on stdin.\n", stderr);
-    std::fputs("Bounded real root commands also require --variable X and --precision POSITIVE:\n"
-               "  isolate_roots|search_roots TEXT --lower TEXT --upper TEXT --min-width TEXT --max-depth COUNT\n"
-               "    [--max-intervals COUNT]; search_roots also accepts --max-roots COUNT and requires\n"
-               "    --ftol TEXT --step-atol TEXT --step-rtol TEXT --min-derivative TEXT --max-iterations COUNT.\n"
-               "Certified intervals retain root counts; search caps retain unresolved intervals.\n", stderr);
-    std::fputs("Exact real solution commands require one --variable NAME:\n"
-               "  transcendental|factor_transcendental|substitution_polynomial TEXT\n"
-               "Periodic families bind integer parameters; preimage retains unresolved original predicates.\n", stderr);
-    std::fputs("Sampled-data commands require --precision POSITIVE:\n"
-               "  fft|inverse_fft VECTOR [--algorithm auto|radix4]; fft_pad VECTOR\n"
-               "  interpolate VALUES --nodes VECTOR --query VECTOR --method linear|lagrange|spline|pchip|akima\n"
-               "    [--boundary natural|clamped|not_a_knot|periodic]\n"
-               "    Clamped: --derivative-left TEXT --derivative-right TEXT;\n"
-               "    periodic: --periodic-tolerance TEXT; Akima: --akima-tolerance TEXT.\n"
-               "  interpolate_grid MATRIX --x-nodes VECTOR --y-nodes VECTOR --query-x VECTOR --query-y VECTOR\n"
-               "    --method bilinear|bicubic\n", stderr);
-    std::fputs("Nonlinear tasks require --precision POSITIVE and one --variable per initial component:\n"
-               "  newton_system|broyden|levenberg_marquardt VECTOR; lbfgs|gradient_descent SCALAR\n"
-               "  --initial VECTOR --absolute-tolerance TEXT --relative-tolerance TEXT --max-iterations COUNT\n"
-               "  Newton/LM: optional --jacobian MATRIX; LBFGS/gradient descent: --gradient VECTOR.\n"
-               "  LBFGS/gradient descent/LM require --max-trials COUNT; LBFGS: --history COUNT; LM: --damping TEXT.\n", stderr);
-    std::fputs("Statistics tasks require --precision POSITIVE:\n"
-               "  statistics VECTOR --method NAME [--paired VECTOR] [--probability TEXT]\n"
-               "  statistics_matrix MATRIX --method NAME; histogram VECTOR --bins COUNT\n"
-               "  distribution PARAMETERS_VECTOR --family NAME --operation density|cdf|quantile\n"
-               "    Continuous: --argument TEXT; discrete: --count COUNT; binomial: --trials COUNT.\n"
-               "    CDF and quantile require --max-iterations COUNT.\n", stderr);
-    std::fputs("Random tasks require --seed UNSIGNED; optional --jump COUNT and --long-jump COUNT:\n"
-               "  random PARAMETERS --family NAME --precision POSITIVE [--trials COUNT]\n"
-               "  random_vector vector(LOWER,UPPER) --count COUNT --precision POSITIVE\n"
-               "  random_words vector() --count COUNT; random_integer vector() --lower INT --upper INT\n"
-               "  random_shuffle VECTOR; random_choice VECTOR\n", stderr);
-    std::fputs("Numerical decompositions require --precision POSITIVE and --max-iterations COUNT:\n"
-               "  svd_numeric MATRIX; eigen_numeric MATRIX --method symmetric|general --vectors true|false\n"
-               "  pinv_numeric MATRIX --tolerance TEXT; effective_rank MATRIX --tolerance TEXT\n", stderr);
-    std::fputs("Exact stored-value matrix tasks (optional --precision):\n"
-               "  eigenvectors MATRIX\n"
-               "  identity SIZE; diagonal VECTOR; adjoint MATRIX; matrix_power MATRIX --exponent INTEGER\n"
-               "  elementwise LEFT --right RIGHT --operation add|subtract|multiply|divide|power\n"
-               "  solve_triangular MATRIX --right RHS --upper true|false --unit true|false\n"
-               "  least_squares MATRIX --right RHS; cholesky_solve LOWER --right RHS\n"
-               "  lu_solve UPPER --lower LOWER --permutation MATRIX --right RHS\n"
-               "  qr_solve UPPER --orthogonal MATRIX --right RHS\n", stderr);
-    std::fputs("Tensor tasks (optional --precision):\n"
-               "  tensor_from_flat VECTOR --shape VECTOR; tensor_shape TENSOR; tensor_elements TENSOR\n"
-               "  tensor_at TENSOR --indices VECTOR; tensor_reshape TENSOR --shape VECTOR\n"
-               "  tensor_permute TENSOR --axes VECTOR; tensor_slice TENSOR --begin VECTOR --end VECTOR\n"
-               "  tensor_contract LEFT --right RIGHT --left-axes VECTOR --right-axes VECTOR\n"
-               "  tensor_mode_product TENSOR --right MATRIX --axis INTEGER\n"
-               "  tensor_elementwise LEFT --right RIGHT --operation add|subtract|multiply|divide|power\n"
-               "  tensor_scale TENSOR --right SCALAR; tensor_sum_axis TENSOR --axis INTEGER\n"
-               "  tensor_norm TENSOR; tensor_sum TENSOR; tensor_minimum TENSOR; tensor_maximum TENSOR\n", stderr);
-    std::fputs("Sparse tasks use dense MATRIX input, or a three-column triplet MATRIX with --rows N --columns N:\n"
-               "  sparse_from_dense MATRIX [--epsilon TEXT]; sparse_from_triplets TRIPLETS --rows N --columns N\n"
-               "  sparse_to_dense MATRIX; sparse_diagonal MATRIX; sparse_element MATRIX --row N --column N\n"
-               "  sparse_transpose MATRIX; sparse_norm MATRIX; sparse_scale MATRIX --scalar TEXT\n"
-               "  sparse_add|sparse_subtract|sparse_product MATRIX --right MATRIX\n"
-               "  sparse_multiply MATRIX --right VECTOR_OR_MATRIX; sparse_solve MATRIX --right VECTOR --method lu|cholesky\n"
-               "  sparse_same_structure MATRIX --right MATRIX; sparse_hash MATRIX\n"
-               "  sparse_iterative|sparse_operator MATRIX --right VECTOR --method cg|bicgstab|gmres|minres|lsqr --precision N\n"
-               "  iterative options: --absolute-tolerance TEXT --relative-tolerance TEXT --maximum-iterations N\n"
-               "  --restart N --preconditioner none|jacobi|ilu0|ilut --drop-tolerance TEXT --maximum-fill N --initial VECTOR\n", stderr);
-    return 2;
+std::optional<std::size_t> parse_order(std::string_view text) {
+    std::size_t value;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+    return value;
+}
+
+lmcas::Outcome<lmcas::Expression> parse_equation(std::string_view text, lmcas::Context &context) {
+    // Only a top-level '=' separates sides. Function calls may contain named arguments.
+    std::size_t depth = 0;
+    bool quoted = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (quoted && text[i] == '\\') ++i;
+        else if (text[i] == '"') quoted = !quoted;
+        else if (quoted) continue;
+        else if (text[i] == '(') ++depth;
+        else if (text[i] == ')' && depth) --depth;
+        else if (!depth && text[i] == '=') {
+            auto lhs = lmcas::parse(text.substr(0, i), context);
+            if (!lhs) return lhs.error();
+            const auto start = i + (text.substr(i, 2) == "==" ? 2 : 1);
+            auto rhs = lmcas::parse(text.substr(start), context);
+            if (!rhs) {
+                auto error = rhs.error();
+                error.offset += start;
+                return error;
+            }
+            return lmcas::relations::relation(lmcas::RelationOp::Equal,
+                std::move(lhs).value(), std::move(rhs).value(), context);
+        }
+    }
+    return lmcas::parse(text, context);
 }
 
 } // namespace
 
 int main(int argc, char **argv) try {
-    if (argc < 3) return usage();
+    if (argc < 2) return lmcas_cli::usage({}, "missing command");
     const std::string_view mode(argv[1]);
+    if (mode == "help" || mode == "--help" || mode == "-h") {
+        if (argc > 3) return lmcas_cli::usage({}, "expected help [COMMAND]");
+        return lmcas_cli::help(argc == 3 ? argv[2] : "");
+    }
+    if (!lmcas_cli::known_command(mode)) return lmcas_cli::usage({}, "unknown command", mode);
+    const auto usage = [&](std::string_view detail = "invalid arguments", std::string_view token = {}) {
+        return lmcas_cli::usage(mode, detail, token);
+    };
+    if (argc < 3) return usage("missing input");
+    const std::string_view source(argv[2]);
+    if (argc == 3 && (source == "--help" || source == "-h")) return lmcas_cli::help(mode);
+    if (source.substr(0, 2) == "--") return usage("expected input before option", source);
     const bool binary_matrix = mode == "matmul" || mode == "solve_left" || mode == "solve_right";
     const bool matrix_task = binary_matrix || mode == "det" || mode == "inv" ||
         mode == "rref" || mode == "nullspace" || mode == "eigenvalues";
@@ -277,19 +159,22 @@ int main(int argc, char **argv) try {
     const bool ode_third = mode == "ode_variation";
     const bool ode_initial = ode_task && !ode_first_classification && !ode_higher_classification &&
         mode != "ode_integrating_factor" && mode != "ode_recognize_exact";
-    const bool series_ordered = mode == "multiply_series" || mode == "compose_series";
-    const bool series_arithmetic = series_ordered || mode == "add_series";
+    const bool series_binary = mode == "multiply_series" || mode == "compose_series" || mode == "add_series";
+    const bool series_ordered = mode == "multiply_series" || mode == "compose_series" || mode == "revert_series";
     const bool series_query = mode == "convergence_radius" || mode == "convergence_test" ||
         mode == "lim_sup" || mode == "lim_inf";
     const bool spectral_transform = mode == "laplace" || mode == "inverse_laplace" ||
         mode == "fourier" || mode == "inverse_fourier" || mode == "z_transform";
     const bool expansion_task = mode == "laurent_series" || mode == "asymptotic_series" ||
-        mode == "series" || mode == "fourier_series";
-    const bool analysis_ordered = series_ordered || expansion_task;
-    const bool analysis_binary = series_arithmetic || mode == "convolve" ||
+        mode == "differentiate_series" || mode == "integrate_series" || mode == "inverse_series" ||
+        mode == "series" || mode == "fourier_series" || mode == "puiseux";
+    const bool positional_series = expansion_task && mode != "fourier_series";
+    const bool analysis_ordered = series_ordered || mode == "fourier_series";
+    const bool analysis_binary = series_binary || mode == "convolve" || mode == "puiseux" ||
+        mode == "compare_scales" || mode == "intersection_multiplicity" ||
         mode == "laurent_series" || mode == "fourier_series" || mode == "series_coefficient";
     const bool analysis_task = analysis_binary || series_query || spectral_transform || expansion_task ||
-        mode == "sum" || mode == "product";
+        mode == "sum" || mode == "product" || mode == "revert_series";
     const bool complex_variable = mode == "circle_locus" || mode == "perpendicular_bisector_locus" ||
         mode == "residue" || mode == "cauchy_integral" || mode == "is_analytic";
     const bool complex_ordered = mode == "nth_roots" || mode == "cauchy_integral";
@@ -312,8 +197,7 @@ int main(int argc, char **argv) try {
     const bool surface_integral = mode == "surface_integral_scalar" || mode == "surface_integral_vector" ||
         mode == "stokes_theorem";
     const bool inflections = mode == "inflection_candidates" || mode == "inflection_points";
-    const bool calculus_single_variable = mode == "curvature" || mode == "curvature_parametric" ||
-        inflections || mode == "antiderivative";
+    const bool calculus_single_variable = mode == "curvature" || mode == "curvature_parametric" || inflections;
     const bool calculus_candidates = inflections || mode == "polynomial_system" ||
         mode == "find_extrema" || mode == "lagrange_candidates";
     const bool calculus_variables = calculus_single_variable || calculus_candidates || curve_integral ||
@@ -326,7 +210,7 @@ int main(int argc, char **argv) try {
     const bool calculus_task = calculus_variables || calculus_domains;
     const bool numeric_task = mode == "quadrature" || mode == "numeric_root" || mode == "numeric_roots" ||
         mode == "isolate_roots" || mode == "search_roots";
-    const bool transcendental_task = mode == "transcendental" || mode == "factor_transcendental" ||
+    const bool solve_task = mode == "solve" || mode == "factor_transcendental" ||
         mode == "substitution_polynomial";
     const bool sampling_task = mode == "fft" || mode == "inverse_fft" || mode == "fft_pad" ||
         mode == "interpolate" || mode == "interpolate_grid";
@@ -342,14 +226,9 @@ int main(int argc, char **argv) try {
     const bool matrix_operations_task = lmcas_cli::matrix_operation(mode);
     const bool tensor_operations_task = lmcas_cli::tensor_operation(mode);
     const bool sparse_operations_task = lmcas_cli::sparse_operation(mode);
-    if (mode != "eval" && mode != "encode" && mode != "decode" && mode != "truth" && mode != "integrate" &&
-        mode != "differentiate" && mode != "limit" && mode != "expand" && mode != "roots" && mode != "factor" &&
-        !inequality_task && !matrix_task && !differential_task && !inverse_task &&
-        !limit_analysis && !set_task && !set_query && !geometry_task && !ode_task && !analysis_task &&
-        !complex_task && !geometry_extended && !calculus_task && !numeric_task && !transcendental_task &&
-        !sampling_task && !optimization_task && !statistics_task && !random_task && !decomposition_task &&
-        !matrix_operations_task && !tensor_operations_task && !sparse_operations_task && mode != "unit_factor")
-        return usage();
+    const bool local_calculus = mode == "diff" || mode == "integrate" || mode == "limit";
+    const bool positional = local_calculus || mode == "roots" || mode == "solve" || mode == "factor" ||
+        positional_series || mode == "series_coefficient" || mode == "compare_scales";
     std::int64_t precision = 0;
     std::size_t order = 1;
     bool show_status = false;
@@ -374,15 +253,62 @@ int main(int argc, char **argv) try {
     std::optional<std::size_t> negative_order;
     std::vector<std::string_view> integration_domain_texts;
     std::optional<lmcas::calculus::RevolutionAxis> axis;
-    for (int i = 3; i < argc; ++i) {
+    std::optional<lmcas::LimitDirection> direction;
+    int first_option = 3;
+    if (positional) {
+        while (first_option < argc && std::string_view(argv[first_option]).substr(0, 2) != "--")
+            ++first_option;
+        const int count = first_option - 3;
+        if (mode == "factor") {
+            variable_names.assign(argv + 3, argv + first_option);
+        } else if (mode == "compare_scales") {
+            if (count != 2) return usage("expected comparison expression and variable");
+            right_text = argv[3];
+            variable_names.emplace_back(argv[4]);
+        } else {
+            if (!count) return usage("missing variable");
+            variable_names.emplace_back(argv[3]);
+            if (mode == "integrate" && count > 1) {
+                if (count != 3) return usage("provide both lower and upper bounds");
+                right_text = argv[4];
+                third_text = argv[5];
+            } else if (mode == "limit" || mode == "series_coefficient") {
+                if (count != 2) return usage(mode == "limit" ? "expected limit point" : "expected index");
+                right_text = argv[4];
+            } else if (positional_series) {
+                if (mode == "puiseux" || mode == "laurent_series") {
+                    if (count != 4) return usage();
+                    if (mode == "puiseux") {
+                        variable_names.emplace_back(argv[4]);
+                        right_text = argv[5];
+                    } else {
+                        right_text = argv[4];
+                        negative_order = parse_order(argv[5]);
+                        if (!negative_order) return usage("invalid negative order", argv[5]);
+                    }
+                } else if (count != 2) return usage("expected variable and order");
+                analysis_order = parse_order(argv[first_option - 1]);
+                if (!analysis_order) return usage("expected nonnegative order", argv[first_option - 1]);
+            } else if (count != 1) return usage("unexpected argument", argv[4]);
+        }
+    }
+    for (int i = first_option; i < argc; ++i) {
         const std::string_view option(argv[i]);
-        if (option == "--status") {
+        if (option == "--status" && !show_status) {
             show_status = true;
-        } else if (option == "--precision" && i + 1 < argc) {
+        } else if (option == "--precision" && i + 1 < argc && !precision) {
             const std::string_view digits(argv[++i]);
             const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), precision);
             if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size() || precision <= 0)
-                return usage();
+                return usage("expected positive precision", digits);
+        } else if (option == "--at" && i + 1 < argc && !right_text && (mode == "diff" || mode == "integrate")) {
+            right_text = argv[++i];
+        } else if (option == "--side" && i + 1 < argc && mode == "limit" && !direction) {
+            const std::string_view side(argv[++i]);
+            if (side == "left") direction = lmcas::LimitDirection::FromBelow;
+            else if (side == "right") direction = lmcas::LimitDirection::FromAbove;
+            else if (side == "both") direction = lmcas::LimitDirection::Both;
+            else return usage("expected left, right or both", side);
         } else if (numeric_task && i + 1 < argc &&
                    lmcas_cli::numeric_option(numeric_options, mode, option, argv[i + 1])) {
             ++i;
@@ -427,18 +353,8 @@ int main(int argc, char **argv) try {
         } else if (option == "--order" && i + 1 < argc &&
                    (analysis_ordered || complex_ordered || geometry_ordered)) {
             if (analysis_order) return usage();
-            const std::string_view count(argv[++i]);
-            std::size_t value;
-            const auto result = std::from_chars(count.data(), count.data() + count.size(), value);
-            if (result.ec != std::errc{} || result.ptr != count.data() + count.size() || (series_ordered && !value))
-                return usage();
-            analysis_order = value;
-        } else if (option == "--negative-order" && i + 1 < argc && mode == "laurent_series" && !negative_order) {
-            const std::string_view count(argv[++i]);
-            std::size_t value;
-            const auto result = std::from_chars(count.data(), count.data() + count.size(), value);
-            if (result.ec != std::errc{} || result.ptr != count.data() + count.size()) return usage();
-            negative_order = value;
+            analysis_order = parse_order(argv[++i]);
+            if (!analysis_order || (series_ordered && !*analysis_order)) return usage("invalid order", argv[i]);
         } else if (option == "--exponent" && i + 1 < argc && mode == "ode_bernoulli" && !ode_options.exponent) {
             const std::string_view count(argv[++i]);
             std::int64_t value;
@@ -489,10 +405,10 @@ int main(int argc, char **argv) try {
             right_text = argv[++i];
         } else if (option == "--third" && i + 1 < argc && (mode == "mixed" || ode_third || extended_third) && !third_text) {
             third_text = argv[++i];
-        } else if (option == "--variable" && i + 1 < argc &&
-                   (mode == "roots" || mode == "factor" || inequality_task || differential_task || inverse_task ||
+        } else if (option == "--variable" && i + 1 < argc && !positional &&
+                   (inequality_task || differential_task || inverse_task ||
                     limit_analysis || ode_task || analysis_task || complex_variable || geometry_variables || calculus_variables ||
-                    numeric_task || transcendental_task || optimization_task)) {
+                    numeric_task || solve_task || optimization_task)) {
             variable_names.emplace_back(argv[++i]);
         } else if (option == "--parameter" && i + 1 < argc && mode == "parametric_inequality") {
             parameter_names.emplace_back(argv[++i]);
@@ -509,11 +425,12 @@ int main(int argc, char **argv) try {
             else if (domain == "complex") ode_options.domain = lmcas::BindingDomain::Complex;
             else return usage();
         } else if (option == "--domain" && i + 1 < argc &&
-                   (mode == "roots" || mode == "preimages" || mode == "polynomial_system") && !root_domain) {
+                   (mode == "roots" || mode == "solve" || mode == "preimages" || mode == "polynomial_system" ||
+                    (local_calculus && !third_text)) && !root_domain) {
             const std::string_view domain(argv[++i]);
             if (domain == "real") root_domain = lmcas::solve::RootDomain::Real;
             else if (domain == "complex") root_domain = lmcas::solve::RootDomain::Complex;
-            else return usage();
+            else return usage("expected real or complex", domain);
         } else if (option == "--relation" && i + 1 < argc && inequality_task && !relation) {
             relation_name = argv[++i];
             if (relation_name == "gt") relation = lmcas::solve::InequalityRelation::Greater;
@@ -522,21 +439,26 @@ int main(int argc, char **argv) try {
             else if (relation_name == "le") relation = lmcas::solve::InequalityRelation::LessEqual;
             else return usage();
         } else {
-            return usage();
+            return usage("unexpected or incomplete argument", option);
         }
     }
     if ((binary_matrix || binary_set || binary_set_query || binary_calculus || geometry_task ||
          ode_binary || analysis_binary || complex_binary || geometry_binary || calculus_binary ||
          mode == "unit_factor") && !right_text) return usage();
     if ((mode == "mixed" || ode_third || extended_third) && !third_text) return usage();
-    if ((mode == "roots" || mode == "preimages") && (variable_names.size() != 1 || !root_domain)) return usage();
+    if (mode == "preimages" && (variable_names.size() != 1 || !root_domain)) return usage();
+    if ((mode == "roots" || mode == "solve") && !root_domain) root_domain = lmcas::solve::RootDomain::Real;
+    const auto domain = root_domain == lmcas::solve::RootDomain::Complex ?
+        lmcas::BindingDomain::Complex : lmcas::BindingDomain::Real;
+    if (domain == lmcas::BindingDomain::Complex && direction && *direction != lmcas::LimitDirection::Both)
+        return usage("one-sided limits require the real domain");
     if (numeric_task && (!precision || variable_names.size() != 1)) return usage();
     if (sampling_task && !precision) return usage();
     if (optimization_task && (!precision || variable_names.empty())) return usage();
     if (statistics_task && !precision) return usage();
     if (random_task && (!random_options.seed || (random_numeric ? !precision : precision != 0))) return usage();
     if (decomposition_task && (!precision || !decomposition_options.iterations)) return usage();
-    if (transcendental_task && (precision || variable_names.size() != 1)) return usage();
+    if (solve_task && mode != "solve" && (precision || variable_names.size() != 1)) return usage();
     if ((mode == "inverse_derivative" || limit_analysis) && variable_names.size() != 1) return usage();
     if (inequality_task && (variable_names.size() != 1 || !relation)) return usage();
     if (mode == "implicit_differentiate" && variable_names.size() < 2) return usage();
@@ -545,7 +467,8 @@ int main(int argc, char **argv) try {
     if (ode_task && !ode_ivp && (precision || variable_names.size() != ode_arity)) return usage();
     if (mode == "ode_laplace" && !ode_options.initial_time) return usage();
     if (analysis_task && (precision || variable_names.size() !=
-        (series_arithmetic || mode == "sum" || mode == "product" ? 0u : spectral_transform ? 2u : 1u))) return usage();
+        (series_binary || mode == "revert_series" || mode == "sum" || mode == "product" ? 0u :
+            spectral_transform || mode == "puiseux" || mode == "intersection_multiplicity" ? 2u : 1u))) return usage();
     if ((expansion_task || complex_ordered || geometry_ordered) && !analysis_order)
         return usage();
     if (complex_task && variable_names.size() != (complex_variable ? 1u : 0u)) return usage();
@@ -562,7 +485,6 @@ int main(int argc, char **argv) try {
     if (mode == "surface_area_of_revolution" && !axis) return usage();
     if (calculus_domains && mode != "integrate_multiple" && integration_domain_texts.size() !=
         (surface_integral || mode == "greens_theorem" ? 2u : mode == "divergence_theorem" ? 3u : 1u)) return usage();
-    if (mode == "laurent_series" && !negative_order) return usage();
     if (mode == "ode_bernoulli" && !ode_options.exponent) return usage();
     if (bool(ode_options.initial_time) != bool(ode_options.initial_state)) return usage();
     if (mode == "ode_recognize_first_order" && !ode_options.first_order_kind) return usage();
@@ -579,9 +501,28 @@ int main(int argc, char **argv) try {
 #endif
     lmcas::NumericalPolicy policy;
     if (precision) policy.precision = precision;
-    lmcas::Context context({}, policy);
+    std::shared_ptr<const lmcas::Assumptions> assumptions;
+    if (mode == "diff" && domain == lmcas::BindingDomain::Real &&
+        (!right_text || *right_text == variable_names.front())) {
+        // In a symbolic real derivative the free evaluation point is the coordinate itself.
+        lmcas::Context setup;
+        auto coordinate = lmcas::symbol(variable_names.front(), setup);
+        if (!coordinate) return fail(coordinate.error());
+        auto scope = lmcas::Assumptions::create({{coordinate.value(), lmcas::semantics::Property::Real}}, setup);
+        if (!scope) return fail(scope.error());
+        assumptions = std::move(scope).value();
+    }
+    lmcas::Context context({}, policy, std::move(assumptions));
+    const auto print = [&](std::string_view output) {
+        std::cout << output;
+        if (mode != "encode") std::cout << '\n';
+        if (show_status)
+            std::fprintf(stderr, "status=0x%04x steps=%zu\n",
+                         static_cast<unsigned>(context.numeric_status()), context.steps_used());
+        return std::cout ? 0 : 1;
+    };
     std::string input_storage;
-    std::string_view input(argv[2]);
+    std::string_view input = source;
     if (input == "-") {
         char buffer[4096];
         while (std::cin.read(buffer, sizeof buffer) || std::cin.gcount()) {
@@ -594,12 +535,16 @@ int main(int argc, char **argv) try {
         input = input_storage;
     }
     auto value = mode == "unit_factor" ? lmcas::units::conversion_factor(input, *right_text, context) :
-        mode == "decode" ? lmcas::decode(input, context) : lmcas::parse(input, context);
+        mode == "decode" ? lmcas::decode(input, context) :
+        mode == "solve" ? parse_equation(input, context) : lmcas::parse(input, context);
     if (!value) return fail(value.error());
     std::vector<lmcas::Expression> variables;
     variables.reserve(variable_names.size());
     for (auto name : variable_names) {
-        auto variable = lmcas::symbol(name, context);
+        auto variable = positional ? lmcas::parse(name, context) : lmcas::symbol(name, context);
+        if (positional && (!variable || variable.value().kind() != lmcas::ExpressionKind::Symbol ||
+                           variable.value().symbol_name() != name))
+            return usage("expected a variable name", name);
         if (!variable) return fail(variable.error());
         variables.push_back(std::move(variable).value());
     }
@@ -633,7 +578,7 @@ int main(int argc, char **argv) try {
         integration_domains.push_back({std::move(variable).value(), std::move(lower).value(), std::move(upper).value()});
     }
     if (numeric_task || ode_task || analysis_task || complex_task || geometry_extended || calculus_task ||
-        transcendental_task || sampling_task || optimization_task || statistics_task || random_task ||
+        solve_task || sampling_task || optimization_task || statistics_task || random_task ||
         decomposition_task || matrix_operations_task || tensor_operations_task || sparse_operations_task) {
         auto output = sparse_operations_task ? lmcas_cli::sparse_command(
             mode, value.value(), sparse_options, precision, context) :
@@ -650,7 +595,8 @@ int main(int argc, char **argv) try {
             optimization_task ? lmcas_cli::optimization_command(
             mode, value.value(), variables, optimization_options, precision, context) :
             sampling_task ? lmcas_cli::sampling_command(mode, value.value(), sampling_options, precision, context) :
-            transcendental_task ? lmcas_cli::solve_command(mode, value.value(), variables.front(), context) :
+            solve_task ? lmcas_cli::solve_command(mode, value.value(), variables.front(),
+                root_domain.value_or(lmcas::solve::RootDomain::Real), precision, context) :
             numeric_task ?
             lmcas_cli::numeric_command(mode, value.value(), variables.front(), numeric_options, precision, context) :
             ode_task ?
@@ -661,11 +607,7 @@ int main(int argc, char **argv) try {
                                                        axis, root_domain, precision, context) :
             lmcas_cli::geometry_command(mode, value.value(), variables, right, third, analysis_order, precision, context);
         if (!output) return fail(output.error());
-        std::cout << output.value() << '\n';
-        if (show_status)
-            std::fprintf(stderr, "status=0x%04x steps=%zu\n",
-                         static_cast<unsigned>(context.numeric_status()), context.steps_used());
-        return std::cout ? 0 : 1;
+        return print(output.value());
     }
     if (mode == "roots" || mode == "preimages" || mode == "factor" || inequality_task || limit_analysis) {
         std::vector<lmcas::Expression> parameters;
@@ -780,6 +722,11 @@ int main(int argc, char **argv) try {
             if (result.value())
                 output = lmcas_cli::conditional(std::move(output), lmcas::solve::conditions(*result.value()), context);
         } else {
+            if (variables.empty()) {
+                auto inferred = lmcas::free_variables(value.value(), context);
+                if (!inferred) return fail(inferred.error());
+                variables = std::move(inferred).value();
+            }
             auto result = lmcas::algebra::factor_multivariate(value.value(), variables,
                 lmcas::algebra::MonomialOrder::Lex, context);
             if (!result) return fail(result.error());
@@ -854,11 +801,7 @@ int main(int argc, char **argv) try {
             if (precision) output += ',' + std::to_string(precision) + ')';
             output += ')';
         }
-        std::cout << output << '\n';
-        if (show_status)
-            std::fprintf(stderr, "status=0x%04x steps=%zu\n",
-                         static_cast<unsigned>(context.numeric_status()), context.steps_used());
-        return std::cout ? 0 : 1;
+        return print(output);
     }
     std::optional<lmcas::semantics::Result> operation;
     bool unresolved = false;
@@ -870,12 +813,8 @@ int main(int argc, char **argv) try {
             lmcas::sets::is_entire_line(value.value(), context);
         if (!result) return fail(result.error());
         const auto verdict = result.value().verdict();
-        std::cout << (verdict == lmcas::semantics::Verdict::Proven ? "proven" :
-            verdict == lmcas::semantics::Verdict::Disproven ? "disproven" : "undetermined") << '\n';
-        if (show_status)
-            std::fprintf(stderr, "status=0x%04x steps=%zu\n",
-                         static_cast<unsigned>(context.numeric_status()), context.steps_used());
-        return std::cout ? 0 : 1;
+        return print(verdict == lmcas::semantics::Verdict::Proven ? "proven" :
+            verdict == lmcas::semantics::Verdict::Disproven ? "disproven" : "undetermined");
     }
     if (set_task) {
         auto result = mode == "set_normalize" ? lmcas::sets::normalize(value.value(), context) :
@@ -938,78 +877,85 @@ int main(int argc, char **argv) try {
         }
         if (operation) value = operation->expression();
     }
-    if (mode == "limit") {
+    if (local_calculus) {
+        const auto &variable = variables.front();
+        const auto &point = right ? *right : variable;
+        if (mode == "limit")
+            value = lmcas::limit(std::move(value).value(),
+                {variable, point, domain, direction.value_or(lmcas::LimitDirection::Both)}, context);
+        else if (mode == "diff")
+            value = lmcas::derivative(std::move(value).value(), {variable, point, domain}, context);
+        else if (third)
+            value = lmcas::integral(std::move(value).value(), {variable, *right, *third}, context);
+        else
+            value = lmcas::primitive(std::move(value).value(), {variable, point, domain}, context);
+        if (!value) return fail(value.error());
+    }
+    const auto kind = value.value().kind();
+    if (mode == "limit" || (mode == "eval" && kind == lmcas::ExpressionKind::Limit)) {
         auto result = lmcas::calculus::limit(value.value(), context);
         if (!result) return fail(result.error());
-        if (std::holds_alternative<lmcas::calculus::LimitDoesNotExist>(result.value())) {
-            std::cout << "does_not_exist\n";
-            if (show_status)
-                std::fprintf(stderr, "status=0x%04x steps=%zu\n",
-                             static_cast<unsigned>(context.numeric_status()), context.steps_used());
-            return std::cout ? 0 : 1;
-        }
+        if (std::holds_alternative<lmcas::calculus::LimitDoesNotExist>(result.value()))
+            return print("does_not_exist");
         operation.emplace(std::get<lmcas::semantics::Result>(std::move(result).value()));
         value = operation->expression();
-    }
-    if (mode == "integrate" || mode == "differentiate" || mode == "expand") {
-        auto result = mode == "integrate" ? lmcas::calculus::integrate(value.value(), context) :
-            mode == "differentiate" ? lmcas::calculus::differentiate(value.value(), context) :
-            lmcas::algebra::expand(value.value(), context);
+    } else if (mode == "simplify") {
+        auto result = lmcas::semantics::formal_simplify(value.value(), context);
         if (!result) return fail(result.error());
         operation.emplace(std::move(result).value());
         value = operation->expression();
+        if (value.value().kind() == lmcas::ExpressionKind::Divide && operation->conditions().empty()) {
+            auto reduced = lmcas::algebra::cancel(value.value(), context);
+            if (!reduced) return fail(reduced.error());
+            auto normalized = lmcas::semantics::normalize(reduced.value().expression(), context);
+            if (!normalized) return fail(normalized.error());
+            if (!lmcas::same_structure(normalized.value(), value.value())) {
+                operation.emplace(std::move(reduced).value());
+                value = std::move(normalized);
+            }
+        }
+    } else if (local_calculus || mode == "expand" ||
+               (mode == "eval" && (kind == lmcas::ExpressionKind::Integral ||
+                kind == lmcas::ExpressionKind::Primitive || kind == lmcas::ExpressionKind::Derivative))) {
+        auto result = mode == "expand" ? lmcas::algebra::expand(value.value(), context) :
+            kind == lmcas::ExpressionKind::Primitive ? lmcas::calculus::antiderivative(value.value(), context) :
+            kind == lmcas::ExpressionKind::Integral ? lmcas::calculus::integrate(value.value(), context) :
+            lmcas::calculus::differentiate(value.value(), context);
+        if (!result) return fail(result.error());
+        operation.emplace(std::move(result).value());
+        value = operation->expression();
+    } else if (mode == "eval" && !precision) {
+        value = lmcas::semantics::normalize(std::move(value).value(), context);
+        if (!value) return fail(value.error());
     }
     if (precision && !unresolved) {
         value = matrix_task || geometry_task ? lmcas::round_result(std::move(value).value(), precision, context) :
             lmcas::approximate(std::move(value).value(), precision, context);
         if (!value) return fail(value.error());
     }
-    auto text = mode == "encode" ? lmcas::encode(value.value(), context)
-                                  : lmcas::display(value.value(), context);
-    if (!text) return fail(text.error());
+    if (mode == "encode") {
+        auto encoded = lmcas::encode(value.value(), context);
+        if (!encoded) return fail(encoded.error());
+        return print(encoded.value());
+    }
+    auto text = lmcas_cli::display_value(value.value(), context);
+    if (operation) return print(lmcas_cli::format_result(std::move(text), *operation, context));
     if (unresolved) {
-        std::cout << "unevaluated(";
-        if (precision) std::cout << "approximate(";
-        std::cout << mode << '(';
+        std::string output = "unevaluated(";
+        if (precision) output += "approximate(";
+        output += mode;
+        output += '(';
+        output += text;
+        for (const auto &variable : variables) output += ',' + lmcas_cli::display_value(variable, context);
+        if (right) output += ',' + lmcas_cli::display_value(*right, context);
+        if (third) output += ',' + lmcas_cli::display_value(*third, context);
+        output += ')';
+        if (precision) output += ',' + std::to_string(precision) + ')';
+        return print(output + ')');
     }
-    if (operation && operation->kind() == lmcas::semantics::ResultKind::Conditional)
-        std::cout << "conditional(";
-    else if (operation && operation->kind() == lmcas::semantics::ResultKind::Unevaluated)
-        std::cout << "unevaluated(";
-    std::cout << text.value();
-    if (unresolved) {
-        for (const auto &variable : variables) {
-            auto name = lmcas::display(variable, context);
-            if (!name) return fail(name.error());
-            std::cout << ',' << name.value();
-        }
-        if (right) {
-            auto rhs = lmcas::display(*right, context);
-            if (!rhs) return fail(rhs.error());
-            std::cout << ',' << rhs.value();
-        }
-        if (third) {
-            auto rhs = lmcas::display(*third, context);
-            if (!rhs) return fail(rhs.error());
-            std::cout << ',' << rhs.value();
-        }
-        std::cout << ')';
-        if (precision) std::cout << ',' << precision << ')';
-        std::cout << ')';
-    }
-    if (operation) {
-        for (const auto &condition : operation->conditions()) {
-            text.value().clear();
-            lmcas_cli::condition(text.value(), condition, context);
-            std::cout << ',' << text.value();
-        }
-        if (operation->kind() != lmcas::semantics::ResultKind::Value) std::cout << ')';
-    }
-    if (mode != "encode") std::cout << '\n';
-    if (show_status)
-        std::fprintf(stderr, "status=0x%04x steps=%zu\n",
-                     static_cast<unsigned>(context.numeric_status()), context.steps_used());
-    return std::cout ? 0 : 1;
+    return print(text);
+} catch (const lmcas::Failure &failure) {
+    return fail(failure);
 } catch (const std::bad_alloc &) {
     return fail({lmcas::ErrorCode::AllocationFailure, "allocation failed"});
 } catch (const std::length_error &) {
