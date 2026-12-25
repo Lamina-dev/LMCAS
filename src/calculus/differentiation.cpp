@@ -4,11 +4,12 @@
 #include <lmcas/rules.hpp>
 #include <lmcas/polynomial.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 #include "differentiation_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
-#include "piecewise_internal.hpp"
+#include "limits/internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
+#include "semantics/piecewise_internal.hpp"
 
 namespace lmcas::calculus {
 namespace {
@@ -23,6 +24,7 @@ using Access = semantics::detail::SemanticAccess;
 
 struct Unresolved {};
 struct RadicalBoundary {};
+enum class Mode { Direct, Conditional, RealValued };
 
 template<class T>
 T take(Outcome<T> result) {
@@ -35,19 +37,19 @@ void take(Outcome<void> result) {
 
 class Differentiation {
 public:
-    Differentiation(Context &context, const Expression &variable, Expression point, BindingDomain domain,
-                    bool conditional, bool real_valued = false)
-        : execution_(context), variable_(variable), point_(std::move(point)), domain_(domain),
-          replacement_(take(rule(variable_, point_, context))), zero_(take(integer(0, context))),
-          one_(take(integer(1, context))), conditional_(conditional), real_valued_(real_valued) {}
+    Differentiation(Context &context, DifferentiationPoint coordinate, Mode mode)
+        : execution_(context), variable_(std::move(coordinate.variable)), point_(std::move(coordinate.at)),
+          domain_(coordinate.domain), replacement_(take(rule(variable_, point_, context))),
+          zero_(take(integer(0, context))), one_(take(integer(1, context))), mode_(mode) {}
 
     Result run(Expression body) {
-        if (domain_ == BindingDomain::Real && !conditional_ && formal_call(body)) conditional_ = true;
+        if (domain_ == BindingDomain::Real && mode_ == Mode::Direct && needs_conditions(body))
+            mode_ = Mode::Conditional;
         require(point_, domain_ == BindingDomain::Real ? Property::Real : Property::Finite);
         // A bare f'(a) is already in formal derivative form.
         if (body.symbolic_function() && body.child_count() == 1 &&
             same_structure(take(body.child(0)), variable_)) throw Unresolved{};
-        if (real_valued_) {
+        if (real_valued()) {
             real_source(body);
         } else {
             detail::AssumptionScope scope(context(), variable_, domain_);
@@ -59,15 +61,15 @@ public:
             catch (const RadicalBoundary &) {
                 // A corner of an inner radical need not survive composition.
                 conditions_.erase(conditions_.begin() + premises, conditions_.end());
-                if (!real_valued_ && !real_path(body)) throw Unresolved{};
+                if (!real_valued() && !real_path(body)) throw Unresolved{};
                 return difference_quotient(body);
             }
         }();
-        if (conditional_ && !real_valued_) {
+        if (mode_ == Mode::Conditional) {
             detail::AssumptionScope scope(context(), conditions_);
             value = simplified(value);
         }
-        if (real_valued_ && !value.number_properties() &&
+        if (real_valued() && !value.number_properties() &&
             value.shape() && value.shape()->kind == ShapeKind::Scalar) {
             detail::AssumptionScope scope(context(), conditions_);
             for (;;) {
@@ -91,7 +93,7 @@ public:
                 }
             }
         }
-        if (real_valued_) {
+        if (real_valued()) {
             const auto source = at(body);
             const auto query = [&](const Expression &image) {
                 detail::AssumptionScope scope(context(), conditions_);
@@ -101,14 +103,10 @@ public:
             // constructing their own branch derivatives or normal forms.
             const auto source_real = query(source), value_real = query(value);
             const auto accept = [&](const Expression &image, const semantics::Proof &result) {
-                if (!conditional_ && !result.conditions().empty()) throw Unresolved{};
                 if (result.verdict() == Verdict::Disproven)
                     throw Failure{ErrorCode::Domain, "derivative is outside its domain"};
                 for (const auto &condition : result.conditions()) assume(condition);
-                if (result.verdict() == Verdict::Undetermined) {
-                    if (!conditional_) throw Unresolved{};
-                    assume(image, Property::Real);
-                }
+                if (result.verdict() == Verdict::Undetermined) assume(image, Property::Real);
             };
             accept(source, source_real);
             accept(value, value_real);
@@ -125,30 +123,35 @@ public:
 
 private:
     Context &context() { return execution_.context(); }
+    bool conditional() const { return mode_ != Mode::Direct; }
+    bool real_valued() const { return mode_ == Mode::RealValued; }
     Expression simplified(const Expression &value) {
-        if (real_valued_) {
+        const auto result = [&] {
+            if (!real_valued()) return take(semantics::simplify(value, context()));
             detail::AssumptionScope scope(context(), conditions_);
-            const auto result = take(semantics::simplify(value, context()));
-            return result.kind() == ResultKind::Value ? result.expression() : value;
-        }
-        auto result = take(semantics::simplify(value, context()));
-        return result.kind() == ResultKind::Value ? result.expression() : value;
+            return take(semantics::simplify(value, context()));
+        }();
+        // A reduced chain product can still contain a held inner primitive.
+        return result.conditions().empty() ? result.expression() : value;
     }
-    bool formal_call(const Expression &value) {
+    bool needs_conditions(const Expression &value) {
         take(execution_.step());
         Recursion recursion(execution_);
         if (!recursion) throw recursion.error();
         if (value.binding_scope()) return false;
+        if (same_structure(variable_, point_) && (value.function() == Function::EllipticF ||
+            value.function() == Function::EllipticEIncomplete || value.function() == Function::EllipticPi))
+            return take(detail::occurs_free(value, variable_, execution_));
         if (value.symbolic_function())
             return value.child_count() == 1 && value.shape() == Shape{} &&
                 take(detail::occurs_free(value, variable_, execution_));
         for (std::size_t i = 0; i < value.child_count(); ++i)
-            if (formal_call(take(value.child(i)))) return true;
+            if (needs_conditions(take(value.child(i)))) return true;
         return false;
     }
     Expression at(const Expression &value) {
         if (detail::ExpressionAccess::get(variable_) == detail::ExpressionAccess::get(point_))
-            return real_valued_ ? simplified(value) : value;
+            return real_valued() ? simplified(value) : value;
         return simplified(take(substitute(value, replacement_, context())));
     }
     Verdict proof(const Expression &value, Property property) {
@@ -156,20 +159,8 @@ private:
             detail::AssumptionScope scope(context(), conditions_);
             return take(semantics::query(value, property, context()));
         }();
-        if (!result.conditions().empty() && !conditional_) return Verdict::Undetermined;
-        for (const auto &condition : result.conditions()) {
-            bool found = false;
-            for (const auto &existing : conditions_) {
-                if (take(semantics::detail::condition_equal(existing, condition, execution_))) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                take(execution_.terms(conditions_.size() + 1));
-                conditions_.push_back(condition);
-            }
-        }
+        if (!result.conditions().empty() && !conditional()) return Verdict::Undetermined;
+        for (const auto &condition : result.conditions()) assume(condition);
         return result.verdict();
     }
     void assume(semantics::Condition condition) {
@@ -181,12 +172,12 @@ private:
     void assume(const Expression &value, Property property) {
         assume(semantics::Condition{value, property});
     }
-    void require(const Expression &value, Property property) {
+    void require(const Expression &value, Property property, bool retain = false) {
         const auto verdict = proof(value, property);
         if (verdict == Verdict::Disproven)
             throw Failure{ErrorCode::Domain, "derivative is outside its domain"};
         if (verdict == Verdict::Undetermined) {
-            if (!conditional_) throw Unresolved{};
+            if (!conditional() && !retain) throw Unresolved{};
             assume(value, property);
         }
     }
@@ -198,8 +189,21 @@ private:
         detail::AssumptionScope scope(context(), variable_, domain_);
         return proof(value, Property::Real) == Verdict::Proven;
     }
+    bool real_germ(const Expression &argument) {
+        if (real_valued() || real_path(argument)) return true;
+        if (domain_ != BindingDomain::Real) return false;
+        // A strict sign at the evaluation point also holds on an open real interval.
+        for (auto sign : {Property::Positive, Property::Negative}) {
+            if (proof(point_, sign) != Verdict::Proven) continue;
+            detail::AssumptionScope coordinate(context(), variable_, domain_);
+            const std::vector<semantics::Condition> interval{{variable_, sign}};
+            detail::AssumptionScope region(context(), interval);
+            return proof(argument, Property::Real) == Verdict::Proven;
+        }
+        return false;
+    }
     void logarithmic_region(const Expression &argument, const Expression &value, bool real_axis = true) {
-        if (real_valued_ && real_axis) {
+        if (real_valued() && real_axis) {
             require(value, Property::Positive);
             return;
         }
@@ -207,12 +211,12 @@ private:
         if (real_axis && real_path(argument)) return;
         const auto interior = proof(value, Property::PrincipalLogInterior);
         if (interior == Verdict::Proven) return;
-        if (conditional_ && interior == Verdict::Undetermined) assume(value, Property::PrincipalLogInterior);
+        if (conditional() && interior == Verdict::Undetermined) assume(value, Property::PrincipalLogInterior);
         else throw Unresolved{};
     }
     Expression arithmetic(Kind kind, Expression left, Expression right) {
         const auto a = left.number_properties(), b = right.number_properties();
-        if (conditional_ && !real_valued_ && left.shape() == Shape{} && right.shape() == Shape{} &&
+        if (mode_ == Mode::Conditional && left.shape() == Shape{} && right.shape() == Shape{} &&
             !left.quantity() && !right.quantity() && !left.precision() && !right.precision() &&
             !(a && b)) {
             const bool zero_or_one = (a && (a->zero || same_structure(left, one_))) ||
@@ -232,28 +236,26 @@ private:
         return simplified(take(detail::binary(kind, std::move(left), std::move(right), execution_)));
     }
     Expression function(Function target, Expression argument) {
-        const bool deferred = conditional_ && !real_valued_ && argument.shape() == Shape{} &&
+        const bool deferred = mode_ == Mode::Conditional && argument.shape() == Shape{} &&
             !argument.quantity() && !argument.precision() && !argument.number_properties();
         auto value = take(apply(target, std::move(argument), context()));
         return deferred ? value : simplified(value);
     }
     Expression negative(Expression value) {
-        if (conditional_ && !real_valued_ && value.shape() == Shape{} &&
+        if (mode_ == Mode::Conditional && value.shape() == Shape{} &&
             !value.quantity() && !value.precision() && !value.number_properties())
             return take(detail::make_compound(Kind::Negate,
                 detail::Children(std::move(value)), 0, 0, 0, execution_));
         return take(negate(std::move(value), context()));
     }
 
-    void positive_region(const Expression &value) {
-        const auto verdict = proof(value, Property::Positive);
-        if (verdict == Verdict::Proven) return;
-        if (conditional_ && verdict == Verdict::Undetermined) assume(value, Property::Positive);
-        else throw Unresolved{};
+    bool same_operand(const Expression &left, const Expression &right) {
+        return structural_hash(left) == structural_hash(right) &&
+            take(detail::structural_equal(left, right, execution_));
     }
 
     Expression circular_radicand(const Expression &argument, const Expression &point) {
-        if (real_valued_ && (argument.function() == Function::Sin ||
+        if (real_valued() && (argument.function() == Function::Sin ||
             argument.function() == Function::Cos) && argument.child_count() == 1 &&
             real_path(take(argument.child(0)))) {
             const auto complement = function(argument.function() == Function::Sin ?
@@ -339,25 +341,220 @@ private:
             require(arithmetic(Kind::Subtract, one_,
                 arithmetic(Kind::Multiply, point, point)), Property::Positive);
             break;
-        case Function::Log:
+        case Function::Log: {
             require(point, Property::Positive);
-            require(at(take(value.child(1))), Property::Positive);
-            require(arithmetic(Kind::Subtract, at(take(value.child(1))), one_), Property::Nonzero);
+            const auto base = take(value.child(1));
+            require(at(base), Property::Positive);
+            require(arithmetic(Kind::Subtract, at(base), one_), Property::Nonzero);
             break;
+        }
         default: break;
         }
+    }
+
+    Expression bessel_derivative(const Expression &value, const Expression *factor = nullptr) {
+        const auto order = take(value.child(0)), argument = take(value.child(1));
+        if (take(detail::occurs_free(order, variable_, execution_))) throw Unresolved{};
+        require(order, Property::Integer, true);
+        const auto point = at(argument), change = diff(argument);
+        const auto coefficient = factor ? at(*factor) : one_;
+        const auto df = factor ? diff(*factor) : zero_;
+        detail::AssumptionScope scope(context(), conditions_);
+        const auto scaled = factor ? arithmetic(Kind::Multiply, coefficient, change) : change;
+        const auto shifted = [&](Kind direction) {
+            return take(apply(Function::BesselJ, {arithmetic(direction, order, one_), point}, context()));
+        };
+        // DLMF 10.6.1-2. Collect the product rule before introducing any
+        // division by the argument, so the recurrence also holds at zero.
+        if (factor && proof(order, Property::Nonzero) == Verdict::Proven) {
+            const auto left = arithmetic(Kind::Multiply, point, df);
+            const auto right = arithmetic(Kind::Multiply, order, scaled);
+            if (same_operand(left, right))
+                return arithmetic(Kind::Multiply, scaled, shifted(Kind::Subtract));
+            if (same_operand(left, negative(right)))
+                return negative(arithmetic(Kind::Multiply, scaled, shifted(Kind::Add)));
+        }
+        const auto upper = shifted(Kind::Add);
+        const auto slope = zero(order) ? negative(upper) :
+            arithmetic(Kind::Divide, arithmetic(Kind::Subtract, shifted(Kind::Subtract), upper),
+                take(integer(2, context())));
+        auto result = arithmetic(Kind::Multiply, scaled, slope);
+        if (!factor) return result;
+        return arithmetic(Kind::Add, arithmetic(Kind::Multiply, df, at(value)), std::move(result));
+    }
+
+    Expression jacobi_derivative(const Expression &value) {
+        const auto degree = take(value.child(0));
+        if (take(detail::occurs_free(degree, variable_, execution_))) throw Unresolved{};
+        if (zero(degree)) {
+            require(at(value), Property::Finite, true);
+            return zero_;
+        }
+        require(degree, Property::PositiveInteger, true);
+        const auto alpha = take(value.child(1)), beta = take(value.child(2)), argument = take(value.child(3));
+        const auto da = diff(alpha), db = diff(beta), dx = diff(argument);
+        const auto a = at(alpha), b = at(beta), x = at(argument);
+        const auto two = take(integer(2, context()));
+        const auto shifted = [&](const Expression &j) {
+            return take(apply(Function::JacobiP, {arithmetic(Kind::Subtract, degree, j),
+                arithmetic(Kind::Add, a, j), arithmetic(Kind::Add, b, j), x}, context()));
+        };
+        detail::AssumptionScope scope(context(), conditions_);
+        const bool vary_a = !zero(da), vary_b = !zero(db);
+        auto result = zero_;
+        if (!zero(dx)) {
+            const auto scale = arithmetic(Kind::Add, arithmetic(Kind::Add, degree, one_),
+                arithmetic(Kind::Add, a, b));
+            result = arithmetic(Kind::Multiply, arithmetic(Kind::Divide,
+                arithmetic(Kind::Multiply, dx, scale), two), shifted(one_));
+        }
+        if (!vary_a && !vary_b) return result;
+
+        // P_n is [t^n] (1+(x+1)t/2)^(n+a) (1+(x-1)t/2)^(n+b).
+        // Differentiating the powers gives log series with no parameter poles.
+        const auto *number = detail::number(degree);
+        if (!number || degree.precision()) throw Unresolved{};
+        const auto count = take(number->to_u64(execution_));
+        if (count > execution_.limits().max_expansion_terms)
+            throw Failure{ErrorCode::ResourceLimit, "Jacobi derivative exceeds term budget"};
+        const auto plus = vary_a ? arithmetic(Kind::Divide, arithmetic(Kind::Add, x, one_), two) : zero_;
+        const auto minus = vary_b ? arithmetic(Kind::Divide, arithmetic(Kind::Subtract, x, one_), two) : zero_;
+        for (std::uint64_t i = 1; i <= count; ++i) {
+            take(execution_.step());
+            const auto j = take(integer(static_cast<std::int64_t>(i), context()));
+            const auto left = vary_a ? arithmetic(Kind::Multiply, da, arithmetic(Kind::Power, plus, j)) : zero_;
+            const auto right = vary_b ? arithmetic(Kind::Multiply, db, arithmetic(Kind::Power, minus, j)) : zero_;
+            const auto coefficient = arithmetic(Kind::Divide, arithmetic(Kind::Add, left, right), j);
+            result = arithmetic(i % 2 ? Kind::Add : Kind::Subtract, result,
+                arithmetic(Kind::Multiply, coefficient, i == count ? one_ : shifted(j)));
+        }
+        return result;
+    }
+
+    void real_elliptic_argument(const Expression &argument) {
+        take(execution_.step());
+        Recursion recursion(execution_);
+        if (!recursion) throw recursion.error();
+        if (real_germ(argument)) return;
+        // An amplitude can be real on a radical chart without being real on
+        // the entire axis. Retain the open chart in the derivative's domain.
+        const auto target = argument.function();
+        if (target == Function::Sqrt || target == Function::Atan ||
+            target == Function::Asin || target == Function::Acos) {
+            const auto inner = take(argument.child(0));
+            real_elliptic_argument(inner);
+            if (target == Function::Sqrt) require(at(inner), Property::Positive, true);
+            if (target == Function::Asin || target == Function::Acos)
+                require(circular_radicand(inner, at(inner)), Property::Positive, true);
+            return;
+        }
+        const auto kind = argument.kind();
+        if (kind != Kind::Add && kind != Kind::Subtract && kind != Kind::Multiply &&
+            kind != Kind::Divide && kind != Kind::Negate) throw Unresolved{};
+        for (std::size_t i = 0; i < argument.child_count(); ++i)
+            real_elliptic_argument(take(argument.child(i)));
+        if (kind == Kind::Divide) require(at(take(argument.child(1))), Property::Nonzero, true);
+    }
+
+    void elliptic_domain(const Expression &value) {
+        if (domain_ != BindingDomain::Real) throw Unresolved{};
+        for (std::size_t i = 0; i < value.child_count(); ++i) {
+            const auto argument = take(value.child(i));
+            if (take(detail::occurs_free(argument, variable_, execution_)))
+                real_elliptic_argument(argument);
+        }
+        // Endpoint positivity alone does not rule out a pole earlier on the path.
+        require(at(value), Property::Finite, true);
+    }
+
+    Expression elliptic_derivative(const Expression &value) {
+        elliptic_domain(value);
+        const auto target = *value.function();
+        const bool third = target == Function::EllipticPi;
+        const auto amplitude = take(value.child(third ? 1 : 0)), parameter = take(value.child(third ? 2 : 1));
+        const auto characteristic = third ? take(value.child(0)) : zero_;
+        const auto dphi = diff(amplitude), dm = diff(parameter), dn = third ? diff(characteristic) : zero_;
+        const auto phi = at(amplitude), m = at(parameter), n = third ? at(characteristic) : zero_;
+        if (zero(phi)) return dphi;
+        const auto add = [&](const Expression &a, const Expression &b) { return arithmetic(Kind::Add, a, b); };
+        const auto sub = [&](const Expression &a, const Expression &b) { return arithmetic(Kind::Subtract, a, b); };
+        const auto mul = [&](const Expression &a, const Expression &b) { return arithmetic(Kind::Multiply, a, b); };
+        const auto div = [&](const Expression &a, const Expression &b) { return arithmetic(Kind::Divide, a, b); };
+        const auto two = take(integer(2, context()));
+        const auto sine = function(Function::Sin, phi);
+        const auto square = arithmetic(Kind::Power, sine, two);
+        const auto radicand = sub(one_, mul(m, square));
+        const auto root = function(Function::Sqrt, radicand);
+        const auto pole = third && n.number_properties() && n.number_properties()->signbit ?
+            add(one_, mul(negative(n), square)) : third ? sub(one_, mul(n, square)) : one_;
+        auto result = zero(dphi) ? zero_ : target == Function::EllipticEIncomplete ?
+            mul(dphi, root) : div(dphi, third ? mul(pole, root) : root);
+        const bool vary_m = !zero(dm), vary_n = third && !zero(dn);
+        if (!vary_m && !vary_n) return result;
+
+        const auto first = [&] { return take(apply(Function::EllipticF, {phi, m}, context())); };
+        const auto second = [&] { return take(apply(Function::EllipticEIncomplete, {phi, m}, context())); };
+        const auto diagonal = [&] { return take(apply(Function::EllipticPi, {m, phi, m}, context())); };
+        const auto boundary = [&] { return mul(sine, function(Function::Cos, phi)); };
+        const auto moment = [&] { return div(sub(phi, boundary()), two); };
+        if (!third) {
+            const bool f = target == Function::EllipticF;
+            if (zero(m)) return add(result, mul(f ? dm : negative(dm), div(moment(), two)));
+            local_require(m, Property::Nonzero);
+            const auto numerator = f ? sub(diagonal(), first()) : sub(second(), first());
+            return add(result, mul(dm, div(numerator, mul(two, m))));
+        }
+
+        const auto gap = sub(m, n);
+        const auto pi = at(value);
+        if (zero(gap)) {
+            // At n=m the two partial integrands coincide up to a factor of two.
+            const auto slope = [&] {
+                if (zero(m)) return moment();
+                const auto offset = sub(m, one_);
+                if (zero(offset))
+                    return div(sub(div(boundary(), mul(mul(radicand, radicand), root)), pi),
+                        take(integer(4, context())));
+                local_require(m, Property::Nonzero);
+                local_require(offset, Property::Nonzero);
+                const auto correction = div(mul(m, boundary()), mul(radicand, root));
+                return div(add(sub(first(), mul(add(one_, m), pi)), correction),
+                    mul(take(integer(3, context())), mul(m, offset)));
+            }();
+            return add(result, mul(add(dn, div(dm, two)), slope));
+        }
+        local_require(gap, Property::Nonzero);
+        if (vary_m) result = add(result, mul(dm, div(sub(diagonal(), pi), mul(two, gap))));
+        if (!vary_n) return result;
+        if (zero(n)) return add(result, mul(dn, div(sub(first(), second()), m)));
+        const auto offset = sub(n, one_);
+        if (zero(offset)) {
+            const auto correction = div(mul(boundary(), root), mul(pole, pole));
+            const auto numerator = add(sub(mul(m, first()), mul(add(one_, m), pi)), correction);
+            return add(result, mul(dn, div(numerator, mul(take(integer(3, context())), sub(one_, m)))));
+        }
+        local_require(n, Property::Nonzero);
+        local_require(offset, Property::Nonzero);
+        const auto nn = mul(n, n);
+        const auto correction = div(mul(nn, mul(boundary(), root)), pole);
+        const auto numerator = add(add(mul(n, second()), mul(gap, first())),
+            sub(mul(sub(nn, m), pi), correction));
+        return add(result, mul(dn, div(numerator, mul(mul(two, n), mul(offset, gap)))));
     }
 
     Expression binary_function(const Expression &value) {
         if (*value.function() != Function::Atan2 && *value.function() != Function::Log &&
             *value.function() != Function::Beta) throw Unresolved{};
         const auto left = take(value.child(0)), right = take(value.child(1));
-        if (*value.function() == Function::Atan2 && !real_valued_ && (!real_path(left) || !real_path(right)))
+        if (*value.function() == Function::Atan2 && !real_valued() && (!real_path(left) || !real_path(right)))
             throw Unresolved{};
-        if (*value.function() == Function::Log && !real_valued_ &&
+        if (*value.function() == Function::Log && !real_valued() &&
             take(detail::occurs_free(right, variable_, execution_)) && !real_path(right))
             throw Unresolved{};
-        const auto a = at(left), b = at(right), da = diff(left), db = diff(right);
+        const bool same = same_operand(left, right);
+        const auto a = at(left), b = same ? a : at(right);
+        const auto premises = conditions_.size();
+        const auto da = diff(left), db = same && premises == conditions_.size() ? da : diff(right);
         switch (*value.function()) {
         case Function::Atan2: {
             const auto denominator = arithmetic(Kind::Add,
@@ -370,7 +567,7 @@ private:
                 const auto smooth = take(relations::logical_or(off_axis, right_half_plane, context()));
                 const auto verdict = proof(smooth, Property::Truth);
                 if (verdict != Verdict::Proven) {
-                    if (conditional_ && verdict == Verdict::Undetermined) assume(smooth, Property::Truth);
+                    if (conditional() && verdict == Verdict::Undetermined) assume(smooth, Property::Truth);
                     else throw Unresolved{};
                 }
             }
@@ -378,7 +575,7 @@ private:
                 arithmetic(Kind::Multiply, b, da), arithmetic(Kind::Multiply, a, db)), denominator);
         }
         case Function::Log: {
-            positive_region(b);
+            local_require(b, Property::Positive);
             require(arithmetic(Kind::Subtract, b, one_), Property::Nonzero);
             logarithmic_region(left, a);
             const auto logarithm = function(Function::Ln, b);
@@ -389,8 +586,8 @@ private:
                 arithmetic(Kind::Multiply, b, arithmetic(Kind::Multiply, logarithm, logarithm))));
         }
         case Function::Beta: {
-            positive_region(a);
-            positive_region(b);
+            local_require(a, Property::Positive);
+            local_require(b, Property::Positive);
             const auto common = function(Function::Digamma, arithmetic(Kind::Add, a, b));
             const auto change = arithmetic(Kind::Add,
                 arithmetic(Kind::Multiply, da, arithmetic(Kind::Subtract, function(Function::Digamma, a), common)),
@@ -461,7 +658,7 @@ private:
             try {
                 // Proportional affine sums need not cancel as a quotient.
                 // Search at the symbolic coordinate, never at the task's point.
-                Differentiation search(context(), variable_, variable_, domain_, false);
+                Differentiation search(context(), {variable_, variable_, domain_}, Mode::Direct);
                 const auto change = search.diff(argument);
                 if (zero(change)) return std::nullopt;
                 candidate = quotient(search.diff(multiplier), change);
@@ -480,9 +677,11 @@ private:
     }
 
     Expression power_derivative(const Expression &base, const Expression &exponent) {
-        const auto a = at(base), b = at(exponent);
-        const auto da = diff(base), db = diff(exponent);
         const auto *number = detail::number(exponent);
+        const bool same = !number && same_operand(base, exponent);
+        const auto a = at(base), b = same ? a : at(exponent);
+        const auto premises = conditions_.size();
+        const auto da = diff(base);
         if (number && number->is_integer()) {
             if (number->is_zero() || number->is_negative()) require(a, Property::Nonzero);
             if (number->is_zero()) return zero_;
@@ -490,6 +689,7 @@ private:
             return arithmetic(Kind::Multiply, arithmetic(Kind::Multiply, b,
                 arithmetic(Kind::Power, a, arithmetic(Kind::Subtract, b, one_))), da);
         }
+        const auto db = same && premises == conditions_.size() ? da : diff(exponent);
         if (zero(a) && proof(arithmetic(Kind::Subtract, b, one_), Property::Positive) == Verdict::Proven)
             return zero_;
         // Interior analyticity supplies the chain rule for principal powers.
@@ -510,7 +710,7 @@ private:
         if (target == Function::Atan) {
             const auto denominator = arithmetic(Kind::Add, one_, square);
             require(denominator, Property::Nonzero);
-            if (real_valued_) require(point, Property::Real);
+            if (real_valued()) require(point, Property::Real);
             else if (proof(point, Property::Real) != Verdict::Proven && !real_path(argument)) {
                 const auto imaginary = take(complex(zero_, one_, context()));
                 const auto product = arithmetic(Kind::Multiply, imaginary, point);
@@ -520,7 +720,7 @@ private:
             return arithmetic(Kind::Divide, change, denominator);
         }
         const auto radicand = circular_radicand(argument, point);
-        if (real_valued_) {
+        if (real_valued()) {
             require(point, Property::Real);
             if (radicand.kind() == Kind::Power &&
                 same_structure(take(radicand.child(1)), take(integer(2, context()))))
@@ -561,7 +761,7 @@ private:
         const auto square = arithmetic(Kind::Multiply, point, point);
         if (target == Function::Atanh) {
             const auto minus = arithmetic(Kind::Subtract, one_, point);
-            if (real_valued_)
+            if (real_valued())
                 require(arithmetic(Kind::Subtract, one_, square), Property::Positive);
             logarithmic_region(argument, plus);
             logarithmic_region(argument, minus);
@@ -569,7 +769,7 @@ private:
         }
         const auto radicand = arithmetic(Kind::Add, one_, square);
         if (zero(radicand)) throw Unresolved{};
-        if (real_valued_) require(point, Property::Real);
+        if (real_valued()) require(point, Property::Real);
         else if (!real_path(argument)) {
             const auto imaginary = take(complex(zero_, one_, context()));
             const auto product = arithmetic(Kind::Multiply, imaginary, point);
@@ -673,6 +873,10 @@ private:
         std::vector<std::pair<Expression, Expression>> candidates;
         std::vector<semantics::Condition> open;
         auto open_guard = take(relations::relation(RelationOp::Equal, zero_, zero_, context()));
+        const auto at_boundary = [&](const Expression &boundary) {
+            detail::AssumptionScope scope(context(), conditions_);
+            return Differentiation(context(), {variable_, boundary, domain_}, mode_).run(body);
+        };
         for (const auto &boundary : boundaries) {
             const auto distance = arithmetic(Kind::Subtract, point_, boundary);
             const auto result = [&] {
@@ -680,9 +884,7 @@ private:
                 return take(semantics::query(distance, Property::Nonzero, context()));
             }();
             if (result.conditions().empty() && result.verdict() == Verdict::Disproven) {
-                detail::AssumptionScope scope(context(), conditions_);
-                Differentiation worker(context(), variable_, boundary, domain_, conditional_, real_valued_);
-                const auto contact = worker.run(body);
+                const auto contact = at_boundary(boundary);
                 for (const auto &condition : contact.conditions()) assume(condition);
                 return contact.expression();
             }
@@ -697,9 +899,7 @@ private:
         for (const auto &candidate : candidates) {
             const auto &boundary = candidate.first, &distance = candidate.second;
             try {
-                detail::AssumptionScope scope(context(), conditions_);
-                Differentiation worker(context(), variable_, boundary, domain_, conditional_, real_valued_);
-                auto result = worker.run(body);
+                auto result = at_boundary(boundary);
                 take(execution_.terms(contacts.size() + 1));
                 contacts.push_back({take(relations::relation(
                     RelationOp::Equal, point_, boundary, context())), std::move(result)});
@@ -707,7 +907,7 @@ private:
                 return std::nullopt;
             } catch (const Failure &failure) {
                 if (failure.code != ErrorCode::Domain) throw;
-                if (!conditional_) throw Unresolved{};
+                if (!conditional()) throw Unresolved{};
                 take(execution_.terms(excluded.size() + 1));
                 excluded.push_back(distance);
             }
@@ -734,8 +934,7 @@ private:
             {
                 detail::AssumptionScope scope(context(), conditions_);
                 detail::AssumptionScope selected(context(), open);
-                Differentiation worker(context(), local, point_, domain_, conditional_, real_valued_);
-                result = worker.run(fixed);
+                result = Differentiation(context(), {local, point_, domain_}, mode_).run(fixed);
             }
             if (open_truth.verdict() == Verdict::Proven && open_truth.conditions().empty())
                 for (const auto &condition : result->conditions()) assume(condition);
@@ -767,15 +966,16 @@ private:
             if (selected) return diff(take(body.child(*selected)));
             std::vector<semantics::Condition> path;
             auto guard = take(relations::relation(RelationOp::Equal, zero_, zero_, context()));
-            const auto branch = [&](const Expression &value, const Expression &selected_guard,
-                                    const std::vector<semantics::Condition> &premises) {
-                const auto result = [&] {
-                    detail::AssumptionScope declared(context(), conditions_);
-                    detail::AssumptionScope selected(context(), premises);
-                    semantics::detail::ScopedFacts facts(context());
-                    Differentiation worker(context(), variable_, point_, domain_, conditional_, real_valued_);
-                    return worker.run(value);
-                }();
+            const auto on_path = [&](auto operation) {
+                detail::AssumptionScope declared(context(), conditions_);
+                detail::AssumptionScope selected(context(), path);
+                semantics::detail::ScopedFacts facts(context());
+                return operation();
+            };
+            const auto branch = [&](const Expression &value, const Expression &selected_guard) {
+                const auto result = on_path([&] {
+                    return Differentiation(context(), {variable_, point_, domain_}, mode_).run(value);
+                });
                 project(result.conditions(), selected_guard);
                 return result.expression();
             };
@@ -783,19 +983,16 @@ private:
             for (std::size_t i = 0; i + 1 < body.child_count(); i += 2) {
                 take(execution_.step());
                 const auto test = take(body.child(i + 1));
-                Differentiation predicate(context(), variable_, point_, domain_, conditional_, real_valued_);
-                const auto truth = [&] {
-                    detail::AssumptionScope declared(context(), conditions_);
-                    detail::AssumptionScope selected(context(), path);
-                    semantics::detail::ScopedFacts facts(context());
+                Differentiation predicate(context(), {variable_, point_, domain_}, mode_);
+                const auto truth = on_path([&] {
                     predicate.require(test, Property::Defined);
                     return predicate.proof(test, Property::Truth);
-                }();
+                });
                 project(predicate.conditions_, guard);
                 if (truth != Verdict::Disproven) {
                     path.push_back({test, Property::Truth});
                     const auto selected_guard = take(relations::logical_and(guard, test, context()));
-                    auto value = branch(take(body.child(i)), selected_guard, path);
+                    auto value = branch(take(body.child(i)), selected_guard);
                     path.pop_back();
                     if (truth == Verdict::Proven) {
                         if (values.empty()) return value;
@@ -813,7 +1010,7 @@ private:
                 guard = take(relations::logical_and(guard, take(relations::logical_not(test, context())), context()));
             }
             if (body.child_count() % 2) {
-                auto value = branch(take(body.child(body.child_count() - 1)), guard, path);
+                auto value = branch(take(body.child(body.child_count() - 1)), guard);
                 if (values.empty()) return value;
                 values.push_back(std::move(value));
             }
@@ -821,13 +1018,71 @@ private:
             return take(detail::rebuild_structure(body, detail::Children(std::move(values)), execution_));
         }
         if (auto result = piecewise_structure(body)) return std::move(*result);
+        if (domain_ == BindingDomain::Real && body.shape() == Shape{} &&
+            !take(detail::occurs_free(point_, variable_, execution_))) {
+            const auto select = [&](LimitDirection side) {
+                detail::AssumptionScope declared(context(), conditions_);
+                detail::AssumptionScope local(context(), variable_, domain_);
+                return take(detail::select_piecewise_near(body, {variable_, point_, domain_, side}, context()));
+            };
+            const auto left = select(LimitDirection::FromBelow);
+            const auto right = select(LimitDirection::FromAbove);
+            if (left && right) {
+                const auto a = take(body.child(*left));
+                if (*left == *right) return difference_quotient(a, at(body));
+                const auto b = take(body.child(*right));
+                if (auto slope = contact(body, a, b)) return std::move(*slope);
+            }
+        }
         return difference_quotient(body);
     }
 
+    std::optional<Expression> contact(const Expression &body, const Expression &left, const Expression &right) {
+        // Smooth extensions give the two jets. A singular extension instead
+        // needs the original difference quotient, including its point value.
+        const auto slope = [&](const Expression &branch) -> std::optional<Expression> {
+            detail::AssumptionScope declared(context(), conditions_);
+            try {
+                const auto result = Differentiation(context(), {variable_, point_, domain_},
+                    real_valued() ? Mode::RealValued : Mode::Direct).run(branch);
+                if (result.conditions().empty()) return result.expression();
+            } catch (const Unresolved &) {
+                return std::nullopt;
+            } catch (const Failure &failure) {
+                if (failure.code != ErrorCode::Domain) throw;
+            }
+            return std::nullopt;
+        };
+        const auto a = slope(left);
+        if (!a) return std::nullopt;
+        const auto b = slope(right);
+        if (!b) return std::nullopt;
+        const auto value = at(body);
+        require(value, Property::Finite);
+        const auto match = [&](const Expression &x, const Expression &y) {
+            if (same_operand(x, y)) return;
+            const auto difference = arithmetic(Kind::Subtract, x, y);
+            const auto unequal = proof(difference, Property::Nonzero);
+            if (unequal == Verdict::Proven)
+                throw Failure{ErrorCode::Domain, "piecewise derivative does not exist"};
+            if (unequal == Verdict::Undetermined) {
+                if (!conditional()) throw Unresolved{};
+                assume(difference, Property::Zero);
+            }
+        };
+        match(at(left), value);
+        match(at(right), value);
+        match(*a, *b);
+        return *a;
+    }
+
     Expression difference_quotient(const Expression &body) {
+        return difference_quotient(body, at(body));
+    }
+
+    Expression difference_quotient(const Expression &body, const Expression &value) {
         const auto shape = body.shape();
         if (domain_ != BindingDomain::Real || (shape && shape->kind != ShapeKind::Scalar)) throw Unresolved{};
-        const auto value = at(body);
         require(value, Property::Finite);
         const auto local = [&] {
             if (!take(detail::occurs_free(point_, variable_, execution_))) return variable_;
@@ -836,8 +1091,10 @@ private:
         }();
         const auto replaced = same_structure(local, variable_) ? body :
             take(substitute(body, take(rule(variable_, local, context())), context()));
-        auto numerator = take(detail::make_compound(Kind::Subtract, {replaced, value}, 0, 0, 0, execution_));
-        auto denominator = take(detail::make_compound(Kind::Subtract, {local, point_}, 0, 0, 0, execution_));
+        auto numerator = same_structure(value, zero_) ? replaced :
+            take(detail::make_compound(Kind::Subtract, {replaced, value}, 0, 0, 0, execution_));
+        auto denominator = same_structure(point_, zero_) ? local :
+            take(detail::make_compound(Kind::Subtract, {local, point_}, 0, 0, 0, execution_));
         auto quotient = take(detail::make_compound(Kind::Divide,
             {std::move(numerator), std::move(denominator)}, 0, 0, 0, execution_));
         auto input = take(lmcas::limit(std::move(quotient),
@@ -846,7 +1103,7 @@ private:
         const auto *result = std::get_if<Result>(&limit);
         if (!result) throw Failure{ErrorCode::Domain, "derivative does not exist"};
         if (result->kind() == ResultKind::Unevaluated ||
-            (result->kind() == ResultKind::Conditional && !conditional_)) throw Unresolved{};
+            (result->kind() == ResultKind::Conditional && !conditional())) throw Unresolved{};
         for (const auto &condition : result->conditions()) assume(condition);
         require(result->expression(), Property::Finite);
         return result->expression();
@@ -855,7 +1112,7 @@ private:
     void local_require(const Expression &value, Property property) {
         const auto verdict = proof(value, property);
         if (verdict == Verdict::Proven) return;
-        if (conditional_ && verdict == Verdict::Undetermined) assume(value, property);
+        if (conditional() && verdict == Verdict::Undetermined) assume(value, property);
         else throw Unresolved{};
     }
 
@@ -866,7 +1123,7 @@ private:
         if (value.kind() == Kind::Primitive) {
             const auto argument = take(value.child(1));
             continuous(argument);
-            primitive_continuous(value, at(argument));
+            continuous_integrand(value, at(argument));
             return;
         }
         if (!take(detail::occurs_free(value, variable_, execution_))) {
@@ -905,13 +1162,70 @@ private:
             }
             return;
         }
+        if (value.function() == Function::EllipticF || value.function() == Function::EllipticEIncomplete ||
+            value.function() == Function::EllipticPi) {
+            elliptic_domain(value);
+            for (std::size_t i = 0; i < value.child_count(); ++i) continuous(take(value.child(i)));
+            return;
+        }
+        if (value.function() == Function::JacobiP) {
+            const auto degree = take(value.child(0));
+            if (take(detail::occurs_free(degree, variable_, execution_))) throw Unresolved{};
+            require(degree, Property::Natural);
+            for (std::size_t i = 1; i < value.child_count(); ++i) continuous(take(value.child(i)));
+            return;
+        }
+        if (value.function() == Function::BesselJ) {
+            const auto order = take(value.child(0));
+            if (take(detail::occurs_free(order, variable_, execution_))) throw Unresolved{};
+            require(order, Property::Integer);
+            continuous(take(value.child(1)));
+            return;
+        }
         if (value.kind() == Kind::Call && value.function() && value.child_count() == 1) {
             const auto argument = take(value.child(0));
             switch (*value.function()) {
             case Function::Sin: case Function::Cos: case Function::Exp: case Function::Expm1:
             case Function::Sinh: case Function::Cosh: case Function::Erf: case Function::Erfc:
+            case Function::Si:
                 continuous(argument);
                 return;
+            case Function::Gamma: case Function::Digamma: case Function::Zeta:
+                continuous(argument);
+                local_require(at(value), Property::Finite);
+                return;
+            case Function::Ei: case Function::E1: case Function::Ci:
+                continuous(argument);
+                local_require(at(argument), *value.function() == Function::Ei && real_germ(argument)
+                    ? Property::Nonzero : Property::PrincipalLogInterior);
+                return;
+            case Function::Li: {
+                continuous(argument);
+                const auto point = at(argument);
+                const auto offset = arithmetic(Kind::Subtract, point, one_);
+                if (real_path(argument)) {
+                    local_require(point, Property::Positive);
+                    local_require(offset, Property::Nonzero);
+                } else local_require(offset, Property::PrincipalLogInterior);
+                return;
+            }
+            case Function::EllipticE: case Function::EllipticK:
+                continuous(argument);
+                local_require(arithmetic(Kind::Subtract, one_, at(argument)), Property::PrincipalLogInterior);
+                return;
+            case Function::LambertW: case Function::LambertWMinusOne: {
+                continuous(argument);
+                const auto point = at(argument);
+                const bool lower = *value.function() == Function::LambertWMinusOne;
+                if (lower && !real_path(argument))
+                    local_require(point, Property::PrincipalLogInterior);
+                else {
+                    if (lower) local_require(negative(point), Property::Positive);
+                    local_require(arithmetic(Kind::Add, point, function(Function::Exp, negative(one_))),
+                        Property::PrincipalLogInterior);
+                }
+                return;
+            }
             case Function::Ln: case Function::Log10: case Function::Sqrt:
                 continuous(argument);
                 if (real_path(argument)) local_require(at(argument), Property::Positive);
@@ -932,9 +1246,9 @@ private:
         throw Unresolved{};
     }
 
-    void primitive_continuous(const Expression &value, const Expression &point) {
+    Expression continuous_integrand(const Expression &value, const Expression &point) {
         const auto *bound = detail::binding_variable(value);
-        const auto body = take(value.child(0));
+        auto body = take(value.child(0));
         if ((!same_structure(*bound, variable_) &&
              take(detail::occurs_free(body, variable_, execution_))) || value.precision() != 0)
             throw Unresolved{};
@@ -943,25 +1257,74 @@ private:
         local_require(point, domain == BindingDomain::Real ? Property::Real : Property::Finite);
         const auto local = take(detail::fresh_variable(bound->symbol_name(), {&value, &point, &variable_}, execution_));
         const auto integrand = take(substitute(body, take(rule(*bound, local, context())), context()));
-        Differentiation proof(context(), local, point, domain, conditional_, real_valued_);
+        Differentiation proof(context(), {local, point, domain}, mode_);
         {
             detail::AssumptionScope scope(context(), conditions_);
             proof.continuous(integrand);
         }
-        for (const auto &condition : proof.conditions_) {
-            take(execution_.terms(conditions_.size() + 1));
-            conditions_.push_back(condition);
-        }
+        for (auto &condition : proof.conditions_) assume(std::move(condition));
+        return body;
     }
 
     Expression primitive_derivative(const Expression &value) {
         const auto argument = take(value.child(1)), point = at(argument);
-        primitive_continuous(value, point);
+        auto body = continuous_integrand(value, point);
         // Local continuity certifies a finite image, including nested primitives
         // whose global definedness deliberately remains unknown.
-        const auto image = simplified(take(substitute(take(value.child(0)),
+        const auto image = simplified(take(substitute(std::move(body),
             take(rule(*detail::binding_variable(value), point, context())), context())));
         return arithmetic(Kind::Multiply, image, diff(argument));
+    }
+
+    Expression trigamma(const Expression &point) {
+        using detail::Number;
+        const auto *n = detail::number(point);
+        if (!n || !n->is_finite() || point.precision()) throw Unresolved{};
+        const auto one = take(Number::integer(1, execution_));
+        const auto two = take(Number::integer(2, execution_));
+        if (n->is_integer()) {
+            if (n->is_negative() || n->is_zero()) throw Failure{ErrorCode::Domain, "digamma has a pole"};
+        } else if (take(take(n->rational_parts(execution_))[1].compare(two, execution_)) != 0) {
+            throw Unresolved{};
+        }
+        // DLMF 5.15.1, 5.15.3, 5.15.5: start at 1 or 1/2.
+        auto base = take(Number::divide(one, n->is_integer() ? one : two, execution_));
+        const auto shift = take(Number::subtract(*n, base, execution_));
+        const auto count = take(detail::gamma_shift_count(shift, execution_));
+        if (shift.is_negative()) base = take(n->exact_value(execution_));
+        auto offset = take(Number::integer(0, execution_));
+        for (std::size_t k = 0; k < count; ++k) {
+            take(execution_.step());
+            const auto square = take(Number::multiply(base, base, execution_));
+            const auto term = take(Number::divide(one, square, execution_));
+            offset = take(Number::add(offset, term, execution_));
+            base = take(Number::add(base, one, execution_));
+        }
+        const auto pi = function(Function::Acos, negative(one_));
+        const auto initial = arithmetic(Kind::Divide, arithmetic(Kind::Multiply, pi, pi),
+            take(integer(n->is_integer() ? 6 : 2, context())));
+        return arithmetic(shift.is_negative() ? Kind::Add : Kind::Subtract, initial,
+            take(detail::make_number(std::move(offset), execution_)));
+    }
+
+    Expression zeta_slope(const Expression &point) {
+        const auto *n = detail::number(point);
+        if (!n || !n->is_finite() || point.precision() || !n->is_integer()) throw Unresolved{};
+        if (same_structure(point, one_)) throw Failure{ErrorCode::Domain, "zeta has a pole at one"};
+        const auto twos = n->is_zero() ? 0 : take(n->trailing_zeros(execution_));
+        if (!n->is_zero() && (!n->is_negative() || !twos)) throw Unresolved{};
+        const auto two = take(integer(2, context()));
+        const auto period = arithmetic(Kind::Multiply, two, function(Function::Acos, negative(one_)));
+        if (n->is_zero())
+            return negative(arithmetic(Kind::Divide, function(Function::Ln, period), two));
+        // Differentiate the sine factor in the functional equation at a trivial zero.
+        const auto degree = negative(point);
+        const auto reflected = arithmetic(Kind::Add, one_, degree);
+        auto numerator = arithmetic(Kind::Multiply, function(Function::Gamma, reflected),
+            function(Function::Zeta, reflected));
+        if (twos == 1) numerator = negative(numerator);
+        return arithmetic(Kind::Divide, numerator, arithmetic(Kind::Multiply, two,
+            arithmetic(Kind::Power, period, degree)));
     }
 
     Expression diff(const Expression &value) {
@@ -976,7 +1339,16 @@ private:
         if (value.kind() == Kind::Vector || value.kind() == Kind::Matrix || value.kind() == Kind::Tensor) {
             std::vector<Expression> children;
             children.reserve(value.child_count());
-            for (std::size_t i = 0; i < value.child_count(); ++i) children.push_back(diff(take(value.child(i))));
+            const auto &entries = detail::compound(*detail::ExpressionAccess::get(value))->children;
+            auto premises = conditions_.size();
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                if (i && premises == conditions_.size() && same_operand(entries[i], entries[i - 1])) {
+                    children.push_back(children.back());
+                } else {
+                    premises = conditions_.size();
+                    children.push_back(diff(entries[i]));
+                }
+            }
             return take(detail::rebuild_structure(value, std::move(children), execution_));
         }
         if (value.kind() == Kind::Primitive) return primitive_derivative(value);
@@ -998,23 +1370,59 @@ private:
             }
             return take(complex(diff(real), diff(imaginary), context()));
         }
-        if (value.kind() == Kind::Add || value.kind() == Kind::Subtract)
-            return arithmetic(value.kind(), diff(take(value.child(0))), diff(take(value.child(1))));
+        if (value.kind() == Kind::Add || value.kind() == Kind::Subtract) {
+            const auto left = take(value.child(0)), right = take(value.child(1));
+            if (!same_operand(left, right)) return arithmetic(value.kind(), diff(left), diff(right));
+            const auto premises = conditions_.size();
+            const auto change = diff(left);
+            return arithmetic(value.kind(), change, premises == conditions_.size() ? change : diff(right));
+        }
         if (value.kind() == Kind::Multiply) {
             const auto left = take(value.child(0)), right = take(value.child(1));
+            if (left.function() == Function::BesselJ && take(detail::occurs_free(left, variable_, execution_)))
+                return bessel_derivative(left, &right);
+            if (right.function() == Function::BesselJ && take(detail::occurs_free(right, variable_, execution_)))
+                return bessel_derivative(right, &left);
+            // u Si(u) has a regular derivative even where sin(u)/u is removable.
+            if (left.function() == Function::Si || right.function() == Function::Si) {
+                const auto &si = left.function() == Function::Si ? left : right;
+                const auto &u = left.function() == Function::Si ? right : left;
+                if (take(detail::structural_equal(u, take(si.child(0)), execution_))) {
+                    const auto point = at(u);
+                    return arithmetic(Kind::Multiply, diff(u), arithmetic(Kind::Add,
+                        function(Function::Si, point), function(Function::Sin, point)));
+                }
+            }
             if (auto result = absolute_product(left, right)) return std::move(*result);
             if (auto result = absolute_product(right, left)) return std::move(*result);
+            if (same_operand(left, right)) {
+                const auto premises = conditions_.size();
+                const auto change = diff(left), point = at(left);
+                const auto other = premises == conditions_.size() ? change : diff(right);
+                return arithmetic(Kind::Add, arithmetic(Kind::Multiply, change, point),
+                    arithmetic(Kind::Multiply, point, other));
+            }
             return arithmetic(Kind::Add, arithmetic(Kind::Multiply, diff(left), at(right)),
                 arithmetic(Kind::Multiply, at(left), diff(right)));
         }
         if (value.kind() == Kind::Divide) {
             const auto left = take(value.child(0)), right = take(value.child(1));
             const auto denominator = at(right);
-            require(denominator, Property::Nonzero);
-            return arithmetic(Kind::Divide,
-                arithmetic(Kind::Subtract, arithmetic(Kind::Multiply, diff(left), denominator),
-                    arithmetic(Kind::Multiply, at(left), diff(right))),
-                arithmetic(Kind::Multiply, denominator, denominator));
+            // The free coordinate of a symbolic real derivative retains the
+            // quotient's excluded points, including holes lost by cancellation.
+            require(denominator, Property::Nonzero,
+                domain_ == BindingDomain::Real && same_structure(variable_, point_));
+            const auto numerator = [&] {
+                if (!same_operand(left, right))
+                    return arithmetic(Kind::Subtract, arithmetic(Kind::Multiply, diff(left), denominator),
+                        arithmetic(Kind::Multiply, at(left), diff(right)));
+                const auto premises = conditions_.size();
+                const auto change = diff(right);
+                const auto other = premises == conditions_.size() ? change : diff(left);
+                return arithmetic(Kind::Subtract, arithmetic(Kind::Multiply, other, denominator),
+                    arithmetic(Kind::Multiply, denominator, change));
+            }();
+            return arithmetic(Kind::Divide, numerator, arithmetic(Kind::Multiply, denominator, denominator));
         }
         if (value.kind() == Kind::Power)
             return power_derivative(take(value.child(0)), take(value.child(1)));
@@ -1022,7 +1430,7 @@ private:
             value.child_count() == 1 && value.shape() == Shape{}) {
             const auto argument = take(value.child(0));
             const auto change = diff(argument), point = at(argument);
-            if (!real_valued_ && !real_path(argument)) throw Unresolved{};
+            if (!real_valued() && !real_path(argument)) throw Unresolved{};
             require(point, Property::Real);
             require(change, Property::Real);
             require(at(value), Property::Real);
@@ -1034,11 +1442,38 @@ private:
             return arithmetic(Kind::Multiply, slope, change);
         }
         if (value.kind() == Kind::Call && value.function()) {
+            if (*value.function() == Function::RootOf) {
+                const auto root = at(value);
+                auto partial = zero_;
+                auto slope = take(integer(static_cast<std::int64_t>(value.child_count() - 1), context()));
+                for (std::size_t i = value.child_count() - 1; i; --i) {
+                    const auto coefficient = take(value.child(i));
+                    partial = arithmetic(Kind::Add, arithmetic(Kind::Multiply, partial, root), diff(coefficient));
+                    if (i > 1) {
+                        auto degree = take(integer(static_cast<std::int64_t>(i - 1), context()));
+                        slope = arithmetic(Kind::Add, arithmetic(Kind::Multiply, slope, root),
+                            arithmetic(Kind::Multiply, degree, at(coefficient)));
+                    }
+                }
+                const auto regular = proof(slope, Property::Nonzero);
+                if (regular == Verdict::Disproven) throw Unresolved{};
+                if (regular == Verdict::Undetermined) assume(slope, Property::Nonzero);
+                return arithmetic(Kind::Divide, negative(partial), slope);
+            }
+            if (*value.function() == Function::BesselJ) return bessel_derivative(value);
+            if (*value.function() == Function::JacobiP) return jacobi_derivative(value);
+            if (*value.function() == Function::EllipticF || *value.function() == Function::EllipticEIncomplete ||
+                *value.function() == Function::EllipticPi) return elliptic_derivative(value);
             if (value.child_count() != 1) return binary_function(value);
             const auto argument = take(value.child(0));
             if (*value.function() == Function::Ln && argument.function() == Function::Abs &&
                 domain_ == BindingDomain::Real) {
                 const auto inner = take(argument.child(0));
+                if (inner.function() == Function::Gamma && real_path(take(inner.child(0)))) {
+                    const auto u = take(inner.child(0)), point = at(u);
+                    require(function(Function::Gamma, point), Property::Defined);
+                    return arithmetic(Kind::Multiply, function(Function::Digamma, point), diff(u));
+                }
                 const auto change = diff(inner), point = at(inner);
                 require(point, Property::Nonzero);
                 return function(Function::RealPart, arithmetic(Kind::Divide, change, point));
@@ -1080,26 +1515,33 @@ private:
                 require(point, Property::Nonzero);
                 return arithmetic(Kind::Divide,
                     arithmetic(Kind::Multiply, function(Function::Sin, point), change), point);
+            case Function::E1:
+                logarithmic_region(argument, point, false);
+                return arithmetic(Kind::Divide, arithmetic(Kind::Multiply,
+                    function(Function::Exp, negative(point)), negative(change)), point);
             case Function::Ei:
             case Function::Ci:
-                logarithmic_region(argument, point, *value.function() == Function::Ei);
+                if (*value.function() == Function::Ei && real_germ(argument))
+                    require(point, Property::Nonzero);
+                else logarithmic_region(argument, point, false);
                 return arithmetic(Kind::Divide, arithmetic(Kind::Multiply,
                     function(*value.function() == Function::Ei ? Function::Exp : Function::Cos, point), change), point);
             case Function::Li: {
-                if (real_path(argument)) positive_region(point);
+                if (real_path(argument)) local_require(point, Property::Positive);
                 else logarithmic_region(argument, point, false);
                 const auto logarithm = function(Function::Ln, point);
                 if (real_path(argument)) require(logarithm, Property::Nonzero);
                 else logarithmic_region(argument, logarithm, false);
                 return arithmetic(Kind::Divide, change, logarithm);
             }
-            case Function::Gamma:
-            case Function::LogGamma: {
-                positive_region(point);
-                auto result = arithmetic(Kind::Multiply, function(Function::Digamma, point), change);
-                if (*value.function() == Function::Gamma)
-                    result = arithmetic(Kind::Multiply, function(Function::Gamma, point), result);
-                return result;
+            case Function::LogGamma:
+                local_require(point, Property::Positive);
+                return arithmetic(Kind::Multiply, function(Function::Digamma, point), change);
+            case Function::Gamma: {
+                const auto gamma = function(Function::Gamma, point);
+                require(gamma, Property::Defined);
+                return arithmetic(Kind::Multiply, gamma,
+                    arithmetic(Kind::Multiply, function(Function::Digamma, point), change));
             }
             case Function::LambertW:
             case Function::LambertWMinusOne: {
@@ -1107,11 +1549,10 @@ private:
                 if (target == Function::LambertW && zero(point)) return change;
                 const auto shifted = arithmetic(Kind::Add, point, function(Function::Exp, negative(one_)));
                 if (real_path(argument)) {
-                    positive_region(shifted);
-                    if (target == Function::LambertWMinusOne) positive_region(negative(point));
+                    local_require(shifted, Property::Positive);
+                    if (target == Function::LambertWMinusOne) local_require(negative(point), Property::Positive);
                 } else {
-                    if (target == Function::LambertWMinusOne) throw Unresolved{};
-                    logarithmic_region(argument, shifted, false);
+                    logarithmic_region(argument, target == Function::LambertWMinusOne ? point : shifted, false);
                 }
                 const auto w = function(target, point);
                 return arithmetic(Kind::Divide,
@@ -1127,7 +1568,7 @@ private:
                         arithmetic(Kind::Divide, pi, take(integer(first ? 8 : -8, context()))));
                 }
                 const auto complement = arithmetic(Kind::Subtract, one_, point);
-                if (real_valued_) require(complement, Property::Positive);
+                if (real_valued()) require(complement, Property::Positive);
                 else logarithmic_region(argument, complement, false);
                 require(point, Property::Nonzero);
                 auto denominator = arithmetic(Kind::Multiply, take(integer(2, context())), point);
@@ -1139,8 +1580,8 @@ private:
                 const auto numerator = arithmetic(Kind::Subtract, function(Function::EllipticE, point), k);
                 return arithmetic(Kind::Multiply, change, arithmetic(Kind::Divide, numerator, denominator));
             }
-            case Function::Zeta:
-            case Function::Digamma:
+            case Function::Zeta: return arithmetic(Kind::Multiply, zeta_slope(point), change);
+            case Function::Digamma: return arithmetic(Kind::Multiply, trigamma(point), change);
             case Function::Max:
             case Function::Min:
             case Function::Sign:
@@ -1148,8 +1589,18 @@ private:
             case Function::Ceil:
             case Function::Round:
             case Function::Beta:
+            case Function::BesselJ:
+            case Function::JacobiP:
+            case Function::EllipticF:
+            case Function::EllipticEIncomplete:
+            case Function::EllipticPi:
+            case Function::Factorial:
+            case Function::Binomial:
+            case Function::Rising:
+            case Function::Falling:
             case Function::Atan2:
             case Function::Remainder:
+            case Function::RootOf:
             case Function::Log: throw Unresolved{};
             case Function::Tan:
             case Function::Cot:
@@ -1219,31 +1670,28 @@ private:
     }
 
     Execution execution_;
-    const Expression &variable_;
-    Expression point_;
+    Expression variable_, point_;
     BindingDomain domain_;
     Rule replacement_;
     Expression zero_, one_;
-    bool conditional_;
-    bool real_valued_;
+    Mode mode_;
     std::vector<semantics::Condition> conditions_;
 };
 
-Outcome<Result> differentiate_input(Expression input, Context &context, bool conditional,
-                                  bool real_valued = false) {
+Outcome<Result> differentiate_input(Expression input, Context &context, Mode mode) {
     return detail::guarded([&]() -> Outcome<Result> {
         try {
             Execution execution(context);
             take(detail::measure(input, execution));
             if (input.kind() != Kind::Derivative)
                 return Failure{ErrorCode::InvalidArgument, "differentiation requires a Derivative expression"};
-            if (real_valued && input.binding_scope()->domain != BindingDomain::Real)
+            if (mode == Mode::RealValued && input.binding_scope()->domain != BindingDomain::Real)
                 return Failure{ErrorCode::InvalidArgument, "real differentiation requires a real coordinate"};
             const auto *variable = detail::binding_variable(input);
             Recursion recursion(execution);
             if (!recursion) return recursion.error();
-            return Differentiation(context, *variable, take(input.child(1)),
-                input.binding_scope()->domain, conditional, real_valued).run(take(input.child(0)));
+            return Differentiation(context, {*variable, take(input.child(1)), input.binding_scope()->domain},
+                mode).run(take(input.child(0)));
         } catch (const Unresolved &) {
             return Access::result(ResultKind::Unevaluated, std::move(input), {});
         } catch (const Failure &failure) {
@@ -1252,7 +1700,7 @@ Outcome<Result> differentiate_input(Expression input, Context &context, bool con
     });
 }
 
-Outcome<Result> differentiate_value(Expression value, Expression variable, Context &context, bool conditional) {
+Outcome<Result> differentiate_value(Expression value, Expression variable, Context &context, Mode mode) {
     if (!variable || variable.kind() != Kind::Symbol)
         return Failure{ErrorCode::InvalidArgument, "differentiation variable must be a symbol"};
     auto real = semantics::query(variable, Property::Real, context);
@@ -1261,32 +1709,32 @@ Outcome<Result> differentiate_value(Expression value, Expression variable, Conte
         BindingDomain::Real : BindingDomain::Complex;
     auto input = derivative(std::move(value), {variable, variable, domain}, context);
     if (!input) return input.error();
-    return differentiate_input(std::move(input).value(), context, conditional);
+    return differentiate_input(std::move(input).value(), context, mode);
 }
 } // namespace
 
 Outcome<Result> differentiate(Expression input, Context &context) {
-    return differentiate_input(std::move(input), context, false);
+    return differentiate_input(std::move(input), context, Mode::Direct);
 }
 
 Outcome<Result> differentiate(Expression value, Expression variable, Context &context) {
-    return differentiate_value(std::move(value), std::move(variable), context, false);
+    return differentiate_value(std::move(value), std::move(variable), context, Mode::Direct);
 }
 } // namespace lmcas::calculus
 
 namespace lmcas::detail {
 Outcome<semantics::Result> differentiate_with_conditions(
     Expression derivative, Context &context) {
-    return calculus::differentiate_input(std::move(derivative), context, true);
+    return calculus::differentiate_input(std::move(derivative), context, calculus::Mode::Conditional);
 }
 
 Outcome<semantics::Result> differentiate_real_with_conditions(
     Expression derivative, Context &context) {
-    return calculus::differentiate_input(std::move(derivative), context, true, true);
+    return calculus::differentiate_input(std::move(derivative), context, calculus::Mode::RealValued);
 }
 
 Outcome<semantics::Result> differentiate_with_conditions(
     Expression value, Expression variable, Context &context) {
-    return calculus::differentiate_value(std::move(value), std::move(variable), context, true);
+    return calculus::differentiate_value(std::move(value), std::move(variable), context, calculus::Mode::Conditional);
 }
 } // namespace lmcas::detail

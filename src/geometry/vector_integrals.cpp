@@ -1,11 +1,11 @@
 #include <lmcas/vector_integrals.hpp>
 #include <lmcas/rules.hpp>
 
-#include "differentiation_internal.hpp"
-#include "expression_internal.hpp"
-#include "integral_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "calculus/differentiation_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "calculus/integration/integral_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 #include <array>
 

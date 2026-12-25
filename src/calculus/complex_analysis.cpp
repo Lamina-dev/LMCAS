@@ -6,9 +6,11 @@
 #include <lmcas/series.hpp>
 
 #include "differentiation_internal.hpp"
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "algebra/rational_projection.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/real_order.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::analysis {
 namespace {
@@ -77,6 +79,16 @@ public:
         const auto kind = conditions_.empty() ? ResultKind::Value : ResultKind::Conditional;
         return Access::result(kind, simplified.expression(), std::move(conditions_));
     }
+    semantics::Result contour(const Expression &sum) {
+        const auto pi = take(apply(Function::Acos, take(integer(-1, context())), context()));
+        const auto two_i = take(complex(take(integer(0, context())), take(integer(2, context())), context()));
+        return finish(take(multiply(take(multiply(two_i, sum, context())), pi, context())));
+    }
+    std::optional<int> radial_order(const Expression &point, const Expression &center, const Expression &radius) {
+        const auto distance = take(modulus(take(subtract(point, center, context())), context()));
+        premises(distance.conditions());
+        return take(detail::compare_real_values(distance.expression(), radius, execution_));
+    }
     semantics::Proof proof(Verdict verdict) {
         std::size_t count = 0;
         for (const auto &condition : conditions_)
@@ -91,6 +103,55 @@ public:
         return detail::ExpressionAccess::get(value)->has_approximation;
     }
     const std::vector<semantics::Condition> &conditions() const { return conditions_; }
+
+    bool analytic_composition(const Expression &value, const Expression &variable) {
+        detail::Recursion recursion(execution_);
+        if (!recursion) throw recursion.error();
+        take(execution_.step());
+        if (!depends(value, variable)) {
+            premise(value, Property::Finite);
+            return true;
+        }
+        if (value.kind() == Kind::Symbol) return true;
+        if (value.kind() == Kind::Negate) return analytic_composition(take(value.child(0)), variable);
+        if (value.kind() == Kind::Add || value.kind() == Kind::Subtract ||
+            value.kind() == Kind::Multiply || value.kind() == Kind::Divide || value.kind() == Kind::Power) {
+            const auto a = take(value.child(0)), b = take(value.child(1));
+            if (value.kind() == Kind::Divide) premise(b, Property::Nonzero);
+            if (value.kind() == Kind::Power) {
+                const auto power = b.number_properties();
+                if (!power || !power->integer) return false;
+                if (power->signbit || power->zero) premise(a, Property::Nonzero);
+            }
+            return analytic_composition(a, variable) && analytic_composition(b, variable);
+        }
+        if (!value.function() || value.child_count() != 1) return false;
+        const auto u = take(value.child(0));
+        switch (*value.function()) {
+        case Function::Sin: case Function::Cos: case Function::Sinh: case Function::Cosh:
+        case Function::Exp: case Function::Expm1: case Function::Si:
+        case Function::Erf: case Function::Erfc: break;
+        case Function::Gamma: case Function::Digamma: case Function::Zeta:
+            premise(value, Property::Finite);
+            break;
+        case Function::Ln: case Function::Log10: case Function::Sqrt:
+        case Function::Ei: case Function::E1: case Function::Ci: case Function::LambertWMinusOne:
+            premise(u, Property::PrincipalLogInterior);
+            break;
+        case Function::Li:
+            premise(take(subtract(u, take(integer(1, context())), context())), Property::PrincipalLogInterior);
+            break;
+        case Function::LambertW:
+            premise(take(add(u, take(apply(Function::Exp, take(integer(-1, context())), context())),
+                context())), Property::PrincipalLogInterior);
+            break;
+        case Function::EllipticE: case Function::EllipticK:
+            premise(take(subtract(take(integer(1, context())), u, context())), Property::PrincipalLogInterior);
+            break;
+        default: return false;
+        }
+        return analytic_composition(u, variable);
+    }
 
     Verdict wirtinger(const Expression &value, const Expression &variable) {
         const auto bar = take(detail::fresh_variable("__conjugate", {&value, &variable}, execution_));
@@ -187,7 +248,9 @@ private:
             case Function::Sin: case Function::Cos: case Function::Exp: case Function::Expm1:
             case Function::Sinh: case Function::Cosh: case Function::Erf: case Function::Erfc:
             case Function::Tan: case Function::Cot: case Function::Sec: case Function::Csc:
-            case Function::Tanh: case Function::Si: break;
+            case Function::Tanh: case Function::Si:
+            case Function::Gamma: case Function::Digamma: case Function::Zeta: break;
+            case Function::Ei: case Function::E1: case Function::Ci:
             case Function::Ln: case Function::Log10: case Function::Sqrt:
                 premise(argument, Property::PrincipalLogInterior);
                 break;
@@ -263,9 +326,47 @@ Outcome<std::optional<semantics::Result>> cauchy_integral(
             variable, center, 0, 0, context));
         if (!germ) return std::nullopt;
         work.premises(germ->conditions);
-        const auto pi = take(apply(Function::Acos, take(integer(-1, context)), context));
-        const auto two_i = take(complex(take(integer(0, context)), take(integer(2, context)), context));
-        return work.finish(take(multiply(take(multiply(two_i, pi, context)), germ->residue, context)));
+        return work.contour(germ->residue);
+    });
+}
+
+Outcome<std::optional<semantics::Result>> circle_integral(
+    Expression value, Expression variable, Expression center, Expression radius, Context &context) {
+    return run<std::optional<semantics::Result>>(context, [&](Analysis &work) -> std::optional<semantics::Result> {
+        work.input(value);
+        work.variable(variable);
+        work.point(center, variable);
+        work.point(radius, variable);
+        work.premise(radius, Property::Real);
+        work.premise(radius, Property::Positive);
+        if (work.rounded(value) || work.rounded(center) || work.rounded(radius)) return std::nullopt;
+        detail::AssumptionScope coordinate(context, variable, BindingDomain::Complex);
+        try {
+            algebra::polynomial_detail::RationalProjection projection(variable, context);
+            projection.input(value);
+            auto &polynomial = projection.work();
+            // Include original divisors even when cancellation removes a hole.
+            // Each distinct root contributes its full Laurent residue once.
+            algebra::polynomial_detail::Coefficients divisors{polynomial.one()};
+            for (const auto &hole : projection.holes())
+                divisors = polynomial.convolution(divisors, hole);
+            const auto roots = polynomial.roots(std::move(divisors), solve::RootDomain::Complex);
+            work.premises(polynomial.premises());
+            auto sum = take(integer(0, context));
+            for (const auto &root : roots) {
+                const auto order = work.radial_order(root.value, center, radius);
+                if (!order) return std::nullopt;
+                if (!*order) throw Failure{ErrorCode::Domain, "integrand is undefined on the circle"};
+                if (*order > 0) continue;
+                const auto term = take(residue(value, variable, root.value, context));
+                if (!term) return std::nullopt;
+                work.premises(term->conditions());
+                sum = take(add(sum, term->expression(), context));
+            }
+            return work.contour(sum);
+        } catch (const algebra::polynomial_detail::Unsupported &) {
+            return std::nullopt;
+        }
     });
 }
 
@@ -279,6 +380,15 @@ Outcome<semantics::Proof> is_analytic(Expression value, Expression variable, Con
         work.premise(value, Property::Finite);
         if (!work.depends(value, variable)) return work.proof(Verdict::Proven);
         if (work.rounded(value)) return work.proof(Verdict::Undetermined);
+        // Meromorphic functions need no closed-form derivative, and removable
+        // quotients in derivatives of Si, K and E impose no extra exclusions.
+        Analysis composition(context);
+        composition.premises(work.conditions());
+        try {
+            if (composition.analytic_composition(value, variable)) return composition.proof(Verdict::Proven);
+        } catch (const Failure &failure) {
+            if (failure.code != ErrorCode::Domain) throw;
+        }
         detail::AssumptionScope scope(context, work.conditions());
         auto derivative = detail::differentiate_with_conditions(value, variable, context);
         if (derivative && derivative.value().kind() != ResultKind::Unevaluated) {

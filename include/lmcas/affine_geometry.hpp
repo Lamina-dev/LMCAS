@@ -46,4 +46,42 @@ LMCAS_KERNEL_API Outcome<std::optional<semantics::Result>> dihedral_angle(
 LMCAS_KERNEL_API Outcome<std::optional<semantics::Result>> angle(
     Expression first, Expression second, Context &context);
 
+struct SegmentProjection {
+    Expression point;
+    Expression distance;
+    std::vector<semantics::Condition> conditions;
+};
+/* Equal-dimensional real vectors. Coincident endpoints give a singleton.
+ * An undecided projection order leaves the answer unresolved. */
+LMCAS_KERNEL_API Outcome<std::optional<SegmentProjection>> closest_on_segment(
+    Expression point, Expression first, Expression second, Context &context);
+
+struct CircleLineIntersection {
+    std::vector<Expression> points;
+    std::vector<semantics::Condition> conditions;
+
+    const char *classification() const noexcept {
+        return points.empty() ? "disjoint" : points.size() == 1 ? "tangent" : "secant";
+    }
+    unsigned multiplicity() const noexcept {
+        return points.empty() ? 0 : points.size() == 1 ? 2 : 1;
+    }
+};
+/* Distinct real points of a nondegenerate circle and a line, given as
+ * rational polynomial equalities or zero residuals in x,y. Both points
+ * of a secant are simple; a tangent has one double point. */
+LMCAS_KERNEL_API Outcome<std::optional<CircleLineIntersection>> circle_line_intersection(
+    Expression circle, Expression line, Expression x, Expression y, Context &context);
+
+struct Parabola {
+    Expression focus;
+    Expression directrix;
+    std::vector<semantics::Condition> conditions;
+};
+/* A bivariate rational quadratic, given as an equality or a zero residual.
+ * The directrix is a linear equality in the original coordinates. Degenerate
+ * conics and non-parabolas fail with Domain. */
+LMCAS_KERNEL_API Outcome<std::optional<Parabola>> parabola(
+    Expression equation, Expression x, Expression y, Context &context);
+
 } // namespace lmcas::geometry

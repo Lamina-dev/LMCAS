@@ -3,13 +3,13 @@
 #include <lmcas/functions.hpp>
 #include <lmcas/rules.hpp>
 
-#include "differentiation_internal.hpp"
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "integral_internal.hpp"
-#include "rational_projection.hpp"
-#include "real_order.hpp"
-#include "semantics_internal.hpp"
+#include "calculus/differentiation_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "calculus/integration/integral_internal.hpp"
+#include "algebra/rational_projection.hpp"
+#include "semantics/real_order.hpp"
+#include "semantics/tasks_internal.hpp"
 
 #include <type_traits>
 
@@ -301,18 +301,26 @@ Outcome<std::optional<InflectionCandidates>> inflections(
         Geometry work(context);
         work.scalar(value);
         work.variable(variable);
+        const auto finish = [&](InflectionCandidates result) {
+            semantics::detail::retain_dependencies(value, result.conditions, work.execution, &variable);
+            std::size_t count = 0;
+            for (const auto &point : result.values) work.measure(point, count);
+            for (const auto &condition : result.conditions)
+                take(semantics::detail::measure_condition(condition, work.execution, count));
+            return std::optional<InflectionCandidates>{std::move(result)};
+        };
         detail::AssumptionScope scope(context, variable);
         const auto first = work.partial(value, variable);
         const auto second = work.partial(first, variable);
         const auto nonzero = take(semantics::query(second, Property::Nonzero, context));
         if (nonzero.verdict() == Verdict::Proven && nonzero.conditions().empty())
-            return std::optional<InflectionCandidates>{InflectionCandidates{}};
+            return finish({});
         auto solutions = take(solve::polynomial(second, variable, solve::RootDomain::Real, context));
         if (!solutions) solutions = work.logarithmic_zeros(value, first, variable, crossings_only);
         if (!solutions) throw Unresolved{};
         if (std::holds_alternative<solve::NoPolynomialSolutions>(*solutions) ||
             (crossings_only && std::holds_alternative<solve::AllPolynomialSolutions>(*solutions)))
-            return std::optional<InflectionCandidates>{InflectionCandidates{{}, solve::conditions(*solutions)}};
+            return finish({{}, solve::conditions(*solutions)});
         const auto *finite = std::get_if<solve::FinitePolynomialSolutions>(&*solutions);
         if (!finite) throw Unresolved{};
         InflectionCandidates result;
@@ -342,12 +350,8 @@ Outcome<std::optional<InflectionCandidates>> inflections(
             output.append(candidate.conditions);
             result.values.push_back(root.value);
         }
-        std::size_t count = 0;
-        for (const auto &point : result.values) output.measure(point, count);
-        for (const auto &condition : output.conditions)
-            take(semantics::detail::measure_condition(condition, output.execution, count));
         result.conditions = std::move(output.conditions);
-        return std::optional<InflectionCandidates>{std::move(result)};
+        return finish(std::move(result));
     });
 }
 } // namespace

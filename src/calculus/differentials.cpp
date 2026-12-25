@@ -1,10 +1,12 @@
 #include <lmcas/calculus.hpp>
+#include <lmcas/algebra.hpp>
+#include <lmcas/functions.hpp>
 #include <lmcas/linear_algebra.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 #include "differentiation_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::calculus {
 namespace {
@@ -110,6 +112,43 @@ public:
         unresolved |= result.kind() == ResultKind::Unevaluated;
         return result.expression();
     }
+    void partial_row(const Expression &value, const std::vector<Expression> &variables,
+                     std::vector<Expression> &partials, std::size_t &nodes, bool &unresolved) {
+        auto premises = conditions.size();
+        for (std::size_t i = 0; i < variables.size(); ++i) {
+            if (i && premises == conditions.size() &&
+                take(detail::structural_equal(variables[i], variables[i - 1], execution))) {
+                component(partials, partials.back(), nodes);
+            } else {
+                premises = conditions.size();
+                component(partials, partial(value, variables[i], unresolved), nodes);
+            }
+        }
+    }
+    template<class Rows, class F>
+    Result partial_matrix(const Rows &rows, const std::vector<Expression> &variables, F source) {
+        const auto cols = variables.size();
+        std::vector<Expression> partials;
+        partials.reserve(entries(rows.size(), cols));
+        std::size_t nodes = 1;
+        bool unresolved = false;
+        auto premises = conditions.size();
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            // A new premise can change the domain chosen for later coordinates.
+            if (i && premises == conditions.size() &&
+                take(detail::structural_equal(rows[i], rows[i - 1], execution))) {
+                const auto row = partials.size() - cols;
+                for (std::size_t j = 0; j < cols; ++j) {
+                    take(execution.step());
+                    component(partials, partials[row + j], nodes);
+                }
+            } else {
+                premises = conditions.size();
+                partial_row(source(rows[i], unresolved), variables, partials, nodes, unresolved);
+            }
+        }
+        return finish(take(matrix(rows.size(), cols, std::move(partials), execution.context())), unresolved);
+    }
     Expression simplified(Expression value, bool unresolved = false) {
         if (unresolved) return value;
         auto result = [&]() {
@@ -118,6 +157,12 @@ public:
         }();
         append(result.conditions());
         return result.expression();
+    }
+    Expression expanded(Expression value) {
+        detail::AssumptionScope scope(execution.context(), conditions);
+        const auto expansion = take(algebra::expand(std::move(value), execution.context()));
+        append(expansion.conditions());
+        return simplified(expansion.expression());
     }
     Result finish(Expression value, bool unresolved = false) {
         take(detail::measure(value, execution));
@@ -233,9 +278,8 @@ Outcome<Result> total_differential(
         std::vector<Expression> partials;
         partials.reserve(variables.size());
         bool unresolved = false;
-        for (const auto &entry : variables) {
-            partials.push_back(work.partial(value, entry, unresolved));
-        }
+        std::size_t nodes = 1;
+        work.partial_row(value, variables, partials, nodes, unresolved);
         return work.finish(take(vector(std::move(partials), context)), unresolved);
     });
 }
@@ -246,17 +290,9 @@ Outcome<Result> jacobian(
         Differentials work(context);
         work.field(field);
         work.coordinates(variables);
-        std::vector<Expression> partials;
-        partials.reserve(work.entries(field.child_count(), variables.size()));
-        std::size_t nodes = 1;
-        bool unresolved = false;
-        for (std::size_t i = 0; i < field.child_count(); ++i) {
-            const auto value = take(field.child(i));
-            for (const auto &coordinate : variables)
-                work.component(partials, work.partial(value, coordinate, unresolved), nodes);
-        }
-        return work.finish(take(matrix(field.child_count(), variables.size(),
-            std::move(partials), context)), unresolved);
+        const auto &values = detail::compound(*detail::ExpressionAccess::get(field))->children;
+        return work.partial_matrix(values, variables,
+            [](const Expression &value, bool &) -> const Expression & { return value; });
     });
 }
 
@@ -266,17 +302,57 @@ Outcome<Result> hessian(
         Differentials work(context);
         work.scalar(value);
         work.coordinates(variables);
-        std::vector<Expression> partials;
-        partials.reserve(work.entries(variables.size(), variables.size()));
-        std::size_t nodes = 1;
-        bool unresolved = false;
-        for (const auto &first : variables) {
-            const auto partial = work.partial(value, first, unresolved);
-            for (const auto &second : variables)
-                work.component(partials, work.partial(partial, second, unresolved), nodes);
+        return work.partial_matrix(variables, variables, [&](const Expression &first, bool &unresolved) {
+            return work.partial(value, first, unresolved);
+        });
+    });
+}
+
+Outcome<std::optional<Result>> scalar_potential(
+    Expression field, const std::vector<Expression> &variables, Context &context) {
+    return guarded([&]() -> Outcome<std::optional<Result>> {
+        Differentials work(context);
+        work.coordinates(variables);
+        work.dimension(field, variables);
+        if (field.precision()) return std::optional<Result>{};
+        for (std::size_t i = 0; i < variables.size(); ++i) {
+            for (std::size_t j = 0; j < i; ++j)
+                if (take(detail::structural_equal(variables[i], variables[j], work.execution)))
+                    return Failure{ErrorCode::InvalidArgument, "potential requires distinct coordinates"};
+            work.require(variables[i], Property::Real);
         }
-        return work.finish(take(matrix(variables.size(), variables.size(),
-            std::move(partials), context)), unresolved);
+        detail::AssumptionScope coordinates(context, work.conditions);
+        for (std::size_t i = 0; i < variables.size(); ++i) {
+            const auto component = take(field.child(i));
+            work.scalar(component);
+            work.require(component, Property::Real);
+        }
+
+        auto potential = take(integer(0, context));
+        bool unresolved = false;
+        const auto residual = [&](std::size_t i) -> std::optional<Expression> {
+            const auto slope = work.partial(potential, variables[i], unresolved);
+            if (unresolved) return std::nullopt;
+            return work.expanded(take(subtract(take(field.child(i)), slope, context)));
+        };
+        for (std::size_t i = 0; i < variables.size(); ++i) {
+            auto remaining = residual(i);
+            if (!remaining) return std::optional<Result>{};
+            if (remaining->number_properties() && remaining->number_properties()->zero) continue;
+            const auto integral = take(antiderivative(*remaining, variables[i], context));
+            if (integral.kind() == ResultKind::Unevaluated) return std::optional<Result>{};
+            work.append(integral.conditions());
+            potential = work.simplified(take(add(potential, integral.expression(), context)));
+        }
+        // A later primitive can alter earlier partials. Verify the complete gradient.
+        for (std::size_t i = 0; i < variables.size(); ++i) {
+            const auto difference = residual(i);
+            if (!difference) return std::optional<Result>{};
+            const auto zero = take(semantics::query(*difference, Property::Zero, context));
+            if (zero.verdict() != Verdict::Proven || !zero.conditions().empty()) return std::optional<Result>{};
+        }
+        work.require(potential, Property::Real);
+        return std::optional<Result>{work.finish(std::move(potential))};
     });
 }
 

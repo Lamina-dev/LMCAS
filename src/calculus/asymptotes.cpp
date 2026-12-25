@@ -1,6 +1,6 @@
 #include <lmcas/calculus.hpp>
 
-#include "rational_projection.hpp"
+#include "algebra/rational_projection.hpp"
 
 namespace lmcas::calculus {
 namespace {
@@ -166,6 +166,7 @@ bool continuous_except(const Expression &value, const Expression &variable,
         case Function::Gamma:
         case Function::LogGamma:
         case Function::Digamma:
+        case Function::E1:
         case Function::Ci: return proven(take(value.child(0)), Property::Positive, context);
         case Function::Ei:
         case Function::Sign: {
@@ -178,6 +179,10 @@ bool continuous_except(const Expression &value, const Expression &variable,
                 proven(take(subtract(argument, take(integer(1, context)), context)), Property::Nonzero, context);
         }
         case Function::LambertW: return proven(take(value.child(0)), Property::Nonnegative, context);
+        case Function::BesselJ: {
+            const auto order = take(value.child(0));
+            return !take(detail::occurs_free(order, variable, execution)) && proven(order, Property::Integer, context);
+        }
         case Function::Beta:
             return proven(take(value.child(0)), Property::Positive, context) &&
                 proven(take(value.child(1)), Property::Positive, context);
@@ -194,9 +199,18 @@ bool continuous_except(const Expression &value, const Expression &variable,
             return proven(take(subtract(take(value.child(0)), take(integer(1, context)), context)),
                 Property::Nonzero, context);
         case Function::EllipticE:
-        case Function::EllipticK: return proven(value, Property::Real, context);
+        case Function::EllipticK:
+        case Function::EllipticF:
+        case Function::EllipticEIncomplete:
+        case Function::EllipticPi: return proven(value, Property::Real, context);
+        case Function::JacobiP:
         case Function::LambertWMinusOne:
         case Function::Remainder:
+        case Function::RootOf:
+        case Function::Factorial:
+        case Function::Binomial:
+        case Function::Rising:
+        case Function::Falling:
         case Function::Floor:
         case Function::Ceil:
         case Function::Round: return false;

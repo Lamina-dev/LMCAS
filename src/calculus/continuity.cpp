@@ -2,7 +2,7 @@
 #include <lmcas/algebra.hpp>
 #include <lmcas/rules.hpp>
 
-#include "expression_internal.hpp"
+#include "core/expression_internal.hpp"
 
 namespace lmcas::calculus {
 namespace {

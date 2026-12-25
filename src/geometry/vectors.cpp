@@ -1,9 +1,9 @@
 #include <lmcas/geometry.hpp>
 #include <lmcas/algebra.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::geometry {
 namespace {

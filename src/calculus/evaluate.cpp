@@ -1,13 +1,15 @@
 #include <lmcas/calculus.hpp>
+#include <lmcas/inequalities.hpp>
 #include <lmcas/rules.hpp>
 
 #include "differentiation_internal.hpp"
-#include "expression_internal.hpp"
-#include "guarded_conditions.hpp"
-#include "piecewise_internal.hpp"
-#include "real_primitive.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/guarded_conditions.hpp"
+#include "semantics/piecewise_internal.hpp"
+#include "semantics/reasoning.hpp"
+#include "calculus/integration/primitive.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::calculus {
 namespace {
@@ -19,13 +21,7 @@ using semantics::ResultKind;
 using semantics::Verdict;
 using Access = semantics::detail::SemanticAccess;
 
-template<class T> T take(Outcome<T> result) {
-    if (!result) throw result.error();
-    return std::move(result).value();
-}
-void take(Outcome<void> result) {
-    if (!result) throw result.error();
-}
+using primitive_detail::take;
 
 bool calculus_call(Kind kind) {
     return kind == Kind::Derivative || kind == Kind::Primitive ||
@@ -42,8 +38,22 @@ public:
         bool pending = false;
         const bool primitive = input.kind() == Kind::Primitive;
         auto value = evaluate(std::move(input), pending);
-        if (!pending && value.shape() == Shape{} && !(primitive && real_primitive_))
+        if (!pending && value.shape() == Shape{} && !(primitive && real_primitive_)) {
+            const auto kind = value.kind();
+            if (kind == Kind::Divide || kind == Kind::Multiply || kind == Kind::Add ||
+                kind == Kind::Subtract || kind == Kind::NaryAdd || kind == Kind::Negate) {
+                std::vector<Condition> premises;
+                auto reduced = [&] {
+                    detail::AssumptionScope scope(context(), conditions_);
+                    return semantics::detail::Reasoning(context()).real_radical_form(value, premises);
+                }();
+                if (reduced) {
+                    for (auto &premise : premises) append(std::move(premise));
+                    return finish(std::move(*reduced));
+                }
+            }
             append({value, Property::ExtendedReal});
+        }
         return finish(std::move(value));
     }
 
@@ -114,7 +124,9 @@ private:
             const auto real = take(semantics::query(at, Property::Real, context()));
             if (real.verdict() == Verdict::Disproven && real.conditions().empty())
                 throw Failure{ErrorCode::Domain, "primitive integrand is outside the real domain"};
-            return take(primitive_detail::antiderivative(input, context(), real_primitive_));
+            auto result = take(primitive_detail::evaluate_primitive(input, context()));
+            real_primitive_ = result.real;
+            return std::move(result.value);
         }
         case Kind::Integral:
             return take(integrate(input, context()));
@@ -314,3 +326,89 @@ Outcome<Result> evaluate_real(Expression input, Context &context) {
     });
 }
 } // namespace lmcas::calculus
+
+namespace lmcas::solve {
+namespace {
+using calculus::primitive_detail::take;
+using Kind = ExpressionKind;
+
+bool domain_constraints(const Expression &value, const Expression &variable,
+    std::vector<Inequality> &constraints, detail::Execution &execution) {
+    detail::Recursion recursion(execution);
+    if (!recursion) throw recursion.error();
+    take(execution.step());
+    if (auto n = value.number_properties()) return n->finite;
+    if (value.kind() == Kind::Symbol) return take(detail::structural_equal(value, variable, execution));
+    if (value.binding_scope() || value.precision()) return false;
+    auto &context = execution.context();
+    for (std::size_t i = 0; i < value.child_count(); ++i)
+        if (!domain_constraints(take(value.child(i)), variable, constraints, execution)) return false;
+
+    const auto require = [&](Expression term, InequalityRelation relation) {
+        take(execution.terms(1));
+        constraints.push_back({std::move(term), relation});
+    };
+    const auto nonzero = [&](Expression term) {
+        if (term.function() == Function::Sqrt) term = take(term.child(0));
+        else if (term.kind() == Kind::Subtract) {
+            const auto a = take(term.child(0)), b = take(term.child(1));
+            // Both radicands are already restricted. Squaring is injective
+            // on the two nonnegative square roots.
+            if (a.function() == Function::Sqrt && b.function() == Function::Sqrt)
+                term = take(subtract(take(a.child(0)), take(b.child(0)), context));
+        }
+        require(take(power(term, take(integer(2, context)), context)), InequalityRelation::Greater);
+    };
+    switch (value.kind()) {
+    case Kind::Add: case Kind::Subtract: case Kind::Multiply: case Kind::Negate:
+    case Kind::NaryAdd: case Kind::NaryMultiply: return true;
+    case Kind::Divide:
+        nonzero(take(value.child(1)));
+        return true;
+    case Kind::Power: {
+        const auto exponent = take(value.child(1)).number_properties();
+        if (!exponent || !exponent->integer) return false;
+        if (exponent->signbit || exponent->zero) nonzero(take(value.child(0)));
+        return true;
+    }
+    case Kind::Call: break;
+    default: return false;
+    }
+    if (!value.function()) return false;
+    switch (*value.function()) {
+    case Function::Abs: case Function::Exp: case Function::Sin: case Function::Cos:
+    case Function::Atan: case Function::Sinh: case Function::Cosh: case Function::Tanh:
+    case Function::Floor: case Function::Ceil: case Function::Sign: return true;
+    case Function::Sqrt:
+        require(take(value.child(0)), InequalityRelation::GreaterEqual);
+        return true;
+    case Function::Ln: case Function::Log10: case Function::Log:
+        require(take(value.child(0)), InequalityRelation::Greater);
+        if (value.function() == Function::Log) {
+            auto base = take(value.child(1));
+            require(base, InequalityRelation::Greater);
+            nonzero(take(subtract(base, take(integer(1, context)), context)));
+        }
+        return true;
+    default: return false;
+    }
+}
+} // namespace
+
+Outcome<std::optional<SolutionRegion>> real_domain(Expression formula, const Expression &variable,
+    std::vector<semantics::Condition> &premises, Context &context) {
+    return detail::guarded([&]() -> Outcome<std::optional<SolutionRegion>> {
+        try {
+            detail::Execution execution(context);
+            take(detail::measure(formula, execution));
+            if (!variable || variable.kind() != Kind::Symbol)
+                return Failure{ErrorCode::InvalidArgument, "real domain requires a variable"};
+            std::vector<Inequality> constraints;
+            if (!domain_constraints(formula, variable, constraints, execution))
+                return std::optional<SolutionRegion>{};
+            return std::optional<SolutionRegion>{
+                take(inequality_region(constraints, variable, nullptr, premises, context))};
+        } catch (const Failure &failure) { return failure; }
+    });
+}
+} // namespace lmcas::solve

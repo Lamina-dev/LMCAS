@@ -1,9 +1,9 @@
 #include <lmcas/calculus.hpp>
 #include <lmcas/rules.hpp>
 
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 namespace lmcas::calculus {
 namespace {

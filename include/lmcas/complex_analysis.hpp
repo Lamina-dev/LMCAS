@@ -39,6 +39,11 @@ LMCAS_KERNEL_API Outcome<semantics::Result> circle_locus(
     Expression center, Expression radius, Expression variable, Context &context);
 LMCAS_KERNEL_API Outcome<semantics::Result> perpendicular_bisector_locus(
     Expression a, Expression b, Expression variable, Context &context);
+/** Locus |z-a| = ratio*|z-b| for a nonnegative real ratio. Returns the
+ * circle in center-radius form when ratio differs from one, retaining the
+ * distance equation if the bisector case cannot be excluded. */
+LMCAS_KERNEL_API Outcome<semantics::Result> distance_ratio_locus(
+    Expression a, Expression b, Expression ratio, Expression variable, Context &context);
 
 /* Uses full-germ Laurent metadata, independent of a guessed pole order.
  * Empty optional denotes an unrecognized germ, not a zero residue. */
@@ -49,6 +54,11 @@ LMCAS_KERNEL_API Outcome<std::optional<semantics::Result>> residue(
  * holomorphic; this operation checks the local germ at center. */
 LMCAS_KERNEL_API Outcome<std::optional<semantics::Result>> cauchy_integral(
     Expression value, Expression variable, Expression center, std::size_t order, Context &context);
+/** Integral of a rational function around |variable-center| = radius once
+ * counterclockwise. Radius must be positive. An undefined point on the
+ * circle fails with Domain; uncertified pole locations return no result. */
+LMCAS_KERNEL_API Outcome<std::optional<semantics::Result>> circle_integral(
+    Expression value, Expression variable, Expression center, Expression radius, Context &context);
 /* Local holomorphy in the complex variable, on the returned conditions.
  * Unsupported differentiability is Undetermined; it is not disproved. */
 LMCAS_KERNEL_API Outcome<semantics::Proof> is_analytic(

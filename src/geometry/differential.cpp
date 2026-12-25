@@ -1,9 +1,9 @@
 #include <lmcas/differential_geometry.hpp>
 
-#include "differentiation_internal.hpp"
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "calculus/differentiation_internal.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
 
 #include <algorithm>
 #include <numeric>

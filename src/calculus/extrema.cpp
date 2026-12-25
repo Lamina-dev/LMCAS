@@ -1,14 +1,21 @@
 #include <lmcas/extrema.hpp>
 #include <lmcas/linear_algebra.hpp>
+#include <lmcas/multivariate.hpp>
 #include <lmcas/polynomial.hpp>
 #include <lmcas/polynomial_system.hpp>
 #include <lmcas/rules.hpp>
+#include <lmcas/sets.hpp>
+#include <lmcas/solve.hpp>
 
 #include "differentiation_internal.hpp"
-#include "expression_internal.hpp"
-#include "scope.hpp"
-#include "semantics_internal.hpp"
+#include "algebra/algebraic_internal.hpp"
+#include "algebra/rational_projection.hpp"
+#include "core/expression_internal.hpp"
+#include "semantics/scope.hpp"
+#include "semantics/internal.hpp"
+#include "semantics/real_order.hpp"
 
+#include <algorithm>
 #include <type_traits>
 
 namespace lmcas::calculus {
@@ -33,6 +40,9 @@ auto guarded(F &&operation) -> decltype(operation()) {
     return detail::guarded([&]() -> decltype(operation()) {
         try { return operation(); }
         catch (const Unresolved &) { return std::remove_reference_t<decltype(operation().value())>{}; }
+        catch (const algebra::polynomial_detail::Unsupported &) {
+            return std::remove_reference_t<decltype(operation().value())>{};
+        }
         catch (const Failure &failure) { return failure; }
     });
 }
@@ -43,7 +53,8 @@ public:
     Context &context() { return execution.context(); }
     void scalar(const Expression &value) {
         take(detail::measure(value, execution));
-        if (!value.shape() || value.shape()->kind != ShapeKind::Scalar) throw Unresolved{};
+        if (!value.shape() || value.shape()->kind != ShapeKind::Scalar ||
+            detail::ExpressionAccess::get(value)->has_approximation) throw Unresolved{};
     }
     void variables(const std::vector<Expression> &values) {
         take(execution.step());
@@ -80,6 +91,23 @@ public:
         append(result.conditions());
         return result.expression();
     }
+    int compare(const Expression &left, const Expression &right) {
+        auto order = take(detail::compare_real_values(left, right, execution));
+        if (!order) throw Unresolved{};
+        return *order;
+    }
+    Expression reduced(Expression value) {
+        if (value.number_properties() || value.kind() == ExpressionKind::AlgebraicRoot) return value;
+        if (detail::ExpressionAccess::get(value)->has_algebraic) {
+            if (auto image = take(detail::selected_root_image(value, execution))) return std::move(*image);
+        } else if (auto exact = take(detail::normalize_real_value(value, execution))) return std::move(*exact);
+        auto result = take(semantics::simplify(value, context()));
+        if (!result.conditions().empty()) throw Unresolved{};
+        return result.expression();
+    }
+    Expression at(const Expression &value, const std::vector<Rule> &rules) {
+        return reduced(take(substitute(value, rules, context())));
+    }
     std::vector<Expression> gradient(const Expression &value, const std::vector<Expression> &variables) {
         std::vector<Expression> result;
         result.reserve(variables.size());
@@ -93,6 +121,16 @@ public:
             result.push_back(partial.expression());
         }
         return result;
+    }
+    std::optional<solve::PolynomialSystemSolutions> stationary_system(
+        const std::vector<Expression> &equations, const std::vector<Expression> &variables) {
+        // Elimination can turn a nonalgebraic equation into a constant after
+        // another row fixes a coordinate. Check the full system before binding.
+        for (const auto &variable : variables) {
+            algebra::polynomial_detail::PolynomialWork ring(variable, algebra::CoefficientDomain::Symbolic, context());
+            for (const auto &equation : equations) ring.exact_tree(equation, true);
+        }
+        return take(solve::polynomial_system(equations, variables, solve::RootDomain::Real, context()));
     }
     bool require(const Expression &value, Property property, bool truth = true) {
         return require({value, property, truth});
@@ -256,6 +294,181 @@ public:
     std::vector<Condition> conditions;
 };
 
+using algebra::polynomial_detail::Coefficients;
+using algebra::polynomial_detail::RationalProjection;
+
+// Split only multiplicative factors. Rebuilding the remaining graph without
+// cancellation keeps the original rational domain, even for a zero product.
+std::optional<Expression> split_exponential(const Expression &value, RationalProjection &projection,
+        Coefficients &phase, Execution &execution, bool divisor = false) {
+    detail::Recursion recursion(execution);
+    if (!recursion) throw recursion.error();
+    auto &ring = projection.work();
+    ring.step();
+    if (value.function() == Function::Exp) {
+        phase = ring.combined(std::move(phase), ring.input(take(value.child(0))), divisor);
+        return ring.one();
+    }
+    using Kind = ExpressionKind;
+    if (value.kind() != Kind::Multiply && value.kind() != Kind::NaryMultiply &&
+        value.kind() != Kind::Divide && value.kind() != Kind::Negate) return {};
+    const auto &children = detail::compound(*detail::ExpressionAccess::get(value))->children;
+    bool changed = false;
+    std::size_t index = 0;
+    if (children.size() > 2) ring.storage(children.size());
+    auto factors = take(detail::map_children(children, [&](const Expression &child) -> Outcome<Expression> {
+        const bool denominator = index++ == 1 && value.kind() == Kind::Divide;
+        auto factor = split_exponential(child, projection, phase, execution, divisor != denominator);
+        if (!factor) return child;
+        changed = true;
+        return std::move(*factor);
+    }));
+    if (!changed) return {};
+    return take(detail::rebuild_structure(value, std::move(factors), execution));
+}
+
+Coefficients stationary_polynomial(const Expression &value, RationalProjection &projection, Execution &execution) {
+    Coefficients phase;
+    auto factor = split_exponential(value, projection, phase, execution);
+    auto &ring = projection.work();
+    const auto fraction = projection.input(factor ? *factor : value);
+    const auto &p = fraction.numerator, &q = fraction.denominator;
+    // (p exp(h)/q)' has the sign of (p' + p h') q - p q' off the holes.
+    auto slope = ring.differentiated(p);
+    if (phase.size() > 1)
+        slope = ring.combined(std::move(slope), ring.convolution(p, ring.differentiated(phase)));
+    return ring.combined(ring.convolution(slope, q), ring.convolution(p, ring.differentiated(q)), true);
+}
+
+std::optional<ExtremaCandidates> univariate_candidates(const Expression &value, const Expression &variable,
+                                                       Extrema &work) try {
+    RationalProjection projection(variable, work.context());
+    auto slope = stationary_polynomial(value, projection, work.execution);
+    if (slope.empty()) return {};
+    auto &ring = projection.work();
+    const auto curvature = ring.differentiated(slope);
+    auto roots = ring.roots(std::move(slope), solve::RootDomain::Real);
+    ExtremaCandidates result;
+    std::size_t count = 0;
+    for (auto &root : roots) {
+        bool excluded = false;
+        for (const auto &hole : projection.holes())
+            if (!work.compare(ring.evaluated(hole, root.value), ring.zero())) { excluded = true; break; }
+        if (excluded) continue;
+        const int sign = work.compare(ring.evaluated(curvature, root.value), ring.zero());
+        work.measure(root.value, count);
+        result.points.push_back({{std::move(root.value)}, {}, sign > 0 ? ExtremumClassification::LocalMinimum :
+            sign < 0 ? ExtremumClassification::LocalMaximum : ExtremumClassification::Degenerate});
+    }
+    work.append(ring.premises());
+    work.finish(count);
+    result.conditions = std::move(work.conditions);
+    return result;
+} catch (const algebra::polynomial_detail::Unsupported &) {
+    return {};
+}
+
+class Bounds {
+public:
+    explicit Bounds(Extrema &work) : work_(work) {}
+    void consider(const Expression &value, const std::vector<Expression> &point) {
+        const auto update = [&](std::optional<GlobalBound> &bound, bool lower) {
+            const auto order = bound ? work_.compare(value, bound->value) : 0;
+            if (order && (order < 0) != lower) return;
+            if (!bound || order) bound = GlobalBound{value, {}};
+            if (!point.empty()) {
+                take(work_.execution.terms(bound->points.size() + 1));
+                bound->points.push_back(point);
+            }
+        };
+        update(low_, true);
+        update(high_, false);
+    }
+    GlobalExtrema finish() {
+        if (!low_) throw Failure{ErrorCode::Domain, "empty optimization domain"};
+        std::size_t count = 0;
+        for (const auto *bound : {&*low_, &*high_}) {
+            work_.measure(bound->value, count);
+            for (const auto &point : bound->points)
+                for (const auto &coordinate : point) work_.measure(coordinate, count);
+        }
+        work_.finish(count);
+        return {std::move(*low_), std::move(*high_), std::move(work_.conditions)};
+    }
+private:
+    Extrema &work_;
+    std::optional<GlobalBound> low_, high_;
+};
+
+GlobalExtrema interval_extrema(Extrema &work, const Expression &objective, const Expression &variable,
+        Expression domain, const std::vector<Expression> &coordinates, solve::SolutionConditions guards) {
+    auto &context = work.context();
+    detail::AssumptionScope scope(context, variable);
+    if (!guards.restrictions.empty()) {
+        std::vector<solve::IntervalCase> branches;
+        take(solve::restrict_domain(variable, domain, guards.restrictions, guards.premises, branches, context));
+        if (!guards.restrictions.empty()) throw Unresolved{};
+    }
+    work.append(guards.premises);
+    RationalProjection projection(variable, context);
+    auto &ring = projection.work();
+    auto slope = stationary_polynomial(objective, projection, work.execution);
+    const bool constant = slope.empty();
+    auto roots = ring.roots(std::move(slope), solve::RootDomain::Real);
+    std::sort(roots.begin(), roots.end(), [&](const auto &a, const auto &b) {
+        return take(numeric_compare(a.value, b.value, context)) < 0;
+    });
+    std::vector<Expression> holes;
+    for (const auto &hole : projection.holes()) {
+        for (const auto &root : ring.roots(ring.copy(hole), solve::RootDomain::Real)) {
+            ring.storage(ring.sum(holes.size(), 1));
+            holes.push_back(take(sets::interval(root.value, root.value, true, true, context)));
+        }
+    }
+    work.append(ring.premises());
+    detail::AssumptionScope premises(context, work.conditions);
+    auto spans = holes.empty() ? take(sets::normalize(domain, context)) :
+        take(sets::difference(domain, take(sets::interval_union(std::move(holes), context)), context));
+    if (!spans) throw Unresolved{};
+
+    Bounds bounds(work);
+    const auto attained = [&](const Expression &point) {
+        const std::vector<Rule> rules{take(rule(variable, point, context))};
+        std::vector<Expression> row;
+        if (coordinates.empty()) row.push_back(point);
+        else {
+            row.reserve(coordinates.size());
+            for (const auto &coordinate : coordinates) row.push_back(work.at(coordinate, rules));
+        }
+        bounds.consider(work.at(objective, rules), row);
+    };
+    const auto boundary = [&](const Expression &point, bool closed, LimitDirection side) {
+        if (closed) return attained(point);
+        if (const auto p = point.number_properties(); p && !p->finite) side = LimitDirection::Both;
+        auto limit = take(calculus::limit(take(lmcas::limit(objective,
+            {variable, point, BindingDomain::Real, side}, context)), context));
+        const auto *result = std::get_if<semantics::Result>(&limit);
+        if (!result || result->kind() != ResultKind::Value) throw Unresolved{};
+        bounds.consider(result->expression(), {});
+    };
+    auto root = roots.begin();
+    for (std::size_t i = 0; i < spans->child_count(); ++i) {
+        const auto span = take(spans->child(i));
+        const auto lower = take(span.child(0)), upper = take(span.child(1));
+        if (!work.compare(lower, upper)) { attained(lower); continue; }
+        if (constant) throw Unresolved{};
+        const auto closure = *span.interval_closure();
+        boundary(lower, closure.lower_closed, LimitDirection::FromAbove);
+        while (root != roots.end() && work.compare(root->value, lower) <= 0) ++root;
+        while (root != roots.end() && work.compare(root->value, upper) < 0) {
+            attained(root->value);
+            ++root;
+        }
+        boundary(upper, closure.upper_closed, LimitDirection::FromBelow);
+    }
+    return bounds.finish();
+}
+
 std::vector<Condition> real_variables(const std::vector<Expression> &variables) {
     std::vector<Condition> facts;
     facts.reserve(variables.size());
@@ -272,8 +485,12 @@ Outcome<std::optional<ExtremaCandidates>> find_extrema(
         work.scalar(value);
         const auto real = real_variables(variables);
         detail::AssumptionScope scope(context, real);
+        if (variables.size() == 1) {
+            auto result = univariate_candidates(value, variables.front(), work);
+            if (result) return result;
+        }
         const auto gradient = work.gradient(value, variables);
-        auto finite = take(solve::polynomial_system(gradient, variables, solve::RootDomain::Real, context));
+        auto finite = work.stationary_system(gradient, variables);
         Extrema output(context);
         std::vector<CriticalPoint> points;
         if (finite && finite->components.empty()) {
@@ -351,7 +568,7 @@ Outcome<std::optional<LagrangeCandidates>> lagrange_candidates(
         }
         for (auto &equation : equations) equation = work.normal(std::move(equation));
         equations.insert(equations.end(), constraints.begin(), constraints.end());
-        const auto solutions = take(solve::polynomial_system(equations, all_variables, solve::RootDomain::Real, context));
+        const auto solutions = work.stationary_system(equations, all_variables);
         if (!solutions || !solutions->components.empty()) throw Unresolved{};
         Extrema output(context);
         output.append(solutions->conditions);
@@ -382,6 +599,97 @@ Outcome<std::optional<LagrangeCandidates>> lagrange_candidates(
         output.finish(count);
         result.conditions = std::move(output.conditions);
         return std::optional<LagrangeCandidates>{std::move(result)};
+    });
+}
+
+Outcome<std::optional<GlobalExtrema>> global_extrema(
+    Expression objective, Expression variable, Expression domain, Context &context,
+    std::vector<Condition> inherited) {
+    return guarded([&]() -> Outcome<std::optional<GlobalExtrema>> {
+        Extrema work(context);
+        const std::vector<Expression> variables{variable};
+        work.variables(variables);
+        work.scalar(objective);
+        take(detail::measure(domain, work.execution));
+        if (domain.kind() != ExpressionKind::Interval && domain.kind() != ExpressionKind::IntervalUnion)
+            throw Failure{ErrorCode::InvalidArgument, "optimization domain must be an interval or interval union"};
+        if (detail::ExpressionAccess::get(domain)->has_approximation ||
+            take(detail::occurs_free(domain, variable, work.execution))) throw Unresolved{};
+        auto guards = take(solve::solution_conditions(variables, true, std::move(inherited), context));
+        return std::optional<GlobalExtrema>{interval_extrema(work, objective, variable,
+            std::move(domain), {}, std::move(guards))};
+    });
+}
+
+Outcome<std::optional<GlobalExtrema>> global_extrema(
+    Expression objective, Expression constraint, const std::vector<Expression> &variables,
+    const std::vector<solve::Inequality> &restrictions, Context &context, std::vector<Condition> inherited) {
+    return guarded([&]() -> Outcome<std::optional<GlobalExtrema>> {
+        Extrema work(context);
+        work.variables(variables);
+        work.scalar(objective);
+        if (constraint.relation_op() == RelationOp::Equal)
+            constraint = take(subtract(take(constraint.child(0)), take(constraint.child(1)), context));
+        work.scalar(constraint);
+        take(work.execution.terms(restrictions.size()));
+        for (const auto &restriction : restrictions) work.scalar(restriction.expression);
+        auto guards = take(solve::solution_conditions(variables, true, std::move(inherited), context));
+        const auto real = real_variables(variables);
+        detail::AssumptionScope scope(context, real);
+        const auto level = take(algebra::multivariate_properties(constraint, variables, context));
+        if (!level) throw Unresolved{};
+        if (take(numeric_equal(level->total_degree, take(integer(1, context)), context))) {
+            if (variables.size() != 2) throw Unresolved{};
+            std::vector<Expression> occupied{objective, constraint, variables[0], variables[1]};
+            for (const auto &restriction : restrictions) occupied.push_back(restriction.expression);
+            for (const auto &guard : guards.restrictions) {
+                auto symbols = take(semantics::detail::condition_free_variables(guard, work.execution));
+                take(work.execution.terms(occupied.size() + symbols.size()));
+                occupied.insert(occupied.end(), symbols.begin(), symbols.end());
+            }
+            auto line = work.affine({constraint}, variables, take(vector(std::move(occupied), context)));
+            if (line.size() != 1 || line[0].parameters.size() != 1 || !work.conditions.empty()) throw Unresolved{};
+            const auto &parameter = line[0].parameters[0];
+            const auto rules = work.replacements(variables, line[0].coordinates);
+            std::vector<solve::Inequality> reduced;
+            reduced.reserve(restrictions.size());
+            for (const auto &restriction : restrictions)
+                reduced.push_back({take(substitute(restriction.expression, rules, context)), restriction.relation});
+            auto feasible = take(solve::inequalities(reduced, parameter, context));
+            if (!feasible) throw Unresolved{};
+            work.append(feasible->conditions);
+            guards.restrictions = take(semantics::specialize_conditions(guards.restrictions, rules, context));
+            return std::optional<GlobalExtrema>{interval_extrema(work, take(substitute(objective, rules, context)),
+                parameter, std::move(feasible->intervals), line[0].coordinates, std::move(guards))};
+        }
+        if (!restrictions.empty() || !guards.restrictions.empty() ||
+            !take(numeric_equal(level->total_degree, take(integer(2, context)), context)) ||
+            !take(algebra::multivariate_properties(objective, variables, context))) throw Unresolved{};
+        work.append(guards.premises);
+
+        // A definite quadratic has compact levels. Only its center can be
+        // singular; away from that level the multiplier equations are necessary.
+        auto center = take(find_extrema(constraint, variables, context));
+        if (!center || !center->conditions.empty() || center->points.size() != 1 ||
+            !center->points[0].parameters.empty()) throw Unresolved{};
+        const auto &point = center->points[0];
+        const bool convex = point.classification == ExtremumClassification::LocalMinimum;
+        if (!convex && point.classification != ExtremumClassification::LocalMaximum) throw Unresolved{};
+        const auto rules = work.replacements(variables, point.coordinates);
+        const auto sign = work.compare(work.at(constraint, rules), take(integer(0, context)));
+        Bounds bounds(work);
+        if (!sign) {
+            bounds.consider(work.at(objective, rules), point.coordinates);
+        } else if ((sign < 0) == convex) {
+            auto candidates = take(lagrange_candidates(objective, {constraint}, variables, context));
+            if (!candidates || !candidates->conditions.empty() || candidates->values.empty()) throw Unresolved{};
+            for (auto &row : candidates->values) {
+                const auto value = work.at(objective, work.replacements(variables, row));
+                for (auto &coordinate : row) coordinate = work.reduced(std::move(coordinate));
+                bounds.consider(value, row);
+            }
+        }
+        return std::optional<GlobalExtrema>{bounds.finish()};
     });
 }
 } // namespace lmcas::calculus
