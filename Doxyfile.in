@@ -155,9 +155,7 @@ EXCLUDE_PATTERNS       = */build/* \
                          */dist/* \
                          */.git/*
 EXCLUDE_SYMBOLS        =
-EXAMPLE_PATH           = "@CMAKE_CURRENT_SOURCE_DIR@/tests/package_consumer"
-EXAMPLE_PATTERNS       = *.cpp
-EXAMPLE_RECURSIVE      = YES
+EXAMPLE_PATH           =
 IMAGE_PATH             =
 INPUT_FILTER           =
 FILTER_PATTERNS        =
