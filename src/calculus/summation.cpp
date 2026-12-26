@@ -522,8 +522,9 @@ private:
         return sum;
     }
     std::optional<Expression> binomial_sum(const Expression &body, const IntegerRange &range) {
-        const auto &[k, lower, n] = range;
-        if (!same_structure(lower, zero_) || !independent(n, k)) return {};
+        const auto &k = range.variable;
+        const auto &n = range.upper;
+        if (!same_structure(range.lower, zero_) || !independent(n, k)) return {};
         const auto complement = arithmetic(Kind::Subtract, n, k);
         std::optional<Expression> left, right;
         auto weight = one_;

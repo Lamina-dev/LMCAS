@@ -871,8 +871,8 @@ Outcome<SystemSolutions> system_solutions(const std::vector<Expression> &equatio
             }
         }
         SystemSolutions result;
-        auto [restrictions, premises] = take(solution_conditions(variables, real || integers, std::move(inherited), context));
-        result.conditions = std::move(premises);
+        auto constraints = take(solution_conditions(variables, real || integers, std::move(inherited), context));
+        result.conditions = std::move(constraints.premises);
         if (parameters && context.assumptions()) {
             for (const auto &fact : semantics::detail::SemanticAccess::roots(*context.assumptions())) {
                 const auto mentions = [&](const auto &variable) {
@@ -893,7 +893,7 @@ Outcome<SystemSolutions> system_solutions(const std::vector<Expression> &equatio
                 if (predicate) term = take(relations::logical_and(std::move(*predicate), std::move(term), context));
                 predicate = std::move(term);
             }
-            auto local = take(predicate_restrictions(*predicate, restrictions, false, context));
+            auto local = take(predicate_restrictions(*predicate, constraints.restrictions, false, context));
             return take(system_region({variables, take(sets::number_domain(domain, context)), std::move(*predicate),
                 parameters ? *parameters : std::vector<Expression>{}, std::move(families)}, std::move(local), context));
         };
@@ -904,7 +904,8 @@ Outcome<SystemSolutions> system_solutions(const std::vector<Expression> &equatio
         take(append_conditions(result.conditions, std::move(solved->conditions), context));
         auto &cases = solved->components;
         if (!solved->values.empty()) cases.push_back({{}, std::move(solved->values)});
-        if (!integers && !restrictions.empty()) take(restrict_cases(cases, variables, restrictions, piecewise, context));
+        if (!integers && !constraints.restrictions.empty())
+            take(restrict_cases(cases, variables, constraints.restrictions, piecewise, context));
         if (parameters && !piecewise && context.assumptions()) {
             ParametricSystemSolutions branches{std::move(cases)};
             auto selected = take(select_parametric_cases(branches, context));
