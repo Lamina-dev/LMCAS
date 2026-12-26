@@ -19,6 +19,8 @@ struct Transform {
  * inverse gives its time domain separately (strictly positive for logarithms).
  * Fourier uses exp(-i*w*t); its inverse includes 1/(2*pi). Convolution is bilateral.
  * Z is unilateral, starting at integer index zero (so 0^0 remains undefined).
+ * Its region includes conditionally convergent boundary points; z=0 is
+ * allowed when all positive-index samples vanish.
  * These are ordinary convergent integrals/series, not distributions or principal values.
  * Empty optional means unrecognized, not divergence. Proved undefined input or
  * divergence fails with Domain; a failed sufficient bound remains unrecognized.

@@ -445,10 +445,74 @@ static int z_pairs() {
     }
     const auto symbolic = take(analysis::z_transform(expr("2^n*rising(a,n)/factorial(n)", context), n, z, context));
     CHECK(symbolic);
-    for (const char *order : {"1", "-1/2"}) {
-        const auto region = take(semantics::specialize_conditions(symbolic->region,
-            take(rule(a, expr(order, context), context)), context));
-        CHECK(rejected(region, z, "2", context) && accepted(region, z, "3", context));
+    struct Boundary { const char *order; bool resonant; bool alternating; };
+    for (const auto &boundary : {Boundary{"1", false, false}, Boundary{"1/2", false, true},
+                                 Boundary{"-1/2", true, true}}) {
+        const auto specialization = take(rule(a, expr(boundary.order, context), context));
+        const auto region = take(semantics::specialize_conditions(symbolic->region, specialization, context));
+        CHECK(accepted(region, z, "3", context) && rejected(region, z, "1", context));
+        if (boundary.resonant) {
+            CHECK(accepted(region, z, "2", context));
+            CHECK(equal(at(take(substitute(symbolic->value, specialization, context)), z, "2", context), zero, context));
+        } else CHECK(rejected(region, z, "2", context));
+        if (boundary.alternating) CHECK(accepted(region, z, "-2", context));
+        else CHECK(rejected(region, z, "-2", context));
+    }
+    for (const auto &sample : {
+        Sample{"rising(1/2,n)/factorial(n)", "-1", "1/sqrt(2)"},
+        Sample{"falling(-1/2,n)/factorial(n)", "1", "1/sqrt(2)"},
+        Sample{"n*rising(-1/2,n)/factorial(n)", "-1", "1/(2*sqrt(2))"},
+        Sample{"n*rising(-3/2,n)/factorial(n)", "1", "0"},
+        Sample{"n*falling(3/2,n)/factorial(n)", "-1", "0"}}) {
+        const auto result = take(analysis::z_transform(expr(sample.input, context), n, z, context));
+        CHECK(result && accepted(result->region, z, sample.point, context));
+        CHECK(rejected(result->region, z, "1/2", context));
+        CHECK(near(real_value(at(result->value, z, sample.point, context), context),
+            real_value(expr(sample.value, context), context)));
+    }
+    const auto falling = take(analysis::z_transform(expr("falling(-1/2,n)/factorial(n)", context), n, z, context));
+    CHECK(falling && rejected(falling->region, z, "-1", context));
+    for (const auto &sample : {
+        Sample{"(n-1)*binomial(1,n)", "0", "-1"},
+        Sample{"n*(n-1)*binomial(1,n)", "0", "0"},
+        Sample{"(n-1)*(n-2)*rising(-2,n)/factorial(n)", "0", "2"},
+        Sample{"3*2^n-2*2^n-2^n", "2", "0"},
+        Sample{"3^n+2^n-3^n", "3", "3"},
+        Sample{"sin(n*pi)", "1", "0"},
+        Sample{"cos(n*pi)-(-1)^n", "-1", "0"},
+        Sample{"sin(-n)+sin(n)", "0", "0"},
+        Sample{"cos(n)-cos(-n)", "1", "0"},
+        Sample{"cos(n*pi/2)*binomial(1,n)", "0", "1"},
+        Sample{"(n-2)*cos(n*pi/2)*binomial(3,n)", "0", "-2"},
+        Sample{"cos(n)^2+sin(n)^2-1", "0", "0"},
+        Sample{"0^(n+1)", "0", "0"},
+        Sample{R"(piecewise(n-1,relation("le",n,1),0))", "0", "-1"}}) {
+        const auto result = take(analysis::z_transform(expr(sample.input, context), n, z, context));
+        CHECK(result && accepted(result->region, z, sample.point, context));
+        CHECK(equal(at(result->value, z, sample.point, context), expr(sample.value, context), context));
+    }
+    for (const auto &sample : {
+        Specialization{"(n-1)*rising(a,n)/factorial(n)", "-1", "0", "-1"},
+        Specialization{"(a*n+1)*binomial(1,n)", "-1", "0", "1"},
+        Specialization{"(a*n+1)*rising(1/2,n)/factorial(n)", "0", "-1", "1/sqrt(2)"},
+        Specialization{"a*2^n", "0", "2", "0"},
+        Specialization{"sin(a*n)", "0", "1", "0"},
+        Specialization{R"(piecewise(0,relation("lt",n,3),a))", "0", "0", "0"},
+        Specialization{R"(piecewise(a,relation("eq",n,3),0))", "0", "0", "0"}}) {
+        const auto result = take(analysis::z_transform(expr(sample.input, context), n, z, context));
+        const std::vector<Rule> bindings{take(rule(a, expr(sample.order, context), context)),
+            take(rule(z, expr(sample.point, context), context))};
+        CHECK(result && take(semantics::specialize_conditions(result->conditions, bindings, context)).empty());
+        CHECK(take(semantics::specialize_conditions(result->region, bindings, context)).empty());
+        CHECK(near(real_value(take(substitute(result->value, bindings, context)), context),
+            real_value(expr(sample.value, context), context)));
+    }
+    const auto cancelled = take(analysis::z_transform(expr("a^n-a^n", context), n, z, context));
+    CHECK(cancelled && cancelled->region.empty() && equal(cancelled->value, zero, context));
+    CHECK(rejected(cancelled->conditions, a, "0", context));
+    for (const char *input : {"0*0^n", "sin(n)^0", "1/(1/binomial(2,n))", "1/(n-1)", "n/n"}) {
+        const auto result = analysis::z_transform(expr(input, context), n, z, context);
+        CHECK(!result && result.error().code == ErrorCode::Domain);
     }
     const auto scaled = take(analysis::z_transform(expr("b^n*falling(a,n)/factorial(n)", context), n, z, context));
     CHECK(scaled);
@@ -515,6 +579,11 @@ static int z_pairs() {
         } else CHECK(near(real_value(numeric, context), sum));
     }
     const auto base = take(complex(expr("0", context), expr("2", context), context));
+    const auto harmonic = take(analysis::z_transform(expr("n*sin(n*pi/2)", context), n, z, context));
+    CHECK(harmonic && take(semantics::specialize_conditions(harmonic->region,
+        take(rule(z, base, context)), context)).empty());
+    CHECK(equal(replace(harmonic->value, z, base, context),
+        take(complex(zero, expr("-10/9", context), context)), context));
     const auto complex_sequence = take(power(base, n, context));
     const auto complex_result = take(analysis::z_transform(complex_sequence, n, z, context));
     CHECK(complex_result && accepted(complex_result->region, z, "3", context));
