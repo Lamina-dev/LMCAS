@@ -846,11 +846,6 @@ Outcome<Expression> unary(Kind kind, Expression value, std::int64_t precision, E
             return checked_compound(kind, {std::move(value)}, 0, 0, precision, execution);
         auto result = round_result(value, precision, execution);
         if (!result || result.value().kind() != Kind::RoundResult) return result;
-        if (!node->has_symbol && !node->has_pending_operation) {
-            auto refined = adaptive_approximation(value, precision, execution);
-            if (!refined) return refined.error();
-            if (refined.value()) return std::move(*refined.value());
-        }
         return checked_compound(kind, {std::move(value)}, 0, 0, precision, execution);
     }
     if (kind == Kind::Approximate && node->kind == Kind::Call) {

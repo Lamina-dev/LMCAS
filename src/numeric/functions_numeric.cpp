@@ -631,9 +631,6 @@ Outcome<Expression> round_result(Expression value, std::int64_t precision, Execu
         auto enclosed = round_closed_real(value, precision, execution, true);
         if (!enclosed) return enclosed.error();
         if (enclosed.value()) return std::move(*enclosed.value());
-        enclosed = round_closed_complex(value, precision, execution, true);
-        if (!enclosed) return enclosed.error();
-        if (enclosed.value()) return std::move(*enclosed.value());
     }
     auto simplified = semantics::simplify(value, execution.context());
     if (!simplified) return simplified.error();

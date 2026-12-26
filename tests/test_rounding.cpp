@@ -1,3 +1,4 @@
+#include <lmcas/scalar_tasks.hpp>
 #include <lmcas/solve.hpp>
 #include <lmcas/text.hpp>
 #include <lmmc/decimal_context.h>
@@ -97,12 +98,80 @@ bool complex_values() {
     CHECK(agrees(rounded("(exp(I*1e-45)-exp(-I*1e-45))/(2*I)-1e-45", 30, context),
         "-1.66666666666666666666666666666666666666667e-136", 30, context));
 
+    // Both cosines round to the same value in either working direction.
+    const auto difference = take(parse("exp(I*1e-150)-exp(I*2e-150)", context));
+    for (const auto &image : {take(round_result(difference, 100, context)),
+                              take(approximate(difference, 100, context))}) {
+        CHECK(image.kind() == ExpressionKind::Complex);
+        CHECK(agrees(take(image.child(0)), "1.5e-300", 100, context));
+        CHECK(agrees(take(image.child(1)), "-1e-150", 100, context));
+    }
+    NumericalPolicy directed;
+    directed.rounding = Rounding::Floor;
+    Context floor({}, directed);
+    const auto lower = take(round_result(difference, 15, floor));
+    CHECK(agrees(take(lower.child(0)), "1.49999999999999e-300", 15, floor));
+    CHECK(agrees(take(lower.child(1)), "-1e-150", 15, floor));
+    directed.rounding = Rounding::Ceiling;
+    Context ceiling({}, directed);
+    const auto upper = take(round_result(difference, 15, ceiling));
+    CHECK(agrees(take(upper.child(0)), "1.5e-300", 15, ceiling));
+    CHECK(agrees(take(upper.child(1)), "-9.99999999999999e-151", 15, ceiling));
+    const auto conjugate_sum = rounded(
+        "(exp(I*1e-100)-exp(I*2e-100))+(exp(-I*1e-100)-exp(-I*2e-100))", 30, context);
+    CHECK(take(numeric_equal(conjugate_sum, take(parse("3e-200", context)), context)));
+    const auto phase = take(parse("exp(I*(exp(2e-100)-exp(1e-100)))", context));
+    const auto image = take(approximate(phase, 30, context));
+    CHECK(image.kind() == ExpressionKind::Complex);
+    CHECK(agrees(take(image.child(0)), "1", 30, context));
+    CHECK(agrees(take(image.child(1)), "1e-100", 30, context));
+    const auto step = take(scalar::approximate_step(phase, 30, context));
+    CHECK(take(numeric_equal(step, take(integer(1, context)), context)));
+    const auto offset = rounded("I*(10^400+pi)-I*10^400", 30, context);
+    CHECK(agrees(take(offset.child(0)), "0", 30, context));
+    CHECK(agrees(take(offset.child(1)), "3.14159265358979323846264338328", 30, context));
+    Context exact;
+    CHECK(take(numeric_equal(rounded("exp(I)*exp(-I)-1", 30, exact), take(integer(0, exact)), exact)));
+    CHECK(take(numeric_equal(rounded("sin(I)+sin(-I)", 30, exact), take(integer(0, exact)), exact)));
+    CHECK(exact.numeric_status() == 0);
+
     NumericalPolicy policy;
     policy.emin = -10;
     Context narrow({}, policy);
     const auto failed = round_result(take(parse("exp(I*1e-45)-1", narrow)), 20, narrow);
     CHECK(!failed && failed.error().code == ErrorCode::NumericalRange);
     CHECK(narrow.numeric_status() & LMMC_DECIMAL_UNDERFLOW);
+    return true;
+}
+
+bool complex_powers() {
+    struct Example { const char *source, *real, *imaginary; };
+    const Example examples[] = {
+        {"(1+I)^(-2/3)", "0.6873648184993013131917395984430061387821196168131747",
+            "-0.3968502629920498686879264098180770650978733319749633"},
+        {"2^(-1/2-I/7)", "0.7036429640309344866112058236227279471390679261464708",
+            "-0.06990407119589699763561024335435214768982359453410088"},
+        {"(-1-2*I)^(3/10+I/2)", "3.4447571201585577403549843417255066875681534783391292",
+            "-0.7269298868897578115643186303995314361764652681300138"},
+        {"(-1+I)^(-2/3)", "0", "-0.7937005259840997373758528196361541301957466639499265"}
+    };
+    for (const auto &example : examples) {
+        Context context;
+        const auto source = take(parse(example.source, context));
+        for (const auto &image : {take(round_result(source, 40, context)), take(approximate(source, 40, context))}) {
+            CHECK(image.kind() == ExpressionKind::Complex);
+            CHECK(agrees(take(image.child(0)), example.real, 40, context));
+            CHECK(agrees(take(image.child(1)), example.imaginary, 40, context));
+        }
+    }
+    Context context;
+    const auto residual = rounded("2^(-1/2-I/7)-0.703642964030934486611205823622727947139067926", 20, context);
+    CHECK(agrees(take(residual.child(0)), "1.46470843338076789558911911e-46", 20, context));
+    CHECK(agrees(rounded("(-1)^I", 30, context), "0.043213918263772249774417737171728011275728", 30, context));
+    CHECK(agrees(rounded("complex(-1,-0)^I", 30, context), "23.140692632779269005729086367948547380266", 30, context));
+    CHECK(agrees(rounded("0^(1+I)", 30, context), "0", 30, context));
+    const auto pole = parse("round_result(0^I,30)", context);
+    CHECK(!pole && pole.error().code == ErrorCode::Domain);
     return true;
 }
 
@@ -227,6 +296,6 @@ bool execution_contracts() {
 } // namespace
 
 int main() {
-    return closed_values() && complex_values() && large_powers() && logarithms() &&
+    return closed_values() && complex_values() && complex_powers() && large_powers() && logarithms() &&
         rounding_policies() && execution_contracts() ? 0 : 1;
 }

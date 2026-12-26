@@ -2,6 +2,7 @@
 #include "elliptic_internal.hpp"
 #include "semantics/piecewise_internal.hpp"
 #include "semantics/internal.hpp"
+#include "semantics/trig_polynomial.hpp"
 #include <lmcas/algebra.hpp>
 #include <lmcas/numbers.hpp>
 #include <lmcas/semantics.hpp>
@@ -77,6 +78,9 @@ bool supported(const Expression &value, Execution &execution, Input input = Inpu
         if (!value.function()) return false;
         const auto argument = take(value.child(0));
         if (numeric_projection(*value.function(), argument, execution)) return true;
+        if (value.function() == Function::Arg && argument.kind() == Kind::Complex)
+            return supported(take(argument.child(0)), execution, input) &&
+                   supported(take(argument.child(1)), execution, input);
         if (const auto *input = detail::number(argument); value.child_count() == 1 && input && !input->is_finite()) {
             const auto result = infinite_function_value(*value.function(), input->is_negative());
             return result == InfiniteFunctionValue::Zero || result == InfiniteFunctionValue::HalfPi ||
@@ -99,6 +103,43 @@ Expression simplified(const Expression &value, Execution &execution) {
     auto result = take(semantics::simplify(value, execution.context()));
     if (result.kind() != semantics::ResultKind::Value) throw Unsupported{};
     return result.expression();
+}
+
+// Use a common generator only for exact cancellation proofs. The enclosure
+// must evaluate erfc directly to preserve its small positive tail.
+Expression common_generators(const Expression &value, Execution &execution) {
+    Recursion recursion(execution);
+    if (!recursion) throw recursion.error();
+    auto &context = execution.context();
+    if (value.function() == Function::Erfc && !value.precision()) {
+        auto erf = take(apply(Function::Erf, take(value.child(0)), context));
+        return take(subtract(take(integer(1, context)), std::move(erf), context));
+    }
+    if (value.kind() < Kind::Add || value.kind() > Kind::Negate) return value;
+    const auto &operands = compound(*ExpressionAccess::get(value))->children;
+    auto left = common_generators(operands[0], execution);
+    if (value.kind() == Kind::Negate)
+        return same_structure(left, operands[0]) ? value : take(negate(std::move(left), context));
+    auto right = common_generators(operands[1], execution);
+    if (same_structure(left, operands[0]) && same_structure(right, operands[1])) return value;
+    return take(binary(value.kind(), std::move(left), std::move(right), execution));
+}
+Expression squared_magnitude(const Expression &z, Context &context) {
+    const auto x = take(z.child(0)), y = take(z.child(1));
+    return take(add(take(multiply(x, x, context)), take(multiply(y, y, context)), context));
+}
+
+Expression cartesian_exp(const Expression &z, Function f, Execution &execution) {
+    auto &context = execution.context();
+    if (z.kind() != Kind::Complex)
+        return simplified(take(apply(f, z, context)), execution);
+    const auto radius = take(apply(Function::Exp, take(z.child(0)), context));
+    const auto angle = take(z.child(1));
+    auto real = take(multiply(radius, take(apply(Function::Cos, angle, context)), context));
+    if (f == Function::Expm1)
+        real = take(subtract(std::move(real), take(integer(1, context)), context));
+    auto imaginary = take(multiply(radius, take(apply(Function::Sin, angle, context)), context));
+    return simplified(take(complex(std::move(real), std::move(imaginary), context)), execution);
 }
 
 // Keep the components symbolic until conjugate terms have cancelled. Independent
@@ -128,14 +169,65 @@ std::optional<Expression> cartesian(const Expression &value, Execution &executio
         if (value.kind() == Kind::Complex) return value;
         return {};
     }
-    if (value.function() == Function::Exp && children[0].kind() == Kind::Complex) {
+    if (value.kind() == Kind::Power && !value.precision()) {
         auto &context = execution.context();
-        const auto radius = take(apply(Function::Exp, take(children[0].child(0)), context));
-        const auto angle = take(children[0].child(1));
-        const auto component = [&](Function f) {
-            return take(multiply(radius, take(apply(f, angle, context)), context));
+        const auto &base = children[0], &exponent = children[1];
+        const auto *n = detail::number(exponent);
+        // Integer powers have exact Cartesian projections. For other powers
+        // establish the source domain before introducing the principal log.
+        if ((!n || !n->is_integer()) &&
+            take(semantics::query(value, semantics::Property::Finite, context)).verdict() == semantics::Verdict::Proven) {
+            const auto nonzero = take(semantics::query(base, semantics::Property::Nonzero, context)).verdict();
+            if (nonzero == semantics::Verdict::Disproven) return take(integer(0, context));
+            if (nonzero != semantics::Verdict::Proven) throw Unsupported{};
+            const bool pair = base.kind() == Kind::Complex;
+            auto magnitude = pair ? squared_magnitude(base, context) : take(apply(Function::Abs, base, context));
+            auto real = take(apply(Function::Ln, std::move(magnitude), context));
+            if (pair) real = take(divide(std::move(real), take(integer(2, context)), context));
+            auto logarithm = take(complex(std::move(real), take(apply(Function::Arg, base, context)), context));
+            auto product = simplified(take(multiply(exponent, std::move(logarithm), context)), execution);
+            return cartesian_exp(product, Function::Exp, execution);
+        }
+    }
+    if (value.function() && children[0].kind() == Kind::Complex && !value.precision()) {
+        auto &context = execution.context();
+        const auto f = *value.function();
+        if (f == Function::Exp || f == Function::Expm1)
+            return cartesian_exp(children[0], f, execution);
+        const auto x = take(children[0].child(0)), y = take(children[0].child(1));
+        const auto components = [&](Expression re, Expression im) {
+            return simplified(take(complex(std::move(re), std::move(im), context)), execution);
         };
-        return simplified(take(complex(component(Function::Cos), component(Function::Sin), context)), execution);
+        if ((f == Function::Abs || f == Function::Ln) && (!detail::number(x) || !detail::number(y))) {
+            const auto norm = squared_magnitude(children[0], context);
+            if (f == Function::Abs)
+                return simplified(take(apply(Function::Sqrt, norm, context)), execution);
+            auto real = take(divide(take(apply(Function::Ln, norm, context)), take(integer(2, context)), context));
+            return components(std::move(real), take(apply(Function::Arg, children[0], context)));
+        }
+        if (f == Function::Sin || f == Function::Cos || f == Function::Sinh || f == Function::Cosh) {
+            const bool hyperbolic = f == Function::Sinh || f == Function::Cosh;
+            const auto &angle = hyperbolic ? y : x;
+            const auto &scale = hyperbolic ? x : y;
+            // Use the same sinh term on opposite sides of the real axis.
+            const auto *n = detail::number(scale);
+            const bool reflected = scale.kind() == Kind::Negate || (n && n->is_negative());
+            const auto magnitude = reflected ? take(negate(scale, context)) : scale;
+            const auto term = [&](Function circular, Function hyperbolic_function) {
+                auto product = take(multiply(take(apply(circular, angle, context)),
+                    take(apply(hyperbolic_function, magnitude, context)), context));
+                if (reflected && hyperbolic_function == Function::Sinh)
+                    return take(negate(std::move(product), context));
+                return product;
+            };
+            if (f == Function::Sin)
+                return components(term(Function::Sin, Function::Cosh), term(Function::Cos, Function::Sinh));
+            if (f == Function::Sinh)
+                return components(term(Function::Cos, Function::Sinh), term(Function::Sin, Function::Cosh));
+            auto imaginary = term(Function::Sin, Function::Sinh);
+            if (f == Function::Cos) imaginary = take(negate(std::move(imaginary), context));
+            return components(term(Function::Cos, Function::Cosh), std::move(imaginary));
+        }
     }
     return simplified(take(checked_compound(value.kind(), std::move(children), 0, 0, 0,
         execution, node.metadata)), execution);
@@ -189,98 +281,6 @@ std::optional<Number> rational_log(const Number &argument, const Number &base,
     }
 }
 
-// Conjugation commutes with field operations, integral powers and entire
-// functions with real coefficients. A conjugate sum is exactly real even
-// when directed evaluations of its two terms lose that symmetry.
-bool conjugates(const Expression &a, const Expression &b, Execution &work) {
-    if (a.kind() != b.kind()) return false;
-    if (detail::number(a)) return same_structure(a, b);
-    if (a.kind() == Kind::Complex) {
-        auto x = take(numeric_parts(a, work)), y = take(numeric_parts(b, work));
-        return x.real && y.real && x.imaginary && y.imaginary && !take(x.real->compare(*y.real, work)) &&
-            !take(x.imaginary->compare(take(y.imaginary->negate(work)), work));
-    }
-    if (a.kind() == Kind::Call) {
-        if (a.function() != b.function() || (a.function() != Function::Exp &&
-            a.function() != Function::Sin && a.function() != Function::Cos)) return false;
-    } else if (a.kind() == Kind::Power) {
-        const auto power = take(a.child(1));
-        if (!detail::number(power) || !detail::number(power)->is_integer()) return false;
-    } else if (a.kind() < Kind::Add || a.kind() > Kind::Negate) return false;
-    for (std::size_t i = 0; i < a.child_count(); ++i)
-        if (!conjugates(take(a.child(i)), take(b.child(i)), work)) return false;
-    return true;
-}
-
-enum class Axis { Real, Imaginary, Unknown };
-Axis axis(const Expression &value, Execution &work) {
-    if (value.kind() == Kind::Add || value.kind() == Kind::Subtract) {
-        if (!conjugates(take(value.child(0)), take(value.child(1)), work)) return Axis::Unknown;
-        return value.kind() == Kind::Add ? Axis::Real : Axis::Imaginary;
-    }
-    if (value.kind() == Kind::Multiply || value.kind() == Kind::Divide) {
-        const auto left = axis(take(value.child(0)), work);
-        if (left == Axis::Unknown) return Axis::Unknown;
-        const auto right = axis(take(value.child(1)), work);
-        if (right == Axis::Unknown) return Axis::Unknown;
-        return left == right ? Axis::Real : Axis::Imaginary;
-    }
-    const auto parts = take(numeric_parts(value, work));
-    if (!parts.real) return Axis::Unknown;
-    if (!parts.imaginary || parts.imaginary->is_zero()) return Axis::Real;
-    return parts.real->is_zero() ? Axis::Imaginary : Axis::Unknown;
-}
-
-std::optional<Expression> refined_image(const Expression &value, std::int64_t precision, Execution &execution) {
-    auto policy = work_policy(Rounding::HalfEven);
-    Execution work(execution.context(), policy);
-    std::optional<Expression> previous;
-    for (auto digits = precision; digits <= LMMC_DECIMAL_MAX_PRECISION / 2;) {
-        digits += (digits + 1) / 2;
-        policy.precision = digits;
-        if (!work.decimal_context(digits)) break;
-        auto image = take(evaluate_numeric(value, digits, work));
-        const auto parts = take(numeric_parts(image, work));
-        if (!parts.real) return {};
-        const auto project = [&](Execution &out) {
-            if (!parts.imaginary) return take(make_number(parts.real->approximate(precision, out), out));
-            return take(make_complex(std::array<Number, 2>{take(parts.real->approximate(precision, out)),
-                take(parts.imaginary->approximate(precision, out))}, out));
-        };
-        auto target = work_policy(execution.policy().rounding);
-        Execution probe(execution.context(), target);
-        auto candidate = project(probe);
-        if (previous && take(numeric_identity(*previous, candidate, probe)).value_or(false)) {
-            // Repeating a rounded zero is insufficient evidence after cancellation.
-            // Compare both working directions as well, except on a proved axis.
-            const auto direction = parts.imaginary ? axis(value, work) : Axis::Unknown;
-            for (auto rounding : {Rounding::Floor, Rounding::Ceiling}) {
-                auto directed = policy;
-                directed.rounding = rounding;
-                Execution check(execution.context(), directed);
-                auto alternative = take(evaluate_numeric(value, digits, check));
-                auto other = take(numeric_parts(alternative, check));
-                if (!other.real) return {};
-                const auto agrees = [&](const Number &a, const Number &b) {
-                    return !take(a.compare(take(b.approximate(precision, probe)), probe));
-                };
-                const auto rounded = take(numeric_parts(candidate, probe));
-                if (direction != Axis::Imaginary && !agrees(*rounded.real, *other.real)) return {};
-                if (direction != Axis::Real) {
-                    if (rounded.imaginary && other.imaginary) {
-                        if (!agrees(*rounded.imaginary, *other.imaginary)) return {};
-                    } else if ((rounded.imaginary && !rounded.imaginary->is_zero()) ||
-                               (other.imaginary && !other.imaginary->is_zero())) return {};
-                }
-            }
-            return project(execution);
-        }
-        if (previous) return {};
-        previous = std::move(candidate);
-    }
-    throw Failure{ErrorCode::Nonconvergence, "insufficient working precision for numerical evaluation"};
-}
-
 class Enclosure {
 public:
     explicit Enclosure(Execution &execution)
@@ -293,7 +293,6 @@ public:
         // Guard digits reduce refinement work; endpoint certificates decide acceptance.
         precision_ = precision + 16;
         if (!down_.decimal_context(precision_)) precision_ = precision;
-        bool ambiguous_status = false;
         bool collected = false;
         for (;;) {
             take(execution_.step());
@@ -304,16 +303,6 @@ public:
                     throw Failure{ErrorCode::Nonconvergence, "inconsistent final rounding enclosure"};
                 if (!order)
                     return take(make_number(bounds.lo().approximate(precision, execution_), execution_));
-                // Repeated terms can cancel exactly. Reuse algebraic collection
-                // only after the original domain has been enclosed successfully.
-                if (!collected && contains_zero(bounds) && value.kind() >= Kind::Add && value.kind() <= Kind::Negate &&
-                    !supported(value, execution_, Input::Rational)) {
-                    collected = true;
-                    auto reduced = take(semantics::detail::collect_terms(value, execution_.context()));
-                    if (!detail::number(reduced)) reduced = take(algebra::expand(reduced, execution_.context())).expression();
-                    if (const auto *result = detail::number(reduced))
-                        return take(make_number(result->approximate(precision, execution_), execution_));
-                }
                 std::uint32_t lower_flags = 0, upper_flags = 0;
                 auto lower = take(bounds.lo().rounding_probe(precision, lower_flags, execution_));
                 auto upper = take(bounds.hi().rounding_probe(precision, upper_flags, execution_));
@@ -327,10 +316,36 @@ public:
                         (bounds.upper_open && compare(lower, bounds.hi()) == 0);
                     if (excluded)
                         return take(make_number(Number::finish_probe(
-                            std::move(lower), lower_flags | upper_flags | rounding, execution_), execution_));
-                    // Exact identities can stay inside shrinking bounds forever.
-                    if (ambiguous_status) throw Unsupported{};
-                    ambiguous_status = true;
+                            std::move(lower), lower_flags | upper_flags, execution_), execution_));
+                }
+                // An exact identity can remain inside shrinking bounds forever.
+                // Test it only once, after enclosing the original domain. Otherwise
+                // keep refining: a tiny correction may still decide INEXACT.
+                if (!collected && (contains_zero(bounds) || same_cell) &&
+                    value.kind() >= Kind::Add && value.kind() <= Kind::Negate &&
+                    !supported(value, execution_, Input::Rational)) {
+                    collected = true;
+                    auto &context = execution_.context();
+                    auto reduced = take(semantics::detail::collect_terms(common_generators(value, execution_), context));
+                    if (!detail::number(reduced)) {
+                        auto simple = take(semantics::simplify(reduced, context));
+                        if (simple.conditions().empty()) reduced = simple.expression();
+                    }
+                    if (!detail::number(reduced)) reduced = take(algebra::expand(reduced, execution_.context())).expression();
+                    if (const auto *result = detail::number(reduced))
+                        return take(make_number(result->approximate(precision, execution_), execution_));
+                    auto candidate = take(make_number((same_cell ? lower : zero_).exact_value(down_), down_));
+                    // The original denominator has already been separated from zero.
+                    if (value.kind() == Kind::Divide) {
+                        auto product = take(multiply(candidate, take(value.child(1)), context));
+                        auto residue = take(subtract(take(value.child(0)), std::move(product), context));
+                        auto expanded = take(algebra::expand(residue, context));
+                        auto difference = take(semantics::detail::collect_terms(expanded.expression(), context));
+                        if (const auto *n = detail::number(difference); n && n->is_zero())
+                            return take(make_number(detail::number(candidate)->approximate(precision, execution_), execution_));
+                    }
+                    if (semantics::detail::trig_identity(reduced, candidate, down_))
+                        return take(make_number(detail::number(candidate)->approximate(precision, execution_), execution_));
                 }
             } catch (const Refine &) {
                 // A narrower enclosure resolves a domain boundary or rounding cell.
@@ -674,7 +689,7 @@ private:
         case Function::Floor: case Function::Ceil: case Function::Round: {
             auto lower = take(argument.lo().integer_image(function, down_));
             auto upper = take(argument.hi().integer_image(function, up_));
-            if (compare(lower, upper) != 0) throw Unsupported{};
+            if (compare(lower, upper) != 0) throw Refine{};
             return point(std::move(lower));
         }
         case Function::Gamma: case Function::LogGamma: case Function::Digamma:
@@ -791,7 +806,11 @@ private:
                 return interval(std::move(lower), std::move(upper));
             Endpoint a = compare(lower, minus_one_) < 0 ? Endpoint{&minus_one_} : Endpoint{std::move(lower)};
             Endpoint b = compare(upper, one_) > 0 ? Endpoint{&one_} : Endpoint{std::move(upper)};
-            return {std::move(a), std::move(b)};
+            // On [-1,1], cos can attain its upper bound 1 only at zero.
+            const bool upper_open = function == Function::Cos && !contains_zero(argument) &&
+                compare(argument.lo(), minus_one_) >= 0 && compare(argument.hi(), one_) <= 0 &&
+                compare(number(b), one_) == 0;
+            return {std::move(a), std::move(b), false, upper_open};
         }
         // At one exact argument, distinct directed results exclude both
         // endpoints. This matters when sin(x) rounds back to tiny x.
@@ -923,17 +942,28 @@ private:
             }
             if (target == Function::BesselJ)
                 return bessel_j(enclose(take(value.child(0))), enclose(take(value.child(1))));
-            if (target == Function::Beta || target == Function::Atan2) {
+            if (target == Function::Atan2 ||
+                (target == Function::Arg && take(value.child(0)).kind() == Kind::Complex)) {
+                const bool polar = target == Function::Arg;
+                const auto &pair = polar ? take(value.child(0)) : value;
+                auto y = enclose(take(pair.child(polar ? 1 : 0)));
+                auto x = enclose(take(pair.child(polar ? 0 : 1)));
+                if ((!x.point() || !y.point()) && contains_zero(y) &&
+                    (contains_zero(x) || (x.lo().is_negative() && !y.point()))) throw Refine{};
+                // Off the cut, the gradient in (x,y) is (-y,x)/(x²+y²).
+                const auto &xl = y.lo().is_negative() ? x.lo() : x.hi();
+                const auto &xh = y.hi().is_negative() ? x.hi() : x.lo();
+                auto lower = take(Number::evaluate_binary(Function::Atan2, xl.is_negative() ? y.hi() : y.lo(), xl, precision_, down_));
+                auto upper = take(Number::evaluate_binary(Function::Atan2, xh.is_negative() ? y.lo() : y.hi(), xh, precision_, up_));
+                return interval(take(lower.exact_value(down_)), take(upper.exact_value(up_)));
+            }
+            if (target == Function::Beta) {
                 auto a = enclose(take(value.child(0))), b = enclose(take(value.child(1)));
-                if (target == Function::Beta) {
-                    if (a.hi().is_negative() || a.hi().is_zero() || b.hi().is_negative() || b.hi().is_zero())
-                        throw Unsupported{};
-                    if (a.lo().is_negative() || a.lo().is_zero() || b.lo().is_negative() || b.lo().is_zero())
-                        throw Refine{};
-                } else if (!a.point() || !b.point()) throw Unsupported{};
-                auto lower = take(Number::evaluate_binary(target,
-                    target == Function::Beta ? a.hi() : a.lo(),
-                    target == Function::Beta ? b.hi() : b.lo(), precision_, down_));
+                if (a.hi().is_negative() || a.hi().is_zero() || b.hi().is_negative() || b.hi().is_zero())
+                    throw Unsupported{};
+                if (a.lo().is_negative() || a.lo().is_zero() || b.lo().is_negative() || b.lo().is_zero())
+                    throw Refine{};
+                auto lower = take(Number::evaluate_binary(target, a.hi(), b.hi(), precision_, down_));
                 auto upper = take(Number::evaluate_binary(target, a.lo(), b.lo(), precision_, up_));
                 return interval(take(lower.exact_value(down_)), take(upper.exact_value(up_)));
             }
@@ -950,7 +980,9 @@ private:
                     if (target == Function::RealPart) return take(parts.real->exact_value(work));
                     return parts.imaginary ? take(parts.imaginary->exact_value(work)) : take(Number::integer(0, work));
                 };
-                return interval(endpoint(down_), endpoint(up_));
+                auto lower = endpoint(down_), upper = endpoint(up_);
+                if (!compare(lower, upper)) return point(std::move(lower));
+                return interval(std::move(lower), std::move(upper), true, true);
             }
             if (const auto *input = detail::number(argument); input && !input->is_finite())
                 return function(*value.function(), constant(*input));
@@ -1025,18 +1057,12 @@ Outcome<std::optional<Expression>> round_closed_real(
     });
 }
 
-Outcome<std::optional<Expression>> adaptive_approximation(
-    const Expression &value, std::int64_t precision, Execution &execution) {
-    try { return refined_image(value, precision, execution); }
-    catch (const Failure &failure) { return failure; }
-}
-
 Outcome<std::optional<Expression>> round_closed_complex(
-    const Expression &value, std::int64_t precision, Execution &execution, bool before_reduction) {
+    const Expression &value, std::int64_t precision, Execution &execution) {
     return guarded([&]() -> Outcome<std::optional<Expression>> {
         try {
-            if (ExpressionAccess::get(value)->has_symbol || !supported(value, execution, Input::Complex) ||
-                supported(value, execution)) return std::optional<Expression>{};
+            if (ExpressionAccess::get(value)->has_symbol || !supported(value, execution, Input::Complex))
+                return std::optional<Expression>{};
             if (value.function() == Function::Ln && take(value.child(0)).function() == Function::Exp) {
                 const auto z = take(take(value.child(0)).child(0));
                 if (z.kind() == Kind::Complex) {
@@ -1050,10 +1076,6 @@ Outcome<std::optional<Expression>> round_closed_complex(
                     auto result = take(complex(take(z.child(0)), std::move(angle), ctx));
                     return std::optional<Expression>{take(round_result(std::move(result), precision, execution))};
                 }
-            }
-            if (before_reduction) {
-                if (axis(value, execution) != Axis::Unknown) return refined_image(value, precision, execution);
-                return std::optional<Expression>{};
             }
             auto form = cartesian(value, execution);
             if (!form) return std::optional<Expression>{};

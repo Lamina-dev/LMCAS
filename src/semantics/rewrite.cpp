@@ -139,6 +139,13 @@ Expression Reasoning::rewrite_value(const Expression &expression, bool formal, s
     auto a = rewrite(source[0], formal, conditions);
     std::optional<Expression> right;
     if (source.size() != 1) right = rewrite(source[1], formal, conditions);
+    if (node.kind == Kind::Power && source[0].kind() == Kind::Complex && a.kind() != Kind::Complex) {
+        // A real base denotes the upper bank, but an explicit -0 selects the lower bank.
+        const auto side = take(source[0].child(1));
+        const auto sign = side.number_properties();
+        if (sign && sign->zero && sign->signbit && !is(a, Property::Nonnegative) && !is(*right, Property::Integer))
+            a = take(complex(std::move(a), side, context()));
+    }
     return rewrite_scalar(expression, std::move(a), std::move(right), facts, formal, conditions);
 }
 
