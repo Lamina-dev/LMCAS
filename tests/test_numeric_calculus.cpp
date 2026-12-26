@@ -188,6 +188,33 @@ bool kronrod_panels() {
     return true;
 }
 
+bool kronrod_features() {
+    for (const auto &[formula, integral] : {
+             std::pair{"exp(-1000000*x)", "0.000001"},
+             std::pair{"exp(-1000000*x)+exp(-1000000000*(x-19/47)^2)", "0.000057049912163979287"},
+             std::pair{"1+exp(-200000*(1-x))", "1.000005"},
+             std::pair{"1/sqrt(1-x)", "2"},
+             std::pair{"2+exp(-1000000000*(x-1/2)^2)", "2.000056049912163979287"},
+             std::pair{"1+exp(-10000000000*(x-65/128)^2)", "1.000017724538509055160"},
+             std::pair{"(1-10000*abs(x-1/2)+abs(1-10000*abs(x-1/2)))/2", "0.0001"}}) {
+        Context context(budget());
+        const auto x = take(symbol("x", context));
+        const auto zero = n("0", context);
+        const numeric::QuadratureControls controls{0, 0, n("1e-10", context), zero, 30, 0, 20000};
+        numeric::QuadratureProblem problem{numeric::QuadratureMethod::GaussKronrod, controls,
+            take(numeric::scalar_function(expression(formula, context), x, context)), zero, n("1", context)};
+        const auto estimate = take(numeric::quadrature(problem, 40, context));
+        CHECK(estimate.stop == numeric::QuadratureStop::Complete && estimate.value && estimate.absolute_error);
+        CHECK(near(*estimate.value, n(integral, context), "1e-10", context));
+        CHECK(take(numeric_compare(*estimate.absolute_error, *controls.absolute_tolerance, context)) <= 0);
+        problem.controls.maximum_depth = 0;
+        const auto shallow = take(numeric::quadrature(problem, 40, context));
+        CHECK(shallow.stop == numeric::QuadratureStop::DepthLimit && shallow.absolute_error);
+        CHECK(take(numeric_compare(*shallow.absolute_error, *controls.absolute_tolerance, context)) > 0);
+    }
+    return true;
+}
+
 bool localized_integrals() {
     Context context(budget());
     const auto x = take(symbol("x", context));
@@ -197,6 +224,8 @@ bool localized_integrals() {
     for (const auto &[formula, integral] : {
              std::pair{"exp(-1000000*(x-37/113)^2)", "0.00177245385090551602729816748334"},
              std::pair{"1+exp(-1000000*(x-37/113)^2)", "1.00177245385090551602729816748334"},
+             std::pair{"x+exp(-1000000*(x-37/113)^2)", "0.50177245385090551602729816748334"},
+             std::pair{"x+exp(-1000000*(x-3/8)^2)", "0.50177245385090551602729816748334"},
              std::pair{"exp(-3062500*(x-37/81)^2)", "0.00101283077194600915845609570477"},
              std::pair{"2-3*exp(-10000*(x-3/8)^2)", "1.94682638447283451918105497549977"}}) {
         numeric::QuadratureProblem problem{numeric::QuadratureMethod::AdaptiveSimpson, policy,
@@ -468,7 +497,7 @@ bool callback_failure_status() {
 
 int main() try {
     return precision_and_callbacks() && rational_coordinates() && default_quadrature_limits() &&
-        localized_integrals() && kronrod_panels() && quadrature_estimates() &&
+        localized_integrals() && kronrod_panels() && kronrod_features() && quadrature_estimates() &&
         local_roots() && scaled_brackets() && complete_and_local_search() && stopping_and_failure() &&
         callback_failure_status() ? 0 : 1;
 } catch (const lmcas::Failure &failure) {
